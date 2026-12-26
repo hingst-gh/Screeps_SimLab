@@ -1,0 +1,40 @@
+# Unified Screeps Sim Lab
+
+> **License note:** The simulator's own source code has not yet been assigned a license. Please ask the repository owner before redistributing or publishing. See [THIRD_PARTY.md](THIRD_PARTY.md) for third-party dependency licenses.
+
+A standalone, deterministic, three-layer Screeps simulator for automated bot testing (Phase 1: Must complete).
+
+## Architecture (3 Layers)
+
+1. **Fast Engine (`sim/engine/tickResolver.ts`, default):** Spatially indexed TypeScript tick resolver implementing all Must Screeps mechanics with O(1) tile/room lookups via `SpatialIndex`.
+2. **Referee (`sim/referee/`):** The real `@screeps/engine@4.4.4` `processRoom` loaded directly in-process via `Module._compile` and an in-memory driver shim (`inMemoryDriver.cjs`), powering `sim:fuzz`, `--shadow N`, and `--engine reference`.
+3. **Official Packages Directly:** `@screeps/common@2.17.1` (constants), `lodash@3.10.1` (real package), and `@xxscreeps/pathfinder@0.6.0` (native prebuilt N-API binary with P1-compliant JS fallback; fallback status is recorded in every run).
+
+## Phase 1 Status & Known Exclusions
+
+All **Must** rules (`C1..C4`, `M1..M7`, `P1`, `P5`, `L3`, `U1..U4`) are implemented and verified against `@screeps/engine@4.4.4` (`sim:fuzz -- --cases 5000 --seed 1`: 0 diffs).
+
+The 25 **Should / Later** rules deferred to Phase 2 are listed explicitly in `sim/referee/exclusions.ts` and printed on every `sim:fuzz` and `--shadow` run:
+- `C5..C8`, `M8..M9`, `S1..S8`, `L1..L2`, `L4..L6`, `N1..N6`.
+- Notable engine discrepancy found during fuzzing: in `@screeps/engine@4.4.4` `processor.js:242-286` + `creeps/move.js:40`, `intents.users` is iterated in key order and `move.js` checks `target.isPublic` immediately, so same-tick `rampart.setPublic` vs hostile `move` depends on user-ID order. The fast engine deterministically applies all `setPublic` intents before movement (`S2`).
+
+## Commands
+
+Requires Node `22.18+` (tested on Node `25.9.0`).
+
+```bash
+npm ci
+npm run sim:typecheck
+npm run sim:test
+npm run sim:fuzz -- --cases 5000 --seed 1
+npm run sim:bench
+
+# Run suites (always pass --bot <path to dist/main.js>)
+npm run sim -- run economy --bot /path/to/dist/main.js --ticks 12000 --seed 700 --json
+npm run sim -- run economy --bot /path/to/dist/main.js --ticks 1000 --shadow 50 --json
+npm run sim -- run arena --bot /path/to/dist/main.js --opponent /path/to/opp.js --mode vm --ticks 3000 --json
+npm run sim -- run defense-matrix --scripted-baseline --limit 2 --ticks 200 --snapshot-every 50
+npm run sim -- compare <expA> <expB> --json
+```
+
+See `sim/bots/README.md` for adding opponent bots.

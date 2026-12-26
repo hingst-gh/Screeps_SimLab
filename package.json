@@ -1,0 +1,25 @@
+{
+  "name": "screeps-sim-lab",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "sim": "node --no-warnings sim/cli.ts",
+    "sim:test": "node --no-warnings --test sim/tests/*.test.ts",
+    "sim:typecheck": "tsc -p tsconfig.sim.json",
+    "sim:fuzz": "node --no-warnings sim/referee/fuzzer.ts",
+    "sim:bench": "node --no-warnings sim/bench.ts"
+  },
+  "dependencies": {
+    "@screeps/common": "2.17.1",
+    "@screeps/engine": "4.4.4",
+    "@xxscreeps/pathfinder": "0.6.0",
+    "lodash": "3.10.1"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

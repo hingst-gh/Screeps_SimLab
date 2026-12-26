@@ -1,0 +1,4 @@
+node_modules/
+sim/data/
+sim/snapshots/
+sim/maps/cache/

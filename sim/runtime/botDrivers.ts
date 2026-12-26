@@ -1,0 +1,988 @@
+// sim/runtime/botDrivers.ts — Switchable Dual-Mode Bot Runtime.
+// - FastRealmDriver (Approach C): Single CJS bot in native V8 realm (zero vm marshaling)
+//   with ~100-tick batched vm.Script.runInThisContext watchdog (U2).
+// - VmSandboxDriver (Approach A): Isolated node:vm sandbox per CJS bot (safe multi-bot PvP/co-op).
+// - ScriptedActorDriver: Zero-overhead native TS tactical squads.
+
+import { readFileSync, existsSync } from "node:fs";
+import { resolve, dirname, join } from "node:path";
+import { createRequire } from "node:module";
+import vm from "node:vm";
+import { createScreepsRealm, MEMORY_BYTE_LIMIT, type CpuMode, type ScreepsRealm } from "../engine/apiFactory.ts";
+import { computeFactionVision } from "../engine/tickResolver.ts";
+import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
+import { posRange } from "../engine/coords.ts";
+import { createPrng } from "../engine/prng.ts";
+import type { WorldState } from "../engine/worldState.ts";
+
+const require = createRequire(import.meta.url);
+const realLodash = require("lodash");
+
+export const DEFAULT_WATCHDOG_MS = 5000;
+export const WATCHDOG_BATCH_TICKS = 100;
+
+export type ExecutionMode = "auto" | "vm" | "fast";
+export type ResolvedExecutionMode = "vm" | "fast";
+
+export function resolveExecutionMode(
+  requested: ExecutionMode,
+  cjsBotCount: number,
+): ResolvedExecutionMode {
+  if (requested === "auto") {
+    return cjsBotCount <= 1 ? "fast" : "vm";
+  }
+  if (requested === "fast" && cjsBotCount >= 2) {
+    throw new Error(
+      `Fast shared-realm mode supports at most 1 CommonJS bot (got ${cjsBotCount}); use --mode vm or --mode auto for multi-bot matches.`,
+    );
+  }
+  return requested;
+}
+
+export interface TickRunResult {
+  cpuMs: number; // active clock CPU (model in model mode, wall+intent in wall mode)
+  modelCpu: number;
+  jsCpuMs: number; // wall-clock milliseconds spent inside bot tick
+  intentCpu: number;
+  intentCount: number;
+  tickLimitExceeded?: boolean;
+  timedOut?: boolean;
+  error?: string;
+}
+
+export interface BotDriver {
+  readonly factionId: string;
+  readonly kind: "fast" | "vm" | "scripted";
+  runTick(world: WorldState): TickRunResult;
+  resetGlobal?(world: WorldState): void;
+  inspectGlobal?(expr: string): any;
+  dispose?(): void;
+}
+
+function hashString(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function formatLogArg(a: any): string {
+  if (typeof a === "string") return a;
+  if (a === undefined) return "undefined";
+  if (a === null) return "null";
+  if (a instanceof Error) return a.stack || a.message;
+  try {
+    return JSON.stringify(a);
+  } catch {
+    return String(a);
+  }
+}
+
+function makeCapturedConsole(getWorld: () => WorldState, factionId: string, mirrorToStdout: boolean) {
+  const push = (level: string, args: any[]) => {
+    const world = getWorld();
+    const faction = world.factions[factionId];
+    const text = args.map(formatLogArg).join(" ");
+    if (faction && faction.botConsoleLogs.length < 500) {
+      faction.botConsoleLogs.push({ tick: world.time, level, text: text.slice(0, 2000) });
+    }
+    if (mirrorToStdout) {
+      (console as any)[level]?.(`[${factionId}@t${world.time}]`, ...args);
+    }
+  };
+  return {
+    log: (...args: any[]) => push("log", args),
+    info: (...args: any[]) => push("info", args),
+    warn: (...args: any[]) => push("warn", args),
+    error: (...args: any[]) => push("error", args),
+    debug: (...args: any[]) => push("debug", args),
+    trace: (...args: any[]) => push("trace", args),
+  };
+}
+
+function recordBotError(world: WorldState, factionId: string, message: string, stack?: string): void {
+  const faction = world.factions[factionId];
+  if (!faction) return;
+  if (faction.botErrors.length < 200) {
+    faction.botErrors.push({ tick: world.time, message, stack });
+  }
+}
+
+function makeBotRequire(baseDir: string, evalFile: (filePath: string, req: (id: string) => any) => any) {
+  const cache = new Map<string, any>();
+  const req = (id: string): any => {
+    if (id === "lodash" || id === "lodash/lodash") return realLodash;
+    if (cache.has(id)) return cache.get(id);
+    const candidates = [
+      resolve(baseDir, id),
+      resolve(baseDir, `${id}.js`),
+      join(resolve(baseDir, id), "index.js"),
+    ];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) {
+        const exportsObj = evalFile(candidate, req);
+        cache.set(id, exportsObj);
+        return exportsObj;
+      }
+    }
+    throw new Error(`SimLab bot require() could not resolve module '${id}' from ${baseDir}`);
+  };
+  return req;
+}
+
+function recordCpu(
+  world: WorldState,
+  factionId: string,
+  jsCpuMs: number,
+  intentCount: number,
+  intentCpu: number,
+  modelCpu: number,
+  cpuMode: CpuMode,
+): number {
+  const wallTotal = jsCpuMs + intentCpu;
+  const activeCpu = cpuMode === "model" ? modelCpu : wallTotal;
+  const f = world.factions[factionId];
+  if (!f) return activeCpu;
+  f.ledger.jsCpuTotalMs += jsCpuMs;
+  f.ledger.intentCpuTotal += intentCpu;
+  f.ledger.intentCountTotal += intentCount;
+  f.ledger.modelCpuTotal += modelCpu;
+  f.ledger.cpuUsedTotalMs += activeCpu;
+  if (f.ledger.cpuSamplesMs.length < 5000) {
+    f.ledger.cpuSamplesMs.push(activeCpu);
+  }
+  if (f.ledger.modelCpuSamples.length < 5000) {
+    f.ledger.modelCpuSamples.push(modelCpu);
+  }
+  f.cpuBucket = Math.min(10000, Math.max(0, Math.round(f.cpuBucket + f.cpuLimit - activeCpu)));
+  return activeCpu;
+}
+
+function mergeWeightsOverride(memory: Record<string, any>, weights?: Record<string, number>): void {
+  if (!weights) return;
+  memory.simWeights = { ...(memory.simWeights ?? {}), ...weights };
+}
+
+function saveMemoryEndOfTick(
+  world: WorldState,
+  factionId: string,
+  isAccessed: boolean,
+  getMemObj: () => Record<string, any>,
+): void {
+  const faction = world.factions[factionId];
+  if (!faction) return;
+  if (faction.rawMemorySetThisTick) {
+    faction.ledger.memoryBytesLast = Buffer.byteLength(faction.rawMemory, "utf8");
+    return;
+  }
+  if (!isAccessed) {
+    faction.ledger.memoryBytesLast = Buffer.byteLength(faction.rawMemory, "utf8");
+    return;
+  }
+  try {
+    const serialized = JSON.stringify(getMemObj() ?? {});
+    const bytes = Buffer.byteLength(serialized, "utf8");
+    faction.ledger.memoryBytesLast = bytes;
+    if (bytes <= MEMORY_BYTE_LIMIT) {
+      faction.rawMemory = serialized;
+    } else {
+      recordBotError(world, factionId, `Memory size ${bytes} bytes exceeds 2 MB limit; save refused.`);
+    }
+  } catch (e: any) {
+    recordBotError(world, factionId, `Memory serialization failed: ${e?.message ?? e}`, e?.stack);
+  }
+}
+
+export function isWatchdogTimeoutError(err: any): boolean {
+  const msg = String(err?.message ?? err ?? "");
+  return err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" || /Script execution timed out/i.test(msg);
+}
+
+// ── Shared batched watchdog runner (U2) ──────────────────────────────────────
+// Wraps ~100 ticks of synchronous bot+engine execution inside a single timed
+// vm.Script / vm.runInContext call so per-tick overhead is amortized (~2 us/tick).
+export function runTicksWithWatchdog(opts: {
+  world: WorldState;
+  drivers: BotDriver[];
+  maxTicks: number;
+  watchdogMs: number;
+  mode: ResolvedExecutionMode;
+  stepTick: (tickIndex: number) => boolean; // returns true to stop early
+  batchSize?: number;
+}): { timedOut: boolean; errors: string[] } {
+  const batchSize = opts.batchSize ?? WATCHDOG_BATCH_TICKS;
+  const errors: string[] = [];
+  let timedOut = false;
+  let tickIndex = 0;
+  let inBotCode = false;
+  let activeFactionId = "";
+
+  const g = globalThis as Record<string, any>;
+  const stepScript = new vm.Script("__sim_watchdog_batch__()", { filename: "simlab:watchdog-batch" });
+
+  while (tickIndex < opts.maxTicks) {
+    const targetEnd = Math.min(opts.maxTicks, tickIndex + batchSize);
+    const runBatchFn = () => {
+      while (tickIndex < targetEnd) {
+        for (let di = 0; di < opts.drivers.length; di++) {
+          const drv = opts.drivers[di];
+          activeFactionId = drv.factionId;
+          inBotCode = true;
+          const res = drv.runTick(opts.world);
+          inBotCode = false;
+          if (res.error && errors.length < 20) {
+            errors.push(`t=${opts.world.time} [${drv.factionId}]: ${res.error}`);
+          }
+          if (res.timedOut) {
+            timedOut = true;
+          }
+        }
+        inBotCode = false;
+        const stop = opts.stepTick(tickIndex);
+        tickIndex++;
+        if (stop) {
+          tickIndex = opts.maxTicks;
+          return;
+        }
+      }
+    };
+
+    const prevFn = g.__sim_watchdog_batch__;
+    g.__sim_watchdog_batch__ = runBatchFn;
+    try {
+      stepScript.runInThisContext({ timeout: opts.watchdogMs });
+    } catch (err: any) {
+      if (isWatchdogTimeoutError(err)) {
+        timedOut = true;
+        const facId = inBotCode ? activeFactionId : opts.drivers[0]?.factionId ?? "blue";
+        const fac = opts.world.factions[facId];
+        if (fac) fac.nonDeterministic = true;
+        const msg = `Watchdog timeout (${opts.watchdogMs}ms) ${inBotCode ? `in bot '${facId}'` : "in engine"} at tick ${opts.world.time}`;
+        recordBotError(opts.world, facId, msg, err?.stack);
+        if (errors.length < 20) errors.push(msg);
+        inBotCode = false;
+        // Finish the interrupted tick cleanly so engine state is never half-updated
+        const stop = opts.stepTick(tickIndex);
+        tickIndex++;
+        if (stop) break;
+      } else {
+        throw err;
+      }
+    } finally {
+      if (prevFn === undefined) delete g.__sim_watchdog_batch__;
+      else g.__sim_watchdog_batch__ = prevFn;
+    }
+  }
+
+  return { timedOut, errors };
+}
+
+// ── FastRealmDriver (Approach C — Native V8 Speed) ───────────────────────────
+export class FastRealmDriver implements BotDriver {
+  readonly factionId: string;
+  readonly kind = "fast" as const;
+  private realm: ScreepsRealm;
+  private loopFn!: () => void;
+  private savedGlobals = new Map<string, { had: boolean; value: any }>();
+  private origMathRandom: () => number;
+  private worldRef: WorldState;
+  private botPath: string;
+  private weights?: Record<string, number>;
+  private quiet: boolean;
+  private cpuMode: CpuMode;
+  private seededRandom: () => number;
+  private globalResetTicks: Set<number>;
+
+  constructor(opts: {
+    factionId: string;
+    botPath: string;
+    world: WorldState;
+    weights?: Record<string, number>;
+    initialMemory?: Record<string, any>;
+    quiet?: boolean;
+    cpuMode?: CpuMode;
+    globalResetAtTicks?: number[];
+  }) {
+    this.factionId = opts.factionId;
+    this.worldRef = opts.world;
+    this.botPath = resolve(opts.botPath);
+    this.weights = opts.weights;
+    this.quiet = opts.quiet ?? true;
+    this.cpuMode = opts.cpuMode ?? "model";
+    this.origMathRandom = Math.random;
+    this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0);
+    this.globalResetTicks = new Set(opts.globalResetAtTicks ?? []);
+
+    if (opts.initialMemory) {
+      const m = JSON.parse(JSON.stringify(opts.initialMemory));
+      if (opts.weights) mergeWeightsOverride(m, opts.weights);
+      opts.world.factions[opts.factionId].rawMemory = JSON.stringify(m);
+    } else if (opts.weights && !opts.world.factions[opts.factionId].rawMemory) {
+      const m: Record<string, any> = {};
+      mergeWeightsOverride(m, opts.weights);
+      opts.world.factions[opts.factionId].rawMemory = JSON.stringify(m);
+    }
+
+    this.realm = createScreepsRealm({
+      factionId: opts.factionId,
+      getWorld: () => this.worldRef,
+      emitIntent: (i) => {
+        this.worldRef.intents.push({ ...i, seq: this.worldRef.intentSeq++ });
+      },
+    });
+
+    this.evaluateBundle();
+  }
+
+  private evaluateBundle(): void {
+    const botDir = dirname(this.botPath);
+    const code = readFileSync(this.botPath, "utf8");
+    const g = globalThis as Record<string, any>;
+    const toInstall: Record<string, any> = {
+      ...this.realm.globals,
+      _: realLodash,
+      global: g,
+      __SIM_WEIGHTS__: this.weights ?? null,
+    };
+    for (const key of Object.keys(toInstall)) {
+      if (!this.savedGlobals.has(key)) {
+        this.savedGlobals.set(key, {
+          had: Object.prototype.hasOwnProperty.call(g, key),
+          value: g[key],
+        });
+      }
+      g[key] = toInstall[key];
+    }
+    for (const key of ["Game", "Memory", "RawMemory", "InterShardMemory"]) {
+      if (!this.savedGlobals.has(key)) {
+        this.savedGlobals.set(key, {
+          had: Object.prototype.hasOwnProperty.call(g, key),
+          value: g[key],
+        });
+      }
+    }
+    Math.random = this.seededRandom;
+
+    const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet);
+    const evalFile = (filePath: string, reqFn: (id: string) => any) => {
+      const mod: { exports: any } = { exports: {} };
+      const fileCode = readFileSync(filePath, "utf8");
+      const fn = new Function(
+        "exports",
+        "require",
+        "module",
+        "__filename",
+        "__dirname",
+        "console",
+        fileCode,
+      );
+      fn(mod.exports, reqFn, mod, filePath, dirname(filePath), capturedConsole);
+      return mod.exports;
+    };
+
+    const req = makeBotRequire(botDir, evalFile);
+    const mod: { exports: any } = { exports: {} };
+    const fn = new Function(
+      "exports",
+      "require",
+      "module",
+      "__filename",
+      "__dirname",
+      "console",
+      code,
+    );
+    fn(mod.exports, req, mod, this.botPath, botDir, capturedConsole);
+    if (typeof mod.exports?.loop !== "function") {
+      throw new Error(`Bot at ${this.botPath} does not export a 'loop' function`);
+    }
+    this.loopFn = mod.exports.loop;
+  }
+
+  resetGlobal(world: WorldState): void {
+    this.worldRef = world;
+    this.evaluateBundle();
+  }
+
+  runTick(world: WorldState): TickRunResult {
+    this.worldRef = world;
+    if (this.globalResetTicks.has(world.time)) {
+      this.resetGlobal(world);
+    }
+    const faction = world.factions[this.factionId];
+    const g = globalThis as Record<string, any>;
+    const visibleRooms = computeFactionVision(world, this.factionId);
+    const start = performance.now();
+    const ctx = this.realm.buildTickContext({
+      visibleRooms,
+      tickStartMs: start,
+      getNowMs: () => performance.now(),
+      cpuMode: this.cpuMode,
+    });
+
+    let overrideMem: Record<string, any> | undefined;
+    g.Game = ctx.Game;
+    g.RawMemory = ctx.RawMemory;
+    g.InterShardMemory = ctx.InterShardMemory;
+    Object.defineProperty(g, "Memory", {
+      configurable: true,
+      get: () => {
+        if (overrideMem !== undefined) return overrideMem;
+        const m = ctx.getMemory();
+        if (this.weights) mergeWeightsOverride(m, this.weights);
+        return m;
+      },
+      set: (val: any) => {
+        overrideMem = val;
+      },
+    });
+
+    Math.random = this.seededRandom;
+    let error: string | undefined;
+    let timedOut = false;
+    try {
+      this.loopFn();
+    } catch (e: any) {
+      if (isWatchdogTimeoutError(e)) {
+        timedOut = true;
+        faction.nonDeterministic = true;
+      }
+      error = e?.stack || String(e);
+      recordBotError(world, this.factionId, e?.message || String(e), e?.stack);
+    }
+    const jsCpuMs = Math.max(0, performance.now() - start);
+    saveMemoryEndOfTick(
+      world,
+      this.factionId,
+      overrideMem !== undefined || ctx.isMemoryAccessed(),
+      () => (overrideMem !== undefined ? overrideMem : ctx.getMemory()),
+    );
+    const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
+    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
+    return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
+  }
+
+  inspectGlobal(expr: string): any {
+    const fn = new Function(`return (${expr});`);
+    return fn();
+  }
+
+  dispose(): void {
+    Math.random = this.origMathRandom;
+    const g = globalThis as Record<string, any>;
+    for (const [key, prev] of this.savedGlobals.entries()) {
+      if (prev.had) {
+        Object.defineProperty(g, key, { configurable: true, writable: true, enumerable: true, value: prev.value });
+      } else {
+        delete g[key];
+      }
+    }
+    this.savedGlobals.clear();
+  }
+}
+
+// ── VmSandboxDriver (Approach A — Multi-Bot Isolated VM Context) ────────────
+export class VmSandboxDriver implements BotDriver {
+  readonly factionId: string;
+  readonly kind = "vm" as const;
+  private realm: ScreepsRealm;
+  private sandbox!: vm.Context;
+  private sandboxObj!: Record<string, any>;
+  private loopScript: vm.Script;
+  private worldRef: WorldState;
+  private botPath: string;
+  private weights?: Record<string, number>;
+  private quiet: boolean;
+  private timeoutMs: number;
+  private cpuMode: CpuMode;
+  private seededRandom: () => number;
+  private globalResetTicks: Set<number>;
+
+  constructor(opts: {
+    factionId: string;
+    botPath: string;
+    world: WorldState;
+    weights?: Record<string, number>;
+    initialMemory?: Record<string, any>;
+    quiet?: boolean;
+    timeoutMs?: number;
+    cpuMode?: CpuMode;
+    globalResetAtTicks?: number[];
+  }) {
+    this.factionId = opts.factionId;
+    this.worldRef = opts.world;
+    this.botPath = resolve(opts.botPath);
+    this.weights = opts.weights;
+    this.quiet = opts.quiet ?? true;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_WATCHDOG_MS;
+    this.cpuMode = opts.cpuMode ?? "model";
+    this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0);
+    this.globalResetTicks = new Set(opts.globalResetAtTicks ?? []);
+    this.loopScript = new vm.Script("__sim_loop()", { filename: `${opts.factionId}:loop` });
+
+    if (opts.initialMemory) {
+      const m = JSON.parse(JSON.stringify(opts.initialMemory));
+      if (opts.weights) mergeWeightsOverride(m, opts.weights);
+      opts.world.factions[opts.factionId].rawMemory = JSON.stringify(m);
+    } else if (opts.weights && !opts.world.factions[opts.factionId].rawMemory) {
+      const m: Record<string, any> = {};
+      mergeWeightsOverride(m, opts.weights);
+      opts.world.factions[opts.factionId].rawMemory = JSON.stringify(m);
+    }
+
+    this.realm = createScreepsRealm({
+      factionId: opts.factionId,
+      getWorld: () => this.worldRef,
+      emitIntent: (i) => {
+        this.worldRef.intents.push({ ...i, seq: this.worldRef.intentSeq++ });
+      },
+    });
+
+    this.evaluateBundle();
+  }
+
+  private evaluateBundle(): void {
+    const botDir = dirname(this.botPath);
+    const code = readFileSync(this.botPath, "utf8");
+    const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet);
+
+    const sandboxObj: Record<string, any> = {
+      ...this.realm.globals,
+      _: realLodash,
+      console: capturedConsole,
+      __SIM_WEIGHTS__: this.weights ?? null,
+      Memory: {},
+      Game: {},
+      RawMemory: {},
+      InterShardMemory: {},
+      setTimeout,
+      clearTimeout,
+    };
+    // Seed Math.random inside the VM context without mutating host Math.random
+    sandboxObj.global = sandboxObj;
+    sandboxObj.globalThis = sandboxObj;
+    this.sandboxObj = sandboxObj;
+    this.sandbox = vm.createContext(sandboxObj);
+    this.sandbox.__sim_rng = this.seededRandom;
+    vm.runInContext("Math.random = __sim_rng;", this.sandbox, { timeout: this.timeoutMs });
+
+    const evalFile = (filePath: string, reqFn: (id: string) => any) => {
+      const fCode = readFileSync(filePath, "utf8");
+      const mod: { exports: any } = { exports: {} };
+      this.sandbox.__sim_mod = mod;
+      this.sandbox.__sim_req = reqFn;
+      this.sandbox.__sim_filename = filePath;
+      this.sandbox.__sim_dirname = dirname(filePath);
+      const wrapped = `(function(exports, require, module, __filename, __dirname){\n${fCode}\n})(__sim_mod.exports, __sim_req, __sim_mod, __sim_filename, __sim_dirname);`;
+      vm.runInContext(wrapped, this.sandbox, { filename: filePath, timeout: this.timeoutMs });
+      return mod.exports;
+    };
+
+    const req = makeBotRequire(botDir, evalFile);
+    const mainMod: { exports: any } = { exports: {} };
+    this.sandbox.__sim_mod = mainMod;
+    this.sandbox.__sim_req = req;
+    this.sandbox.__sim_filename = this.botPath;
+    this.sandbox.__sim_dirname = botDir;
+    const wrapped = `(function(exports, require, module, __filename, __dirname){\n${code}\n})(__sim_mod.exports, __sim_req, __sim_mod, __sim_filename, __sim_dirname);`;
+    vm.runInContext(wrapped, this.sandbox, { filename: this.botPath, timeout: this.timeoutMs });
+
+    if (typeof mainMod.exports?.loop !== "function") {
+      throw new Error(`Bot at ${this.botPath} does not export a 'loop' function`);
+    }
+    this.sandbox.__sim_loop = mainMod.exports.loop;
+  }
+
+  resetGlobal(world: WorldState): void {
+    this.worldRef = world;
+    this.evaluateBundle();
+  }
+
+  runTick(world: WorldState): TickRunResult {
+    this.worldRef = world;
+    if (this.globalResetTicks.has(world.time)) {
+      this.resetGlobal(world);
+    }
+    const faction = world.factions[this.factionId];
+    const visibleRooms = computeFactionVision(world, this.factionId);
+    const start = performance.now();
+    const ctx = this.realm.buildTickContext({
+      visibleRooms,
+      tickStartMs: start,
+      getNowMs: () => performance.now(),
+      cpuMode: this.cpuMode,
+    });
+
+    let overrideMem: Record<string, any> | undefined;
+    this.sandboxObj.Game = ctx.Game;
+    this.sandboxObj.RawMemory = ctx.RawMemory;
+    this.sandboxObj.InterShardMemory = ctx.InterShardMemory;
+    Object.defineProperty(this.sandboxObj, "Memory", {
+      configurable: true,
+      get: () => {
+        if (overrideMem !== undefined) return overrideMem;
+        const m = ctx.getMemory();
+        if (this.weights) mergeWeightsOverride(m, this.weights);
+        return m;
+      },
+      set: (val: any) => {
+        overrideMem = val;
+      },
+    });
+
+    let error: string | undefined;
+    let timedOut = false;
+    try {
+      this.loopScript.runInContext(this.sandbox, { timeout: this.timeoutMs });
+    } catch (e: any) {
+      if (isWatchdogTimeoutError(e)) {
+        timedOut = true;
+        faction.nonDeterministic = true;
+      }
+      error = e?.stack || String(e);
+      recordBotError(world, this.factionId, e?.message || String(e), e?.stack);
+    }
+    const jsCpuMs = Math.max(0, performance.now() - start);
+    saveMemoryEndOfTick(
+      world,
+      this.factionId,
+      overrideMem !== undefined || ctx.isMemoryAccessed(),
+      () => (overrideMem !== undefined ? overrideMem : ctx.getMemory()),
+    );
+    const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
+    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
+    return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
+  }
+
+  inspectGlobal(expr: string): any {
+    return vm.runInContext(expr, this.sandbox, { timeout: 500 });
+  }
+}
+
+// ── ScriptedActorDriver (Zero-overhead TS tactical squads) ───────────────────
+export type ScriptedBehavior =
+  | "raider_pack"
+  | "kiter_duo"
+  | "keeper_hunter"
+  | "ally_defender"
+  | "tower_defender";
+
+export class ScriptedActorDriver implements BotDriver {
+  readonly factionId: string;
+  readonly kind = "scripted" as const;
+  private realm: ScreepsRealm;
+  private behavior: ScriptedBehavior;
+  private worldRef: WorldState;
+
+  constructor(opts: {
+    factionId: string;
+    behavior: ScriptedBehavior;
+    world: WorldState;
+    targetRoom?: string;
+  }) {
+    this.factionId = opts.factionId;
+    this.behavior = opts.behavior;
+    this.worldRef = opts.world;
+    this.realm = createScreepsRealm({
+      factionId: opts.factionId,
+      getWorld: () => this.worldRef,
+      emitIntent: (i) => {
+        this.worldRef.intents.push({ ...i, seq: this.worldRef.intentSeq++ });
+      },
+    });
+  }
+
+  runTick(world: WorldState): TickRunResult {
+    this.worldRef = world;
+    const start = performance.now();
+    const visible = computeFactionVision(world, this.factionId);
+    const ctx = this.realm.buildTickContext({
+      memory: {},
+      visibleRooms: visible,
+      tickStartMs: start,
+      getNowMs: () => performance.now(),
+      cpuMode: "model",
+    });
+    const { Game } = ctx;
+
+    if (this.behavior === "raider_pack" || this.behavior === "kiter_duo") {
+      this.runRaider(Game);
+    } else if (this.behavior === "keeper_hunter") {
+      this.runKeeperHunter(Game);
+    } else if (this.behavior === "ally_defender") {
+      this.runAllyDefender(Game);
+    } else if (this.behavior === "tower_defender") {
+      this.runTowerDefender(Game);
+    }
+
+    const jsCpuMs = Math.max(0, performance.now() - start);
+    const { intentCount, intentCpu, modelCpu } = ctx.getTickIntentStats();
+    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, "model");
+    return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount };
+  }
+
+  private runTowerDefender(Game: any): void {
+    for (const room of Object.values<any>(Game.rooms)) {
+      if (!room.controller?.my) continue;
+      const hostiles = room.find(C.FIND_HOSTILE_CREEPS);
+      const towers = room.find(C.FIND_MY_STRUCTURES, {
+        filter: (s: any) => s.structureType === "tower" && s.store.energy >= 10,
+      });
+      if (hostiles.length > 0) {
+        hostiles.sort((a: any, b: any) => {
+          const ah = a.getActiveBodyparts(C.HEAL);
+          const bh = b.getActiveBodyparts(C.HEAL);
+          if (ah !== bh) return bh - ah;
+          return a.hits - b.hits;
+        });
+        for (const t of towers) t.attack(hostiles[0]);
+      } else {
+        const injured = room.find(C.FIND_MY_CREEPS, { filter: (c: any) => c.hits < c.hitsMax });
+        if (injured.length > 0) {
+          for (const t of towers) t.heal(injured[0]);
+        }
+      }
+      const defenders = room.find(C.FIND_MY_CREEPS);
+      for (const c of defenders) {
+        if (hostiles.length === 0) continue;
+        const target = c.pos.findClosestByRange(hostiles);
+        if (!target) continue;
+        if (c.getActiveBodyparts(C.ATTACK) > 0) {
+          if (c.attack(target) === C.ERR_NOT_IN_RANGE) c.moveTo(target, { maxOps: 600 });
+        }
+        if (c.getActiveBodyparts(C.RANGED_ATTACK) > 0) {
+          const r = c.pos.getRangeTo(target);
+          if (r <= 1) c.rangedMassAttack();
+          else if (r <= 3) c.rangedAttack(target);
+          else c.moveTo(target, { range: 3, maxOps: 600 });
+        }
+        if (c.getActiveBodyparts(C.HEAL) > 0) {
+          const hurt = room.find(C.FIND_MY_CREEPS, { filter: (x: any) => x.hits < x.hitsMax });
+          if (hurt.length > 0) {
+            hurt.sort((a: any, b: any) => a.hits / a.hitsMax - b.hits / b.hitsMax);
+            if (c.heal(hurt[0]) === C.ERR_NOT_IN_RANGE) c.rangedHeal(hurt[0]);
+          } else {
+            c.heal(c);
+          }
+        }
+      }
+    }
+  }
+
+  private runRaider(Game: any): void {
+    const creeps = Object.values<any>(Game.creeps);
+    const injuredAllies = creeps.filter((c) => c.hits < c.hitsMax).sort((a, b) => a.hits / a.hitsMax - b.hits / b.hitsMax);
+    const vanguard = creeps.find((c) => c.getActiveBodyparts(C.WORK) > 0 || c.getActiveBodyparts(C.ATTACK) > 0 || c.getActiveBodyparts(C.RANGED_ATTACK) > 0) ?? creeps[0];
+
+    for (const creep of creeps) {
+      const room = creep.room;
+      if (!room) continue;
+      const hostileCreeps = room.find(C.FIND_HOSTILE_CREEPS);
+      const priorityTargets = room.find(C.FIND_HOSTILE_STRUCTURES, {
+        filter: (s: any) =>
+          s.structureType === "spawn" ||
+          s.structureType === "tower" ||
+          s.structureType === "storage" ||
+          s.structureType === "extension",
+      });
+      const walls = room.find(C.FIND_STRUCTURES, {
+        filter: (s: any) => s.structureType === "rampart" || s.structureType === "constructedWall",
+      });
+
+      const hasWork = creep.getActiveBodyparts(C.WORK) > 0;
+      const hasAttack = creep.getActiveBodyparts(C.ATTACK) > 0;
+      const hasRanged = creep.getActiveBodyparts(C.RANGED_ATTACK) > 0;
+      const hasHeal = creep.getActiveBodyparts(C.HEAL) > 0;
+
+      if (hasHeal && !hasAttack && !hasWork && !hasRanged) {
+        const healTarget = injuredAllies[0] ?? vanguard;
+        if (healTarget) {
+          if (creep.pos.isNearTo(healTarget)) creep.heal(healTarget);
+          else if (creep.pos.inRangeTo(healTarget, 3)) {
+            creep.rangedHeal(healTarget);
+            creep.moveTo(healTarget, { range: 1, maxOps: 500 });
+          } else {
+            creep.moveTo(healTarget, { range: 1, maxOps: 500 });
+          }
+        }
+        continue;
+      }
+
+      if (hasHeal) {
+        const hurt = injuredAllies[0] ?? (creep.hits < creep.hitsMax ? creep : null);
+        if (hurt && creep.pos.isNearTo(hurt)) creep.heal(hurt);
+        else if (hurt && creep.pos.inRangeTo(hurt, 3)) creep.rangedHeal(hurt);
+      }
+
+      const structTarget = creep.pos.findClosestByRange(priorityTargets);
+      const wallTarget = creep.pos.findClosestByRange(walls);
+      const creepTarget = creep.pos.findClosestByRange(hostileCreeps);
+
+      if (hasRanged) {
+        if (creepTarget && creep.pos.inRangeTo(creepTarget, 3)) {
+          if (creep.pos.isNearTo(creepTarget)) creep.rangedMassAttack();
+          else creep.rangedAttack(creepTarget);
+        } else if (structTarget && creep.pos.inRangeTo(structTarget, 3)) {
+          creep.rangedAttack(structTarget);
+        } else if (wallTarget && creep.pos.inRangeTo(wallTarget, 3)) {
+          creep.rangedAttack(wallTarget);
+        }
+
+        if (this.behavior === "kiter_duo" && creepTarget && creep.pos.getRangeTo(creepTarget) <= 2) {
+          const flee = this.realm.globals.PathFinder.search(
+            creep.pos,
+            { pos: creepTarget.pos, range: 3 },
+            { flee: true, maxRooms: 1, maxOps: 300 },
+          );
+          if (flee.path.length > 0) {
+            creep.move(creep.pos.getDirectionTo(flee.path[0]));
+            continue;
+          }
+        }
+      }
+
+      if (hasWork) {
+        const target = wallTarget && (!structTarget || creep.pos.getRangeTo(wallTarget) <= 2)
+          ? wallTarget
+          : structTarget ?? wallTarget;
+        if (target) {
+          if (creep.dismantle(target) === C.ERR_NOT_IN_RANGE) creep.moveTo(target, { range: 1, maxOps: 600 });
+        }
+        continue;
+      }
+
+      if (hasAttack) {
+        const target = creepTarget && creep.pos.getRangeTo(creepTarget) <= 2
+          ? creepTarget
+          : wallTarget && (!structTarget || creep.pos.getRangeTo(wallTarget) <= 2)
+            ? wallTarget
+            : structTarget ?? creepTarget ?? wallTarget;
+        if (target) {
+          if (creep.attack(target) === C.ERR_NOT_IN_RANGE) creep.moveTo(target, { range: 1, maxOps: 600 });
+        }
+        continue;
+      }
+
+      if (hasRanged) {
+        const moveTarget = creepTarget ?? structTarget ?? wallTarget;
+        if (moveTarget && !creep.pos.inRangeTo(moveTarget, 3)) {
+          creep.moveTo(moveTarget, { range: 3, maxOps: 600 });
+        }
+      }
+    }
+  }
+
+  private runKeeperHunter(Game: any): void {
+    const creeps = Object.values<any>(Game.creeps);
+    const injured = creeps.filter((c) => c.hits < c.hitsMax).sort((a, b) => a.hits / a.hitsMax - b.hits / b.hitsMax);
+
+    for (const creep of creeps) {
+      const room = creep.room;
+      if (!room) continue;
+      const keepers = room.find(C.FIND_HOSTILE_CREEPS);
+      const lairs = room.find(C.FIND_STRUCTURES, { filter: (s: any) => s.structureType === "keeperLair" });
+      const sources = room.find(C.FIND_SOURCES_ACTIVE);
+      const minerals = room.find(C.FIND_MINERALS);
+      const containers = room.find(C.FIND_STRUCTURES, { filter: (s: any) => s.structureType === "container" });
+
+      const hasWork = creep.getActiveBodyparts(C.WORK) > 0;
+      const hasCarry = creep.getActiveBodyparts(C.CARRY) > 0;
+      const hasAttack = creep.getActiveBodyparts(C.ATTACK) > 0;
+      const hasRanged = creep.getActiveBodyparts(C.RANGED_ATTACK) > 0;
+      const hasHeal = creep.getActiveBodyparts(C.HEAL) > 0;
+
+      if ((hasWork || hasCarry) && !hasAttack && !hasRanged && !hasHeal) {
+        const nearDanger = keepers.find((k: any) => posRange(k.pos.x, k.pos.y, creep.pos.x, creep.pos.y) <= 4);
+        if (nearDanger) {
+          const flee = this.realm.globals.PathFinder.search(creep.pos, { pos: nearDanger.pos, range: 6 }, { flee: true, maxRooms: 1 });
+          if (flee.path.length > 0) creep.move(creep.pos.getDirectionTo(flee.path[0]));
+          continue;
+        }
+        const safeSources = sources.filter((s: any) => keepers.every((k: any) => s.pos.getRangeTo(k) > 4));
+        const safeMineral = minerals.find((m: any) => m.mineralAmount > 0 && keepers.every((k: any) => m.pos.getRangeTo(k) > 4));
+        const target = safeSources[0] ?? safeMineral;
+        if (hasWork && target) {
+          if (creep.harvest(target) === C.ERR_NOT_IN_RANGE) creep.moveTo(target, { range: 1, maxOps: 500 });
+        }
+        if (hasCarry && (creep.store.getFreeCapacity() ?? 0) === 0 && containers[0]) {
+          if (creep.transfer(containers[0], C.RESOURCE_ENERGY) === C.ERR_NOT_IN_RANGE) creep.moveTo(containers[0], { range: 1 });
+        }
+        continue;
+      }
+
+      if (hasHeal && !hasAttack && !hasRanged) {
+        const fighters = creeps.filter((c) => c.getActiveBodyparts(C.ATTACK) > 0 || c.getActiveBodyparts(C.RANGED_ATTACK) > 0);
+        const healTarget = injured[0] ?? fighters[0];
+        if (healTarget) {
+          if (creep.pos.isNearTo(healTarget)) creep.heal(healTarget);
+          else if (creep.pos.inRangeTo(healTarget, 3)) {
+            creep.rangedHeal(healTarget);
+            creep.moveTo(healTarget, { range: 1, maxOps: 500 });
+          } else {
+            creep.moveTo(healTarget, { range: 1, maxOps: 500 });
+          }
+        }
+        continue;
+      }
+
+      if (hasHeal) {
+        const hurt = injured[0] ?? (creep.hits < creep.hitsMax ? creep : null);
+        if (hurt && creep.pos.isNearTo(hurt)) creep.heal(hurt);
+        else if (hurt && creep.pos.inRangeTo(hurt, 3)) creep.rangedHeal(hurt);
+      }
+
+      const target = creep.pos.findClosestByRange(keepers);
+      if (target) {
+        if (hasAttack && creep.attack(target) === C.ERR_NOT_IN_RANGE) creep.moveTo(target, { range: 1, maxOps: 600 });
+        if (hasRanged) {
+          const r = creep.pos.getRangeTo(target);
+          if (r <= 1) creep.rangedMassAttack();
+          else if (r <= 3) creep.rangedAttack(target);
+          if (!hasAttack) {
+            if (r < 3) {
+              const flee = this.realm.globals.PathFinder.search(creep.pos, { pos: target.pos, range: 3 }, { flee: true, maxRooms: 1 });
+              if (flee.path.length > 0) creep.move(creep.pos.getDirectionTo(flee.path[0]));
+            } else if (r > 3) {
+              creep.moveTo(target, { range: 3, maxOps: 600 });
+            }
+          }
+        }
+      } else if (lairs.length > 0) {
+        lairs.sort((a: any, b: any) => (a.ticksToSpawn ?? 999) - (b.ticksToSpawn ?? 999));
+        if (!creep.pos.isNearTo(lairs[0])) creep.moveTo(lairs[0], { range: 1, maxOps: 600 });
+      }
+    }
+  }
+
+  private runAllyDefender(Game: any): void {
+    const creeps = Object.values<any>(Game.creeps);
+    const injured = creeps.filter((c) => c.hits < c.hitsMax).sort((a, b) => a.hits / a.hitsMax - b.hits / b.hitsMax);
+
+    for (const creep of creeps) {
+      const room = creep.room;
+      if (!room) continue;
+      const hostiles = room.find(C.FIND_HOSTILE_CREEPS);
+      const hasAttack = creep.getActiveBodyparts(C.ATTACK) > 0;
+      const hasRanged = creep.getActiveBodyparts(C.RANGED_ATTACK) > 0;
+      const hasHeal = creep.getActiveBodyparts(C.HEAL) > 0;
+
+      if (hasHeal) {
+        const hurt = injured[0] ?? (creep.hits < creep.hitsMax ? creep : null);
+        if (hurt && creep.pos.isNearTo(hurt)) creep.heal(hurt);
+        else if (hurt && creep.pos.inRangeTo(hurt, 3)) creep.rangedHeal(hurt);
+      }
+
+      const target = creep.pos.findClosestByRange(hostiles);
+      if (target) {
+        if (hasAttack && creep.attack(target) === C.ERR_NOT_IN_RANGE) creep.moveTo(target, { range: 1, maxOps: 600 });
+        if (hasRanged) {
+          const r = creep.pos.getRangeTo(target);
+          if (r <= 1) creep.rangedMassAttack();
+          else if (r <= 3) creep.rangedAttack(target);
+          else if (!hasAttack) creep.moveTo(target, { range: 3, maxOps: 600 });
+        }
+      }
+    }
+  }
+}

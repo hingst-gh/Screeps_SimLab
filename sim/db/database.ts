@@ -1,0 +1,497 @@
+// sim/db/database.ts — Built-in node:sqlite analytics database for Screeps Sim Lab.
+
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import type { RuleDiff } from "../referee/converter.ts";
+
+export const DEFAULT_DB_PATH = resolve("sim/data/simlab.sqlite");
+
+export interface ExperimentRow {
+  id: number;
+  name: string;
+  suite: string;
+  execution_mode: string;
+  workers: number;
+  config_json: string;
+  created_at: string;
+  summary_json: string | null;
+}
+
+export interface RunInsert {
+  experiment_id: number;
+  scenario_name: string;
+  variant_label: string;
+  room_name: string;
+  seed: number;
+  execution_mode: string;
+  engine_mode: string;
+  cpu_model_version: string;
+  ticks_run: number;
+  duration_ms: number;
+  ticks_per_sec: number;
+  bot_time_ms: number;
+  engine_time_ms: number;
+  winner: string;
+  outcome: string;
+  termination_reason: string;
+  failure_diagnosis: string;
+  blue_body_cost: number;
+  blue_boost_cost: number;
+  blue_tower_energy: number;
+  blue_repair_energy: number;
+  blue_energy_harvested: number;
+  own_energy_harvested: number;
+  remote_energy_harvested: number;
+  blue_minerals_harvested: number;
+  blue_damage_dealt: number;
+  damage_taken: number;
+  healing_done: number;
+  blue_structures_lost: number;
+  red_body_cost: number;
+  red_damage_dealt: number;
+  border_bounces: number;
+  spawn_busy_ticks: number;
+  orders_count: number;
+  memory_bytes_last: number;
+  net_efficiency_score: number;
+  rcl_reached: number;
+  rcl_progress: number;
+  avg_cpu_ms: number;
+  avg_model_cpu: number;
+  avg_wall_ms: number;
+  p95_cpu_ms: number;
+  non_deterministic: number;
+  pathfinder_fallback: number;
+  rule_diffs_count: number;
+  bot_console_json: string;
+  bot_errors_json: string;
+  notify_json: string;
+  final_stats_json: string;
+}
+
+const ALLOWED_SORT_COLS = new Set([
+  "net_efficiency_score",
+  "ticks_run",
+  "duration_ms",
+  "ticks_per_sec",
+  "blue_body_cost",
+  "blue_boost_cost",
+  "blue_tower_energy",
+  "blue_energy_harvested",
+  "own_energy_harvested",
+  "remote_energy_harvested",
+  "blue_minerals_harvested",
+  "blue_damage_dealt",
+  "damage_taken",
+  "healing_done",
+  "blue_structures_lost",
+  "border_bounces",
+  "avg_cpu_ms",
+  "avg_model_cpu",
+  "avg_wall_ms",
+  "p95_cpu_ms",
+  "rcl_reached",
+  "id",
+]);
+
+export class SimDatabase {
+  private db: DatabaseSync;
+  readonly dbPath: string;
+
+  constructor(dbPath = DEFAULT_DB_PATH) {
+    this.dbPath = dbPath;
+    if (dbPath !== ":memory:") {
+      const dir = dirname(dbPath);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    if (dbPath !== ":memory:") {
+      this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    }
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS experiments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        suite TEXT NOT NULL,
+        execution_mode TEXT NOT NULL,
+        workers INTEGER NOT NULL,
+        config_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        summary_json TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        experiment_id INTEGER NOT NULL,
+        scenario_name TEXT NOT NULL,
+        variant_label TEXT NOT NULL,
+        room_name TEXT NOT NULL,
+        seed INTEGER NOT NULL,
+        execution_mode TEXT NOT NULL,
+        engine_mode TEXT NOT NULL DEFAULT 'fast',
+        cpu_model_version TEXT NOT NULL DEFAULT '1.0.0',
+        ticks_run INTEGER NOT NULL,
+        duration_ms REAL NOT NULL,
+        ticks_per_sec REAL NOT NULL DEFAULT 0,
+        bot_time_ms REAL NOT NULL DEFAULT 0,
+        engine_time_ms REAL NOT NULL DEFAULT 0,
+        winner TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        termination_reason TEXT NOT NULL,
+        failure_diagnosis TEXT NOT NULL,
+        blue_body_cost INTEGER NOT NULL,
+        blue_boost_cost INTEGER NOT NULL,
+        blue_tower_energy INTEGER NOT NULL,
+        blue_repair_energy INTEGER NOT NULL,
+        blue_energy_harvested INTEGER NOT NULL,
+        own_energy_harvested INTEGER NOT NULL DEFAULT 0,
+        remote_energy_harvested INTEGER NOT NULL DEFAULT 0,
+        blue_minerals_harvested INTEGER NOT NULL,
+        blue_damage_dealt INTEGER NOT NULL,
+        damage_taken INTEGER NOT NULL DEFAULT 0,
+        healing_done INTEGER NOT NULL DEFAULT 0,
+        blue_structures_lost INTEGER NOT NULL,
+        red_body_cost INTEGER NOT NULL,
+        red_damage_dealt INTEGER NOT NULL,
+        border_bounces INTEGER NOT NULL DEFAULT 0,
+        spawn_busy_ticks INTEGER NOT NULL DEFAULT 0,
+        orders_count INTEGER NOT NULL DEFAULT 0,
+        memory_bytes_last INTEGER NOT NULL DEFAULT 0,
+        net_efficiency_score REAL NOT NULL,
+        rcl_reached INTEGER NOT NULL,
+        rcl_progress INTEGER NOT NULL DEFAULT 0,
+        avg_cpu_ms REAL NOT NULL,
+        avg_model_cpu REAL NOT NULL DEFAULT 0,
+        avg_wall_ms REAL NOT NULL DEFAULT 0,
+        p95_cpu_ms REAL NOT NULL,
+        non_deterministic INTEGER NOT NULL DEFAULT 0,
+        pathfinder_fallback INTEGER NOT NULL DEFAULT 0,
+        rule_diffs_count INTEGER NOT NULL DEFAULT 0,
+        bot_console_json TEXT NOT NULL DEFAULT '[]',
+        bot_errors_json TEXT NOT NULL DEFAULT '[]',
+        notify_json TEXT NOT NULL DEFAULT '[]',
+        final_stats_json TEXT NOT NULL,
+        FOREIGN KEY (experiment_id) REFERENCES experiments(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS rule_diffs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        tick INTEGER NOT NULL,
+        room_name TEXT NOT NULL,
+        object_id TEXT NOT NULL,
+        object_type TEXT NOT NULL,
+        field TEXT NOT NULL,
+        fast_value TEXT,
+        ref_value TEXT,
+        FOREIGN KEY (run_id) REFERENCES runs(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS run_timeseries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        tick INTEGER NOT NULL,
+        metrics_json TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES runs(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        tick INTEGER NOT NULL,
+        room_name TEXT NOT NULL,
+        label TEXT NOT NULL,
+        png_path TEXT NOT NULL,
+        svg_path TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES runs(id)
+      );
+    `);
+
+    // Add columns safely if opening an older DB
+    const existingCols = new Set(
+      (this.db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const additions: Array<[string, string]> = [
+      ["engine_mode", "TEXT NOT NULL DEFAULT 'fast'"],
+      ["cpu_model_version", "TEXT NOT NULL DEFAULT '1.0.0'"],
+      ["ticks_per_sec", "REAL NOT NULL DEFAULT 0"],
+      ["bot_time_ms", "REAL NOT NULL DEFAULT 0"],
+      ["engine_time_ms", "REAL NOT NULL DEFAULT 0"],
+      ["own_energy_harvested", "INTEGER NOT NULL DEFAULT 0"],
+      ["remote_energy_harvested", "INTEGER NOT NULL DEFAULT 0"],
+      ["damage_taken", "INTEGER NOT NULL DEFAULT 0"],
+      ["healing_done", "INTEGER NOT NULL DEFAULT 0"],
+      ["border_bounces", "INTEGER NOT NULL DEFAULT 0"],
+      ["spawn_busy_ticks", "INTEGER NOT NULL DEFAULT 0"],
+      ["orders_count", "INTEGER NOT NULL DEFAULT 0"],
+      ["memory_bytes_last", "INTEGER NOT NULL DEFAULT 0"],
+      ["rcl_progress", "INTEGER NOT NULL DEFAULT 0"],
+      ["avg_model_cpu", "REAL NOT NULL DEFAULT 0"],
+      ["avg_wall_ms", "REAL NOT NULL DEFAULT 0"],
+      ["non_deterministic", "INTEGER NOT NULL DEFAULT 0"],
+      ["pathfinder_fallback", "INTEGER NOT NULL DEFAULT 0"],
+      ["rule_diffs_count", "INTEGER NOT NULL DEFAULT 0"],
+      ["bot_console_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["bot_errors_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["notify_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ];
+    for (const [col, spec] of additions) {
+      if (!existingCols.has(col)) {
+        this.db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${spec};`);
+      }
+    }
+  }
+
+  createExperiment(opts: {
+    name: string;
+    suite: string;
+    executionMode: string;
+    workers: number;
+    config: Record<string, any>;
+  }): number {
+    const stmt = this.db.prepare(
+      `INSERT INTO experiments (name, suite, execution_mode, workers, config_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    const res = stmt.run(
+      opts.name,
+      opts.suite,
+      opts.executionMode,
+      opts.workers,
+      JSON.stringify(opts.config),
+      new Date().toISOString(),
+    );
+    return Number(res.lastInsertRowid);
+  }
+
+  finalizeExperiment(experimentId: number, summary: Record<string, any>): void {
+    this.db
+      .prepare("UPDATE experiments SET summary_json = ? WHERE id = ?")
+      .run(JSON.stringify(summary), experimentId);
+  }
+
+  insertRun(run: RunInsert): number {
+    const stmt = this.db.prepare(`
+      INSERT INTO runs (
+        experiment_id, scenario_name, variant_label, room_name, seed, execution_mode,
+        engine_mode, cpu_model_version, ticks_run, duration_ms, ticks_per_sec, bot_time_ms, engine_time_ms,
+        winner, outcome, termination_reason, failure_diagnosis,
+        blue_body_cost, blue_boost_cost, blue_tower_energy, blue_repair_energy,
+        blue_energy_harvested, own_energy_harvested, remote_energy_harvested,
+        blue_minerals_harvested, blue_damage_dealt, damage_taken, healing_done, blue_structures_lost,
+        red_body_cost, red_damage_dealt, border_bounces, spawn_busy_ticks, orders_count, memory_bytes_last,
+        net_efficiency_score, rcl_reached, rcl_progress,
+        avg_cpu_ms, avg_model_cpu, avg_wall_ms, p95_cpu_ms,
+        non_deterministic, pathfinder_fallback, rule_diffs_count,
+        bot_console_json, bot_errors_json, notify_json, final_stats_json
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?
+      )
+    `);
+    const res = stmt.run(
+      run.experiment_id, run.scenario_name, run.variant_label, run.room_name, run.seed, run.execution_mode,
+      run.engine_mode, run.cpu_model_version, run.ticks_run, run.duration_ms, run.ticks_per_sec, run.bot_time_ms, run.engine_time_ms,
+      run.winner, run.outcome, run.termination_reason, run.failure_diagnosis,
+      run.blue_body_cost, run.blue_boost_cost, run.blue_tower_energy, run.blue_repair_energy,
+      run.blue_energy_harvested, run.own_energy_harvested, run.remote_energy_harvested,
+      run.blue_minerals_harvested, run.blue_damage_dealt, run.damage_taken, run.healing_done, run.blue_structures_lost,
+      run.red_body_cost, run.red_damage_dealt, run.border_bounces, run.spawn_busy_ticks, run.orders_count, run.memory_bytes_last,
+      run.net_efficiency_score, run.rcl_reached, run.rcl_progress,
+      run.avg_cpu_ms, run.avg_model_cpu, run.avg_wall_ms, run.p95_cpu_ms,
+      run.non_deterministic, run.pathfinder_fallback, run.rule_diffs_count,
+      run.bot_console_json, run.bot_errors_json, run.notify_json, run.final_stats_json,
+    );
+    return Number(res.lastInsertRowid);
+  }
+
+  insertRuleDiffsBatch(runId: number, diffs: RuleDiff[]): void {
+    if (diffs.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO rule_diffs (run_id, tick, room_name, object_id, object_type, field, fast_value, ref_value)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const d of diffs) {
+        stmt.run(runId, d.tick, d.roomName, d.objectId, d.objectType, d.field, JSON.stringify(d.fastValue), JSON.stringify(d.refValue));
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  insertTimeseriesBatch(runId: number, rows: Array<{ tick: number; metrics: Record<string, any> }>): void {
+    if (rows.length === 0) return;
+    const stmt = this.db.prepare(
+      "INSERT INTO run_timeseries (run_id, tick, metrics_json) VALUES (?, ?, ?)",
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const r of rows) stmt.run(runId, r.tick, JSON.stringify(r.metrics));
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  insertSnapshot(opts: {
+    runId: number;
+    tick: number;
+    roomName: string;
+    label: string;
+    pngPath: string;
+    svgPath: string;
+  }): number {
+    const res = this.db
+      .prepare(
+        "INSERT INTO snapshots (run_id, tick, room_name, label, png_path, svg_path) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(opts.runId, opts.tick, opts.roomName, opts.label, opts.pngPath, opts.svgPath);
+    return Number(res.lastInsertRowid);
+  }
+
+  getRunById(runId: number): any {
+    const run = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
+    if (!run) return null;
+    const snapshots = this.db.prepare("SELECT * FROM snapshots WHERE run_id = ? ORDER BY tick").all(runId);
+    const ruleDiffs = this.db.prepare("SELECT * FROM rule_diffs WHERE run_id = ? ORDER BY tick").all(runId);
+    return { ...run, snapshots, ruleDiffs };
+  }
+
+  queryRuns(opts: {
+    experimentId?: number;
+    suite?: string;
+    sort?: string;
+    order?: "ASC" | "DESC";
+    limit?: number;
+  } = {}): any[] {
+    const sortCol = ALLOWED_SORT_COLS.has(opts.sort ?? "") ? opts.sort! : "net_efficiency_score";
+    const order = opts.order === "ASC" ? "ASC" : "DESC";
+    const limit = Math.min(500, Math.max(1, opts.limit ?? 20));
+    const where: string[] = [];
+    const params: any[] = [];
+    if (opts.experimentId !== undefined) {
+      where.push("r.experiment_id = ?");
+      params.push(opts.experimentId);
+    }
+    if (opts.suite) {
+      where.push("e.suite = ?");
+      params.push(opts.suite);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const sql = `
+      SELECT r.*, e.suite, e.name AS experiment_name
+      FROM runs r
+      JOIN experiments e ON e.id = r.experiment_id
+      ${whereSql}
+      ORDER BY r.${sortCol} ${order}
+      LIMIT ?
+    `;
+    params.push(limit);
+    return this.db.prepare(sql).all(...params);
+  }
+
+  compareExperiments(expA: number, expB: number): Record<string, any> {
+    const summarize = (id: number) => {
+      const exp = this.db.prepare("SELECT * FROM experiments WHERE id = ?").get(id) as ExperimentRow | undefined;
+      if (!exp) throw new Error(`Experiment ${id} not found`);
+      const agg = this.db
+        .prepare(`
+          SELECT
+            COUNT(*) AS runs,
+            SUM(CASE WHEN winner = 'blue' THEN 1 ELSE 0 END) AS blue_wins,
+            MIN(cpu_model_version) AS cpu_model_version,
+            AVG(net_efficiency_score) AS avg_efficiency,
+            AVG(rcl_reached) AS avg_rcl,
+            AVG(rcl_progress) AS avg_rcl_progress,
+            AVG(blue_body_cost + blue_boost_cost) AS avg_blue_cost,
+            AVG(blue_tower_energy) AS avg_tower_energy,
+            AVG(blue_repair_energy) AS avg_repair_energy,
+            AVG(blue_energy_harvested) AS avg_energy_harvested,
+            AVG(own_energy_harvested) AS avg_own_energy_harvested,
+            AVG(remote_energy_harvested) AS avg_remote_energy_harvested,
+            AVG(blue_damage_dealt) AS avg_damage_dealt,
+            AVG(damage_taken) AS avg_damage_taken,
+            AVG(healing_done) AS avg_healing_done,
+            AVG(blue_structures_lost) AS avg_structures_lost,
+            AVG(border_bounces) AS avg_border_bounces,
+            AVG(spawn_busy_ticks) AS avg_spawn_busy_ticks,
+            AVG(orders_count) AS avg_orders_count,
+            AVG(memory_bytes_last) AS avg_memory_bytes,
+            AVG(avg_model_cpu) AS avg_model_cpu,
+            AVG(avg_wall_ms) AS avg_wall_ms,
+            AVG(ticks_run) AS avg_ticks,
+            SUM(rule_diffs_count) AS total_rule_diffs
+          FROM runs WHERE experiment_id = ?
+        `)
+        .get(id);
+      return { experiment: exp, metrics: agg };
+    };
+    const a = summarize(expA);
+    const b = summarize(expB);
+    const warnings: string[] = [];
+    if (a.metrics.cpu_model_version !== b.metrics.cpu_model_version) {
+      warnings.push(
+        `CPU model version mismatch: experiment ${expA} used '${a.metrics.cpu_model_version}', experiment ${expB} used '${b.metrics.cpu_model_version}'.`,
+      );
+    }
+    const diff = (k: string, dec = 2) => Number(((b.metrics[k] ?? 0) - (a.metrics[k] ?? 0)).toFixed(dec));
+    return {
+      warnings,
+      a,
+      b,
+      delta: {
+        blue_wins: (b.metrics.blue_wins ?? 0) - (a.metrics.blue_wins ?? 0),
+        avg_efficiency: diff("avg_efficiency"),
+        avg_rcl: diff("avg_rcl"),
+        avg_rcl_progress: diff("avg_rcl_progress"),
+        avg_blue_cost: diff("avg_blue_cost"),
+        avg_tower_energy: diff("avg_tower_energy"),
+        avg_repair_energy: diff("avg_repair_energy"),
+        avg_energy_harvested: diff("avg_energy_harvested"),
+        avg_own_energy_harvested: diff("avg_own_energy_harvested"),
+        avg_remote_energy_harvested: diff("avg_remote_energy_harvested"),
+        avg_damage_dealt: diff("avg_damage_dealt"),
+        avg_damage_taken: diff("avg_damage_taken"),
+        avg_healing_done: diff("avg_healing_done"),
+        avg_structures_lost: diff("avg_structures_lost"),
+        avg_border_bounces: diff("avg_border_bounces"),
+        avg_spawn_busy_ticks: diff("avg_spawn_busy_ticks"),
+        avg_orders_count: diff("avg_orders_count"),
+        avg_memory_bytes: diff("avg_memory_bytes", 0),
+        avg_model_cpu: diff("avg_model_cpu", 4),
+        avg_wall_ms: diff("avg_wall_ms", 4),
+      },
+    };
+  }
+
+  runRawReadOnlyQuery(sql: string): any[] {
+    const trimmed = sql.trim().replace(/;+$/, "");
+    if (!/^(SELECT|WITH|EXPLAIN|PRAGMA)\b/i.test(trimmed)) {
+      throw new Error("Only read-only SELECT/WITH/EXPLAIN/PRAGMA queries are permitted in `sim query --sql`.");
+    }
+    return this.db.prepare(trimmed).all();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

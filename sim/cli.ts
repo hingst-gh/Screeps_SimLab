@@ -1,0 +1,522 @@
+// sim/cli.ts — Claude-first CLI for Unified Screeps Sim Lab.
+// Usage: npm run sim -- <subcommand> [options]
+
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { pathToFileURL } from "node:url";
+import { SimDatabase, DEFAULT_DB_PATH } from "./db/database.ts";
+import { BUILTIN_SUITES, buildSuite } from "./scenarios/suites.ts";
+import { runBatchWithPool, defaultWorkerCount } from "./runner/pool.ts";
+import { runMatch } from "./runner/matchRunner.ts";
+import { startLiveCameraServer } from "./ui/liveServer.ts";
+import { importRoomFromScreeps } from "./maps/roomImporter.ts";
+import { exportRoomBlueprint, generateStandardRoom, loadRoomBlueprint } from "./maps/mapGenerator.ts";
+import { createFactionState, createWorldState } from "./engine/worldState.ts";
+import { FastRealmDriver } from "./runtime/botDrivers.ts";
+import { resolveTick } from "./engine/tickResolver.ts";
+import { formatExclusionsNotice } from "./referee/exclusions.ts";
+import type { CpuMode } from "./engine/apiFactory.ts";
+import type { ExecutionMode } from "./runtime/botDrivers.ts";
+import type { EngineMode, ScenarioSpec, SweepConfigFile } from "./scenarios/types.ts";
+
+interface ParsedArgs {
+  positional: string[];
+  flags: Record<string, string | boolean>;
+  multiFlags: Record<string, string[]>;
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  const multiFlags: Record<string, string[]> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq >= 0) {
+        const k = a.slice(2, eq);
+        const v = a.slice(eq + 1);
+        flags[k] = v;
+        (multiFlags[k] ??= []).push(v);
+      } else {
+        const key = a.slice(2);
+        const next = argv[i + 1];
+        if (next && !next.startsWith("--")) {
+          flags[key] = next;
+          (multiFlags[key] ??= []).push(next);
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positional.push(a);
+    }
+  }
+  return { positional, flags, multiFlags };
+}
+
+function strFlag(flags: Record<string, string | boolean>, k: string): string | undefined {
+  const v = flags[k];
+  return typeof v === "string" ? v : undefined;
+}
+
+function numFlag(flags: Record<string, string | boolean>, k: string): number | undefined {
+  const v = strFlag(flags, k);
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function printHelp(): void {
+  process.stdout.write(`Unified Screeps Sim Lab CLI
+
+Usage:
+  npm run sim -- list-scenarios [--json]
+  npm run sim -- run <suite-or-file> --bot <path> [--opponent <path> ...]
+                     [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
+                     [--cpu model|wall] [--watchdog-ms N] [--fail-on-error]
+                     [--workers N] [--ticks N] [--limit N] [--seed N]
+                     [--live] [--port 4321] [--snapshot-every N] [--snapshots-dir PATH]
+                     [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
+  npm run sim -- sweep <sweep.json> [--workers N] [--ticks N] [--mode auto|vm|fast] [--db PATH] [--json]
+  npm run sim -- query [--experiment ID] [--suite NAME] [--top N] [--sort COL] [--sql SELECT...] [--db PATH] [--json]
+  npm run sim -- compare <expA> <expB> [--db PATH] [--json]
+  npm run sim -- snapshot [--scenario SUITE_OR_FILE] [--bot PATH] [--tick N] [--out DIR] [--json]
+  npm run sim -- snapshot-base --bot <path> [--ticks 1000] [--room W1N1] [--seed 42] [--out FILE] [--json]
+  npm run sim -- import-room <roomName> [--shard shard3] [--server https://screeps.com] [--json]
+
+Suites: ${BUILTIN_SUITES.map((s) => s.name).join(", ")}
+`);
+}
+
+async function loadScenariosFromTarget(
+  target: string,
+  opts: {
+    botPath?: string;
+    opponentPaths?: string[];
+    opponentPath?: string;
+    mode?: ExecutionMode;
+    engineMode?: EngineMode;
+    cpuMode?: CpuMode;
+    watchdogMs?: number;
+    shadowEvery?: number;
+    maxTicks?: number;
+    seed?: number;
+    limit?: number;
+    weights?: Record<string, number>;
+    useScriptedBaseline?: boolean;
+  },
+): Promise<ScenarioSpec[]> {
+  if (BUILTIN_SUITES.some((s) => s.name === target) || target === "economy-benchmark" || target === "bot-arena") {
+    return buildSuite(target, opts);
+  }
+  const abs = resolve(target);
+  if (!existsSync(abs)) {
+    throw new Error(`Unknown suite or missing scenario file: ${target}`);
+  }
+  if (abs.endsWith(".json")) {
+    const raw = JSON.parse(readFileSync(abs, "utf8"));
+    const list: ScenarioSpec[] = Array.isArray(raw) ? raw : [raw];
+    return list.map((s) => ({
+      ...s,
+      executionMode: opts.mode ?? s.executionMode ?? "auto",
+      engineMode: opts.engineMode ?? s.engineMode ?? "fast",
+      cpuMode: opts.cpuMode ?? s.cpuMode ?? "model",
+      watchdogMs: opts.watchdogMs ?? s.watchdogMs,
+      shadowEvery: opts.shadowEvery ?? s.shadowEvery,
+      maxTicks: opts.maxTicks ?? s.maxTicks,
+    }));
+  }
+  const mod = await import(pathToFileURL(abs).href);
+  const val = typeof mod.default === "function" ? mod.default(opts) : mod.default ?? mod.scenarios;
+  const list: ScenarioSpec[] = Array.isArray(val) ? val : [val];
+  return opts.limit ? list.slice(0, opts.limit) : list;
+}
+
+function outputJsonOrTable(asJson: boolean, data: any, humanLine?: string): void {
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+  } else if (humanLine) {
+    process.stdout.write(`${humanLine}\n`);
+  } else {
+    process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+  }
+}
+
+async function main(): Promise<void> {
+  const { positional, flags, multiFlags } = parseArgs(process.argv.slice(2));
+  const cmd = positional[0];
+  const asJson = Boolean(flags.json);
+  const dbPath = strFlag(flags, "db") ?? DEFAULT_DB_PATH;
+
+  if (!cmd || cmd === "help" || flags.help) {
+    printHelp();
+    return;
+  }
+
+  if (cmd === "list-scenarios") {
+    outputJsonOrTable(
+      asJson,
+      BUILTIN_SUITES,
+      BUILTIN_SUITES.map((s) => `  ${s.name.padEnd(20)} [${s.defaultMode}, ${s.defaultTicks}t] ${s.description}`).join("\n"),
+    );
+    return;
+  }
+
+  if (cmd === "run") {
+    const target = positional[1];
+    if (!target) throw new Error("Missing suite or scenario file. Try: npm run sim -- list-scenarios");
+    const mode = (strFlag(flags, "mode") ?? "auto") as ExecutionMode;
+    const engineMode = (strFlag(flags, "engine") ?? "fast") as EngineMode;
+    const cpuMode = (strFlag(flags, "cpu") ?? "model") as CpuMode;
+    const watchdogMs = numFlag(flags, "watchdog-ms");
+    const shadowEvery = numFlag(flags, "shadow");
+    const failOnError = Boolean(flags["fail-on-error"]);
+    const workers = numFlag(flags, "workers") ?? defaultWorkerCount();
+    const maxTicks = numFlag(flags, "ticks");
+    const limit = numFlag(flags, "limit");
+    const seed = numFlag(flags, "seed");
+    const botPath = strFlag(flags, "bot");
+    const opponentPaths = multiFlags.opponent ?? [];
+    const weightsRaw = strFlag(flags, "weights");
+    const weights = weightsRaw ? JSON.parse(weightsRaw) : undefined;
+    const useScriptedBaseline = Boolean(flags["scripted-baseline"]);
+    const snapshotEvery = numFlag(flags, "snapshot-every");
+    const snapshotsDir = strFlag(flags, "snapshots-dir") ?? resolve("sim/snapshots");
+    const live = Boolean(flags.live);
+    const port = numFlag(flags, "port") ?? 4321;
+    const expName = strFlag(flags, "name") ?? `${target}_${new Date().toISOString().slice(11, 19)}`;
+
+    if (shadowEvery && shadowEvery > 0 && !asJson) {
+      process.stdout.write(`[shadow=${shadowEvery}] ${formatExclusionsNotice()}\n`);
+    }
+
+    const scenarios = await loadScenariosFromTarget(target, {
+      botPath,
+      opponentPaths,
+      mode,
+      engineMode,
+      cpuMode,
+      watchdogMs,
+      shadowEvery,
+      maxTicks,
+      seed,
+      limit,
+      weights,
+      useScriptedBaseline,
+    });
+
+    const db = new SimDatabase(dbPath);
+    const experimentId = db.createExperiment({
+      name: expName,
+      suite: scenarios[0]?.suite ?? target,
+      executionMode: mode,
+      workers,
+      config: { target, mode, engineMode, cpuMode, shadowEvery, watchdogMs, workers, maxTicks, limit, seed, weights },
+    });
+
+    const liveServer = live
+      ? await startLiveCameraServer({
+          port,
+          workerCount: Math.min(workers, scenarios.length),
+          totalRuns: scenarios.length,
+        })
+      : null;
+
+    if (liveServer && !asJson) {
+      process.stdout.write(`Live cameras: ${liveServer.url}\n`);
+    }
+
+    try {
+      const { results, durationMs, ratePerMin } = await runBatchWithPool({
+        experimentId,
+        scenarios,
+        workers,
+        db,
+        live,
+        snapshotEvery,
+        snapshotsDir: snapshotEvery ? snapshotsDir : resolve(snapshotsDir),
+        quiet: asJson,
+        onCameraFrame: liveServer ? (f) => liveServer.pushFrame(f) : undefined,
+        onProgress: liveServer
+          ? (done, total, rate) => liveServer.updateProgress(done, total, rate)
+          : undefined,
+      });
+
+      const wins = results.filter((r) => r.winner === "blue").length;
+      const totalErrors = results.reduce((acc, r) => acc + r.botErrors.length, 0);
+      const totalRuleDiffs = results.reduce((acc, r) => acc + r.ruleDiffsCount, 0);
+      const totalBotMs = Number(results.reduce((acc, r) => acc + r.botTimeMs, 0).toFixed(2));
+      const totalEngineMs = Number(results.reduce((acc, r) => acc + r.engineTimeMs, 0).toFixed(2));
+      const avgTicksPerSec = Number(
+        (results.reduce((acc, r) => acc + r.ticksPerSec, 0) / Math.max(1, results.length)).toFixed(1),
+      );
+
+      const summary = {
+        experimentId,
+        suite: scenarios[0]?.suite ?? target,
+        mode,
+        engineMode,
+        cpuMode,
+        shadowEvery: shadowEvery ?? 0,
+        workers,
+        totalRuns: results.length,
+        blueWins: wins,
+        totalBotErrors: totalErrors,
+        totalRuleDiffs,
+        durationMs,
+        ticksPerSec: avgTicksPerSec,
+        botTimeMs: totalBotMs,
+        engineTimeMs: totalEngineMs,
+        ratePerMin,
+        dbPath,
+        topRuns: results
+          .slice()
+          .sort((a, b) => b.netEfficiencyScore - a.netEfficiencyScore)
+          .slice(0, 10)
+          .map((r) => ({
+            runId: r.runId,
+            variantLabel: r.variantLabel,
+            mode: r.executionMode,
+            engineMode: r.engineMode,
+            cpuModelVersion: r.cpuModelVersion,
+            winner: r.winner,
+            outcome: r.outcome,
+            ticksRun: r.ticksRun,
+            ticksPerSec: r.ticksPerSec,
+            botTimeMs: r.botTimeMs,
+            engineTimeMs: r.engineTimeMs,
+            rclReached: r.rclReached,
+            blueEnergyHarvested: r.blueEnergyHarvested,
+            ownEnergyHarvested: r.ownEnergyHarvested,
+            remoteEnergyHarvested: r.remoteEnergyHarvested,
+            borderBounces: r.borderBounces,
+            avgModelCpu: r.avgModelCpu,
+            avgWallMs: r.avgWallMs,
+            nonDeterministic: r.nonDeterministic,
+            pathfinderFallback: r.pathfinderFallback,
+            ruleDiffsCount: r.ruleDiffsCount,
+            botErrorsCount: r.botErrors.length,
+            firstErrors: r.botErrors.slice(0, 10),
+            netEfficiencyScore: r.netEfficiencyScore,
+            failureDiagnosis: r.failureDiagnosis,
+            snapshots: r.snapshots.map((s) => s.pngPath),
+          })),
+      };
+      db.finalizeExperiment(experimentId, summary);
+
+      outputJsonOrTable(
+        asJson,
+        summary,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}`,
+      );
+
+      if (failOnError && totalErrors > 0) {
+        process.exitCode = 1;
+      }
+    } finally {
+      if (liveServer) await liveServer.close();
+      db.close();
+    }
+    return;
+  }
+
+  if (cmd === "sweep") {
+    const cfgPath = positional[1];
+    if (!cfgPath || !existsSync(resolve(cfgPath))) {
+      throw new Error("Usage: npm run sim -- sweep <sweep-config.json>");
+    }
+    const cfg = JSON.parse(readFileSync(resolve(cfgPath), "utf8")) as SweepConfigFile;
+    const mode = (strFlag(flags, "mode") ?? cfg.executionMode ?? "auto") as ExecutionMode;
+    const workers = numFlag(flags, "workers") ?? defaultWorkerCount();
+    const maxTicks = numFlag(flags, "ticks") ?? cfg.maxTicks;
+    const weightsGrid = cfg.weightsGrid && cfg.weightsGrid.length > 0 ? cfg.weightsGrid : [undefined];
+    const seeds = cfg.seeds && cfg.seeds.length > 0 ? cfg.seeds : [100];
+
+    const scenarios: ScenarioSpec[] = [];
+    for (const w of weightsGrid) {
+      for (const seed of seeds) {
+        const list = buildSuite(cfg.suite, {
+          botPath: cfg.botPath ?? strFlag(flags, "bot"),
+          opponentPaths: cfg.opponentPaths,
+          mode,
+          maxTicks,
+          seed,
+          weights: w,
+          limit: 1,
+        });
+        for (const s of list) {
+          if (w) s.variantLabel = `${s.variantLabel} | w=${JSON.stringify(w)}`;
+          scenarios.push(s);
+        }
+      }
+    }
+
+    const db = new SimDatabase(dbPath);
+    const experimentId = db.createExperiment({
+      name: cfg.name,
+      suite: cfg.suite,
+      executionMode: mode,
+      workers,
+      config: cfg as unknown as Record<string, any>,
+    });
+    try {
+      const { results, durationMs, ratePerMin } = await runBatchWithPool({
+        experimentId,
+        scenarios,
+        workers,
+        db,
+        quiet: asJson,
+      });
+      const summary = {
+        experimentId,
+        name: cfg.name,
+        totalRuns: results.length,
+        durationMs,
+        ratePerMin,
+        topRuns: results
+          .slice()
+          .sort((a, b) => b.netEfficiencyScore - a.netEfficiencyScore)
+          .slice(0, 10)
+          .map((r) => ({
+            runId: r.runId,
+            variantLabel: r.variantLabel,
+            netEfficiencyScore: r.netEfficiencyScore,
+            failureDiagnosis: r.failureDiagnosis,
+          })),
+      };
+      db.finalizeExperiment(experimentId, summary);
+      outputJsonOrTable(asJson, summary);
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (cmd === "query") {
+    const db = new SimDatabase(dbPath);
+    try {
+      const rawSql = strFlag(flags, "sql");
+      if (rawSql) {
+        const rows = db.runRawReadOnlyQuery(rawSql);
+        outputJsonOrTable(asJson, rows);
+        return;
+      }
+      const rows = db.queryRuns({
+        experimentId: numFlag(flags, "experiment"),
+        suite: strFlag(flags, "suite"),
+        sort: strFlag(flags, "sort") ?? "net_efficiency_score",
+        limit: numFlag(flags, "top") ?? 10,
+      });
+      outputJsonOrTable(
+        asJson,
+        rows,
+        rows
+          .map(
+            (r) =>
+              `#${r.id} [${r.suite}/${r.execution_mode}/${r.engine_mode}] ${r.variant_label} | ${r.winner} (${r.outcome}) | score=${r.net_efficiency_score} | t/s=${r.ticks_per_sec} | mcpu=${r.avg_model_cpu} | harv=${r.blue_energy_harvested}`,
+          )
+          .join("\n"),
+      );
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (cmd === "compare") {
+    const expA = Number(positional[1]);
+    const expB = Number(positional[2]);
+    if (!Number.isFinite(expA) || !Number.isFinite(expB)) {
+      throw new Error("Usage: npm run sim -- compare <expIdA> <expIdB> [--json]");
+    }
+    const db = new SimDatabase(dbPath);
+    try {
+      const diff = db.compareExperiments(expA, expB);
+      if (diff.warnings?.length > 0 && !asJson) {
+        for (const w of diff.warnings) process.stderr.write(`WARNING: ${w}\n`);
+      }
+      outputJsonOrTable(asJson, diff);
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (cmd === "snapshot") {
+    const target = strFlag(flags, "scenario") ?? "defense-matrix";
+    const tick = numFlag(flags, "tick") ?? 80;
+    const outDir = resolve(strFlag(flags, "out") ?? "sim/snapshots");
+    const scenarios = await loadScenariosFromTarget(target, {
+      botPath: strFlag(flags, "bot"),
+      useScriptedBaseline: !strFlag(flags, "bot") || Boolean(flags["scripted-baseline"]),
+      maxTicks: tick,
+      limit: 1,
+    });
+    const res = await runMatch(scenarios[0], { snapshotEvery: tick, snapshotsDir: outDir });
+    outputJsonOrTable(asJson, {
+      scenario: res.scenarioName,
+      ticksRun: res.ticksRun,
+      snapshots: res.snapshots,
+      diagnosis: res.failureDiagnosis,
+    });
+    return;
+  }
+
+  if (cmd === "snapshot-base") {
+    const botPath = strFlag(flags, "bot");
+    if (!botPath) throw new Error("snapshot-base requires --bot <path to dist/main.js>");
+    const ticks = numFlag(flags, "ticks") ?? 1000;
+    const roomName = strFlag(flags, "room") ?? "W1N1";
+    const seed = numFlag(flags, "seed") ?? 42;
+    const outPath = resolve(strFlag(flags, "out") ?? `sim/maps/${roomName}_base.json`);
+
+    const world = createWorldState(seed, { enableInvaders: false });
+    world.factions["blue"] = createFactionState("blue", "Bot");
+    loadRoomBlueprint(world, generateStandardRoom(roomName, seed, "blue", 1));
+    const driver = new FastRealmDriver({ factionId: "blue", botPath, world, quiet: true });
+    try {
+      for (let t = 0; t < ticks; t++) {
+        driver.runTick(world);
+        resolveTick(world);
+      }
+    } finally {
+      driver.dispose?.();
+    }
+    const bp = exportRoomBlueprint(world, roomName);
+    const dir = dirname(outPath);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    writeFileSync(outPath, JSON.stringify(bp, null, 2), "utf8");
+    const ctrl = bp.structures.find((s) => s.structureType === "controller");
+    outputJsonOrTable(asJson, { outPath, roomName, ticks, rcl: ctrl?.level ?? 0, structures: bp.structures.length });
+    return;
+  }
+
+  if (cmd === "import-room") {
+    const roomName = positional[1];
+    if (!roomName) throw new Error("Usage: npm run sim -- import-room <roomName> [--shard shard3] [--json]");
+    const res = await importRoomFromScreeps({
+      roomName,
+      shard: strFlag(flags, "shard"),
+      serverUrl: strFlag(flags, "server"),
+    });
+    outputJsonOrTable(asJson, {
+      roomName: res.blueprint.roomName,
+      roomType: res.blueprint.roomType,
+      sources: res.blueprint.sources.length,
+      minerals: res.blueprint.minerals.length,
+      structures: res.blueprint.structures.length,
+      cachePath: res.cachePath,
+      fromCache: res.fromCache,
+    });
+    return;
+  }
+
+  throw new Error(`Unknown subcommand '${cmd}'. Run 'npm run sim -- --help' for usage.`);
+}
+
+main().catch((err) => {
+  process.stderr.write(`Error: ${err?.message ?? err}\n`);
+  process.exit(1);
+});
