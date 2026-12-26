@@ -16,39 +16,60 @@ import type {
   NukeState,
 } from "./worldState.ts";
 
-function tileKey(roomName: string, x: number, y: number): string {
-  return `${roomName}:${x}:${y}`;
+const roomNameToInt = new Map<string, number>();
+let nextRoomInt = 1;
+function getRoomInt(roomName: string): number {
+  let id = roomNameToInt.get(roomName);
+  if (id === undefined) {
+    id = nextRoomInt++;
+    roomNameToInt.set(roomName, id);
+  }
+  return id;
 }
 
+function tileKey(roomName: string, x: number, y: number): number {
+  return getRoomInt(roomName) * 2500 + y * 50 + x;
+}
+
+const EMPTY_STRUCTS: StructureState[] = [];
+const EMPTY_SITES: ConstructionSiteState[] = [];
+const EMPTY_CREEPS: CreepState[] = [];
+const EMPTY_POWER_CREEPS: PowerCreepState[] = [];
+const EMPTY_RESOURCES: ResourceState[] = [];
+
 export class SpatialIndex {
+  spawns: StructureState[] = [];
   structuresByRoom = new Map<string, StructureState[]>();
-  structuresByTile = new Map<string, StructureState[]>();
-  rampartsByTile = new Map<string, StructureState>();
-  roadsByTile = new Map<string, StructureState>();
+  structuresByTile = new Map<number, StructureState[]>();
+  rampartsByTile = new Map<number, StructureState>();
+  roadsByTile = new Map<number, StructureState>();
+  containersByTile = new Map<number, StructureState>();
   controllersByRoom = new Map<string, StructureState>();
   creepsByRoom = new Map<string, CreepState[]>();
-  creepsByTile = new Map<string, CreepState>();
+  creepsByTile = new Map<number, CreepState[]>();
   powerCreepsByRoom = new Map<string, PowerCreepState[]>();
-  powerCreepsByTile = new Map<string, PowerCreepState>();
+  powerCreepsByTile = new Map<number, PowerCreepState[]>();
   sitesByRoom = new Map<string, ConstructionSiteState[]>();
-  sitesByTile = new Map<string, ConstructionSiteState[]>();
+  sitesByTile = new Map<number, ConstructionSiteState[]>();
   sourcesByRoom = new Map<string, SourceState[]>();
-  sourcesByTile = new Set<string>();
+  sourcesByTile = new Set<number>();
   mineralsByRoom = new Map<string, MineralState[]>();
-  mineralsByTile = new Set<string>();
+  mineralsByTile = new Set<number>();
   depositsByRoom = new Map<string, DepositState[]>();
-  depositsByTile = new Set<string>();
+  depositsByTile = new Set<number>();
   resourcesByRoom = new Map<string, ResourceState[]>();
-  resourcesByTile = new Map<string, ResourceState[]>();
+  resourcesByTile = new Map<number, ResourceState[]>();
   tombstonesByRoom = new Map<string, TombstoneState[]>();
   ruinsByRoom = new Map<string, RuinState[]>();
   nukesByRoom = new Map<string, NukeState[]>();
 
   rebuild(world: WorldState): void {
+    this.spawns.length = 0;
     this.structuresByRoom.clear();
     this.structuresByTile.clear();
     this.rampartsByTile.clear();
     this.roadsByTile.clear();
+    this.containersByTile.clear();
     this.controllersByRoom.clear();
     this.creepsByRoom.clear();
     this.creepsByTile.clear();
@@ -68,20 +89,29 @@ export class SpatialIndex {
     this.ruinsByRoom.clear();
     this.nukesByRoom.clear();
 
-    for (const s of Object.values(world.structures)) {
-      this.addStructure(s);
+    const structures = world.structures;
+    for (const k in structures) {
+      this.addStructure(structures[k]);
     }
-    for (const c of Object.values(world.creeps)) {
-      this.addCreep(c);
+    const creeps = world.creeps;
+    for (const k in creeps) {
+      this.addCreep(creeps[k]);
     }
-    for (const pc of Object.values(world.powerCreeps)) {
+    const powerCreeps = world.powerCreeps;
+    for (const k in powerCreeps) {
+      const pc = powerCreeps[k];
       if (!pc.pos) continue;
       let list = this.powerCreepsByRoom.get(pc.pos.roomName);
       if (!list) { list = []; this.powerCreepsByRoom.set(pc.pos.roomName, list); }
       list.push(pc);
-      this.powerCreepsByTile.set(tileKey(pc.pos.roomName, pc.pos.x, pc.pos.y), pc);
+      const tk = tileKey(pc.pos.roomName, pc.pos.x, pc.pos.y);
+      let tl = this.powerCreepsByTile.get(tk);
+      if (!tl) { tl = []; this.powerCreepsByTile.set(tk, tl); }
+      tl.push(pc);
     }
-    for (const cs of Object.values(world.constructionSites)) {
+    const sites = world.constructionSites;
+    for (const k in sites) {
+      const cs = sites[k];
       let rl = this.sitesByRoom.get(cs.pos.roomName);
       if (!rl) { rl = []; this.sitesByRoom.set(cs.pos.roomName, rl); }
       rl.push(cs);
@@ -90,38 +120,51 @@ export class SpatialIndex {
       if (!tl) { tl = []; this.sitesByTile.set(tk, tl); }
       tl.push(cs);
     }
-    for (const s of Object.values(world.sources)) {
+    const sources = world.sources;
+    for (const k in sources) {
+      const s = sources[k];
       let rl = this.sourcesByRoom.get(s.pos.roomName);
       if (!rl) { rl = []; this.sourcesByRoom.set(s.pos.roomName, rl); }
       rl.push(s);
       this.sourcesByTile.add(tileKey(s.pos.roomName, s.pos.x, s.pos.y));
     }
-    for (const m of Object.values(world.minerals)) {
+    const minerals = world.minerals;
+    for (const k in minerals) {
+      const m = minerals[k];
       let rl = this.mineralsByRoom.get(m.pos.roomName);
       if (!rl) { rl = []; this.mineralsByRoom.set(m.pos.roomName, rl); }
       rl.push(m);
       this.mineralsByTile.add(tileKey(m.pos.roomName, m.pos.x, m.pos.y));
     }
-    for (const d of Object.values(world.deposits)) {
+    const deposits = world.deposits;
+    for (const k in deposits) {
+      const d = deposits[k];
       let rl = this.depositsByRoom.get(d.pos.roomName);
       if (!rl) { rl = []; this.depositsByRoom.set(d.pos.roomName, rl); }
       rl.push(d);
       this.depositsByTile.add(tileKey(d.pos.roomName, d.pos.x, d.pos.y));
     }
-    for (const r of Object.values(world.resources)) {
-      this.addResource(r);
+    const resources = world.resources;
+    for (const k in resources) {
+      this.addResource(resources[k]);
     }
-    for (const t of Object.values(world.tombstones)) {
+    const tombstones = world.tombstones;
+    for (const k in tombstones) {
+      const t = tombstones[k];
       let rl = this.tombstonesByRoom.get(t.pos.roomName);
       if (!rl) { rl = []; this.tombstonesByRoom.set(t.pos.roomName, rl); }
       rl.push(t);
     }
-    for (const ru of Object.values(world.ruins)) {
+    const ruins = world.ruins;
+    for (const k in ruins) {
+      const ru = ruins[k];
       let rl = this.ruinsByRoom.get(ru.pos.roomName);
       if (!rl) { rl = []; this.ruinsByRoom.set(ru.pos.roomName, rl); }
       rl.push(ru);
     }
-    for (const n of Object.values(world.nukes)) {
+    const nukes = world.nukes;
+    for (const k in nukes) {
+      const n = nukes[k];
       let rl = this.nukesByRoom.get(n.pos.roomName);
       if (!rl) { rl = []; this.nukesByRoom.set(n.pos.roomName, rl); }
       rl.push(n);
@@ -137,9 +180,12 @@ export class SpatialIndex {
     let tl = this.structuresByTile.get(tk);
     if (!tl) { tl = []; this.structuresByTile.set(tk, tl); }
     tl.push(s);
-    if (s.structureType === "rampart") this.rampartsByTile.set(tk, s);
-    else if (s.structureType === "road") this.roadsByTile.set(tk, s);
-    else if (s.structureType === "controller") this.controllersByRoom.set(rn, s);
+    const st = s.structureType;
+    if (st === "rampart") this.rampartsByTile.set(tk, s);
+    else if (st === "road") this.roadsByTile.set(tk, s);
+    else if (st === "container") this.containersByTile.set(tk, s);
+    else if (st === "controller") this.controllersByRoom.set(rn, s);
+    else if (st === "spawn") this.spawns.push(s);
   }
 
   removeStructure(s: StructureState): void {
@@ -149,8 +195,14 @@ export class SpatialIndex {
       const idx = tl.indexOf(s);
       if (idx >= 0) tl.splice(idx, 1);
     }
-    if (s.structureType === "rampart") this.rampartsByTile.delete(tk);
-    else if (s.structureType === "road") this.roadsByTile.delete(tk);
+    const st = s.structureType;
+    if (st === "rampart") this.rampartsByTile.delete(tk);
+    else if (st === "road") this.roadsByTile.delete(tk);
+    else if (st === "container") this.containersByTile.delete(tk);
+    else if (st === "spawn") {
+      const idx = this.spawns.indexOf(s);
+      if (idx >= 0) this.spawns.splice(idx, 1);
+    }
     const rl = this.structuresByRoom.get(s.pos.roomName);
     if (rl) {
       const idx = rl.indexOf(s);
@@ -163,7 +215,27 @@ export class SpatialIndex {
     if (!rl) { rl = []; this.creepsByRoom.set(c.pos.roomName, rl); }
     rl.push(c);
     if (!c.spawning) {
-      this.creepsByTile.set(tileKey(c.pos.roomName, c.pos.x, c.pos.y), c);
+      const tk = tileKey(c.pos.roomName, c.pos.x, c.pos.y);
+      let tl = this.creepsByTile.get(tk);
+      if (!tl) { tl = []; this.creepsByTile.set(tk, tl); }
+      tl.push(c);
+    }
+  }
+
+  removeCreep(c: CreepState): void {
+    const tk = tileKey(c.pos.roomName, c.pos.x, c.pos.y);
+    const tl = this.creepsByTile.get(tk);
+    if (tl) {
+      const idx = tl.indexOf(c);
+      if (idx >= 0) {
+        tl.splice(idx, 1);
+        if (tl.length === 0) this.creepsByTile.delete(tk);
+      }
+    }
+    const rl = this.creepsByRoom.get(c.pos.roomName);
+    if (rl) {
+      const idx = rl.indexOf(c);
+      if (idx >= 0) rl.splice(idx, 1);
     }
   }
 
@@ -192,7 +264,7 @@ export class SpatialIndex {
   }
 
   getStructuresAt(roomName: string, x: number, y: number): StructureState[] {
-    return this.structuresByTile.get(tileKey(roomName, x, y)) ?? [];
+    return this.structuresByTile.get(tileKey(roomName, x, y)) ?? EMPTY_STRUCTS;
   }
 
   getRampartAt(roomName: string, x: number, y: number): StructureState | undefined {
@@ -204,17 +276,30 @@ export class SpatialIndex {
     return this.roadsByTile.get(tileKey(roomName, x, y));
   }
 
+  getContainerAt(roomName: string, x: number, y: number): StructureState | undefined {
+    const c = this.containersByTile.get(tileKey(roomName, x, y));
+    return c && c.hits > 0 ? c : undefined;
+  }
+
   getSitesAt(roomName: string, x: number, y: number): ConstructionSiteState[] {
-    return this.sitesByTile.get(tileKey(roomName, x, y)) ?? [];
+    return this.sitesByTile.get(tileKey(roomName, x, y)) ?? EMPTY_SITES;
+  }
+
+  getCreepsAt(roomName: string, x: number, y: number): CreepState[] {
+    return this.creepsByTile.get(tileKey(roomName, x, y)) ?? EMPTY_CREEPS;
+  }
+
+  getPowerCreepsAt(roomName: string, x: number, y: number): PowerCreepState[] {
+    return this.powerCreepsByTile.get(tileKey(roomName, x, y)) ?? EMPTY_POWER_CREEPS;
   }
 
   getOccupantAt(roomName: string, x: number, y: number): CreepState | PowerCreepState | undefined {
     const tk = tileKey(roomName, x, y);
-    return this.creepsByTile.get(tk) ?? this.powerCreepsByTile.get(tk);
+    return this.creepsByTile.get(tk)?.[0] ?? this.powerCreepsByTile.get(tk)?.[0];
   }
 
   getResourcesAt(roomName: string, x: number, y: number): ResourceState[] {
-    return this.resourcesByTile.get(tileKey(roomName, x, y)) ?? [];
+    return this.resourcesByTile.get(tileKey(roomName, x, y)) ?? EMPTY_RESOURCES;
   }
 
   hasNaturalObstacleAt(roomName: string, x: number, y: number): boolean {

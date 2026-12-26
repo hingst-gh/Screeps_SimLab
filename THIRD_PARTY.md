@@ -11,3 +11,11 @@ All third-party packages are installed via `npm ci` at exact pinned versions in 
 | `typescript` | `5.9.3` | Apache-2.0 | Dev-only type checking (`npm run sim:typecheck`) |
 
 No code from `ScreepsAutocomplete`, `Traveler`, `StatsExporter`, or external bots is included in `sim/`.
+
+## Ported Reference Logic
+
+Small rule-level functions in `sim/engine/npcAi.ts` and `sim/engine/tickResolver.ts` are ported from the official Screeps server packages (Copyright Artem Chivchalov / Screeps, **ISC License**):
+
+- `@screeps/engine@4.4.4`: `keepers/pretick.js`, `keeper-lairs/tick.js`, `invader-core/*` (plus road/container decay and creep corpse refund rules matching `roads/tick.js`, `containers/tick.js`, `_create-energy.js`, `creeps/_die.js`).
+- `@screeps/backend-local`: `lib/cronjobs.js` (NPC Invader raid composition and body templates).
+

@@ -181,4 +181,89 @@ describe("end-to-end Sim Lab", () => {
       assert.equal(refRes.rclProgress, fastRes.rclProgress, `RCL progress mismatch: ref=${refRes.rclProgress} vs fast=${fastRes.rclProgress}`);
     });
   });
+
+  it("reports identical borderBounces and ordersCount in reference vs fast engine", async () => {
+    const botCode = `
+      exports.loop = function() {
+        var sp = Game.spawns[Object.keys(Game.spawns)[0]];
+        if (sp && !sp.spawning && Object.keys(Game.creeps).length === 0) {
+          sp.spawnCreep(["move"], "bouncer");
+        }
+        var c = Game.creeps.bouncer;
+        if (c && !c.spawning && c.room.name === "W5N5") {
+          c.moveTo(new RoomPosition(25, 25, "W4N5"));
+        }
+      };
+    `;
+    await withTempBot(botCode, async (botPath) => {
+      const baseSpec = buildSuite("economy", { botPath, limit: 1, maxTicks: 100, seed: 700, mode: "fast" })[0];
+      const fastRes = await runMatch({ ...baseSpec, engineMode: "fast" });
+      const refRes = await runMatch({ ...baseSpec, engineMode: "reference" });
+      assert.ok(fastRes.borderBounces > 0, `Expected non-zero borderBounces, got ${fastRes.borderBounces}`);
+      assert.equal(refRes.borderBounces, fastRes.borderBounces);
+      assert.equal(refRes.ordersCount, fastRes.ordersCount);
+    });
+  });
+
+  it("runs container miner + hauler + road upkeep economy bot with --shadow 25 and 0 diffs", async () => {
+    const botCode = `
+      exports.loop = function() {
+        var sp = Game.spawns[Object.keys(Game.spawns)[0]];
+        if (!sp) return;
+        var room = sp.room;
+        var src = room.find(FIND_SOURCES)[0];
+        if (!Memory.setup && src) {
+          room.createConstructionSite(src.pos.x, src.pos.y - 1, "container");
+          room.createConstructionSite(sp.pos.x + 1, sp.pos.y, "road");
+          Memory.setup = true;
+        }
+        if (!sp.spawning) {
+          var names = Object.keys(Game.creeps);
+          if (!Game.creeps.miner) sp.spawnCreep(["work", "work", "work", "work", "work", "move"], "miner");
+          else if (!Game.creeps.hauler) sp.spawnCreep(["carry", "carry", "move", "move"], "hauler");
+          else if (!Game.creeps.upgrader && names.length < 3) sp.spawnCreep(["work", "carry", "move"], "upgrader");
+        }
+        var ct = room.find(FIND_STRUCTURES, { filter: function(s) { return s.structureType === "container"; } })[0];
+        var cs = room.find(FIND_MY_CONSTRUCTION_SITES)[0];
+        var m = Game.creeps.miner;
+        if (m && !m.spawning && src) {
+          var tx = src.pos.x, ty = src.pos.y - 1;
+          if (m.pos.x !== tx || m.pos.y !== ty) m.moveTo(tx, ty);
+          else m.harvest(src);
+        }
+        var h = Game.creeps.hauler;
+        if (h && !h.spawning) {
+          if (h.store.getUsedCapacity("energy") === 0) {
+            var drop = room.find(FIND_DROPPED_RESOURCES)[0];
+            if (drop) { if (h.pickup(drop) === ERR_NOT_IN_RANGE) h.moveTo(drop); }
+            else if (ct && ct.store.getUsedCapacity("energy") > 0) { if (h.withdraw(ct, "energy") === ERR_NOT_IN_RANGE) h.moveTo(ct); }
+          } else {
+            if (sp.store.getFreeCapacity("energy") > 0) { if (h.transfer(sp, "energy") === ERR_NOT_IN_RANGE) h.moveTo(sp); }
+            else if (Game.creeps.upgrader && Game.creeps.upgrader.store.getFreeCapacity("energy") > 0) {
+              if (h.transfer(Game.creeps.upgrader, "energy") === ERR_NOT_IN_RANGE) h.moveTo(Game.creeps.upgrader);
+            }
+          }
+        }
+        var u = Game.creeps.upgrader;
+        if (u && !u.spawning) {
+          if (u.store.getUsedCapacity("energy") === 0) {
+            if (ct && ct.store.getUsedCapacity("energy") > 0) { if (u.withdraw(ct, "energy") === ERR_NOT_IN_RANGE) u.moveTo(ct); }
+            else if (src && u.harvest(src) === ERR_NOT_IN_RANGE) u.moveTo(src);
+          } else if (cs) {
+            if (u.build(cs) === ERR_NOT_IN_RANGE) u.moveTo(cs);
+          } else {
+            var dmgRoad = room.find(FIND_STRUCTURES, { filter: function(s) { return s.structureType === "road" && s.hits < s.hitsMax; } })[0];
+            if (dmgRoad) { if (u.repair(dmgRoad) === ERR_NOT_IN_RANGE) u.moveTo(dmgRoad); }
+            else if (u.upgradeController(room.controller) === ERR_NOT_IN_RANGE) u.moveTo(room.controller);
+          }
+        }
+      };
+    `;
+    await withTempBot(botCode, async (botPath) => {
+      const spec = buildSuite("economy", { botPath, limit: 1, maxTicks: 600, seed: 700, mode: "fast", shadowEvery: 25 })[0];
+      const res = await runMatch(spec);
+      assert.equal(res.botErrors.length, 0, JSON.stringify(res.botErrors));
+      assert.equal(res.ruleDiffsCount, 0, JSON.stringify(res.ruleDiffs.slice(0, 5)));
+    });
+  });
 });

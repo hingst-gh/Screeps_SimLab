@@ -4,8 +4,9 @@
 // Usage: npm run sim:fuzz -- --cases 5000 --seed 1
 
 import { fileURLToPath } from "node:url";
+import { randomBytes } from "node:crypto";
 import { createPrng } from "../engine/prng.ts";
-import { createFactionState, createWorldState, ensureRoom, spawnCreepRecord } from "../engine/worldState.ts";
+import { createFactionState, createWorldState, ensureRoom, spawnCreepRecord, type CreepState } from "../engine/worldState.ts";
 import { resolveTick } from "../engine/tickResolver.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { posRange } from "../engine/coords.ts";
@@ -40,14 +41,30 @@ export interface FuzzResult {
   };
 }
 
-function parseArgs(argv: string[]) {
+function parseArgs(argv: string[]): { cases: number; seed: number } {
   let cases = 5000;
-  let seed = 1;
+  let seed: number | undefined;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--cases" && argv[i + 1]) cases = Number(argv[++i]);
     if (argv[i] === "--seed" && argv[i + 1]) seed = Number(argv[++i]);
   }
-  return { cases, seed };
+  const finalSeed = seed !== undefined && Number.isFinite(seed) ? seed : (randomBytes(4).readUInt32BE(0) || 1);
+  return { cases, seed: finalSeed };
+}
+
+function setCreepHitsConsistent(creep: CreepState, hits: number): void {
+  const clamped = Math.max(1, Math.min(creep.hitsMax, hits));
+  creep.hits = clamped;
+  let rem = clamped;
+  for (let i = creep.body.length - 1; i >= 0; i--) {
+    if (rem > 100) {
+      creep.body[i].hits = 100;
+      rem -= 100;
+    } else {
+      creep.body[i].hits = rem;
+      rem = 0;
+    }
+  }
 }
 
 function cloneWorldState(w: ReturnType<typeof createWorldState>) {
@@ -114,6 +131,17 @@ function generateRandomIntentsForTick(
     const actRoll = rng();
     const hasPart = (p: string) => cr.body.some((bp) => bp.type === p && bp.hits > 0);
     const sameRoom = (o: { pos: { roomName: string } }) => o.pos.roomName === cr.pos.roomName;
+    if (rng() < 0.08) {
+      const friend = creeps.find(
+        (t) => t.id !== cr.id && t.ownerId === cr.ownerId && sameRoom(t) && posRange(t.pos.x, t.pos.y, cr.pos.x, cr.pos.y) === 1,
+      );
+      if (friend) {
+        push(cr.ownerId, "pull", cr.id, { targetId: friend.id });
+        if (rng() < 0.65) {
+          push(friend.ownerId, "move_follow", friend.id, { targetId: cr.id });
+        }
+      }
+    }
 
     if (hasPart("attack") && actRoll < 0.35) {
       const adj = creeps.filter((t) => t.id !== cr.id && t.ownerId !== cr.ownerId && sameRoom(t) && posRange(t.pos.x, t.pos.y, cr.pos.x, cr.pos.y) <= 1);
@@ -190,7 +218,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
   for (let ci = 0; ci < cases; ci++) {
     const caseSeed = Math.floor(masterRng() * 0xffffffff);
     const rng = createPrng(caseSeed);
-    const ticks = 1 + Math.floor(rng() * 20); // multi-tick cases (1..20 ticks each)
+    let ticks = 1 + Math.floor(rng() * 20); // multi-tick cases (1..20 ticks each)
     const fastWorld = createWorldState(caseSeed, { enableInvaders: false, enableKeepers: false, enableDecay: true });
     fastWorld.factions["blue"] = createFactionState("blue", "blue");
     fastWorld.factions["red"] = createFactionState("red", "red");
@@ -232,13 +260,34 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       id: "src1", pos: srcPos, energy: 3000, energyCapacity: 3000, ticksToRegeneration: 300, effects: [],
     };
 
-    // Road + rampart + construction site (walkable road & non-walkable extension)
+    // Road + optional container (S3: exercise wearout, swamp scaling, container decay/drop)
     const roadPos = pickFree("W1N1", t1, 10, 15, 10, 15);
+    const roadTile = t1[roadPos.y * 50 + roadPos.x];
+    const roadMax = C.ROAD_HITS * ((roadTile & 2) !== 0 ? C.CONSTRUCTION_COST_ROAD_SWAMP_RATIO : 1);
+    const roadHitsChoices = [100, 500, roadMax];
     fastWorld.structures["road0"] = {
-      id: "road0", structureType: "road", pos: roadPos, hits: 5000, hitsMax: 5000,
-      store: {}, storeCapacity: 0, ticksToDecay: 1000, effects: [], notifyWhenAttacked: true,
+      id: "road0", structureType: "road", pos: roadPos,
+      hits: roadHitsChoices[Math.floor(rng() * roadHitsChoices.length)],
+      hitsMax: roadMax,
+      store: {}, storeCapacity: 0,
+      ticksToDecay: rng() < 0.5 ? 1 + Math.floor(rng() * 30) : 1000,
+      effects: [], notifyWhenAttacked: true,
     };
     occupied.delete(`W1N1:${roadPos.x},${roadPos.y}`);
+
+    if (rng() < 0.35) {
+      const ctPos = pickFree("W1N1", t1, 10, 15, 10, 15);
+      fastWorld.structures["container0"] = {
+        id: "container0", structureType: "container", pos: ctPos,
+        hits: rng() < 0.5 ? 5000 : C.CONTAINER_HITS,
+        hitsMax: C.CONTAINER_HITS,
+        store: { energy: Math.floor(rng() * 2000) },
+        storeCapacity: C.CONTAINER_CAPACITY,
+        ticksToDecay: rng() < 0.5 ? 1 + Math.floor(rng() * 20) : C.CONTAINER_DECAY_TIME_OWNED,
+        effects: [], notifyWhenAttacked: true,
+      };
+      occupied.delete(`W1N1:${ctPos.x},${ctPos.y}`);
+    }
 
     if (rng() < 0.5) {
       const sitePos = pickFree("W1N1", t1, 10, 15, 10, 15);
@@ -283,8 +332,16 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       occupied.delete(`W1N1:${rp.x},${rp.y}`);
     }
 
+    const skBody = [
+      ...Array(17).fill("tough"),
+      ...Array(13).fill("move"),
+      ...Array.from({ length: 10 }, () => ["attack", "ranged_attack"]).flat(),
+    ];
+
     let swapIds: { a: string; b: string; c: string } | null = null;
-    if (archetype < 0.25) {
+    let pullTickIntents: Array<Array<{ factionId: string; kind: string; actorId: string; args: Record<string, any> }>> | null = null;
+
+    if (archetype < 0.18) {
       // Border crossing archetype (M1, M2, M3): creeps on/beside W1N1:48/49 & W0N1:0/1
       spawnCreepRecord(fastWorld, {
         name: "b_exit", ownerId: "blue", pos: { x: 48, y: 25, roomName: "W1N1" },
@@ -294,7 +351,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         name: "r_exit", ownerId: "red", pos: { x: 1, y: 25, roomName: "W0N1" },
         body: ["move"],
       });
-    } else if (archetype < 0.45 && ctrlLevel === 8) {
+    } else if (archetype < 0.30 && ctrlLevel === 8) {
       // L3 archetype: 3x 15-WORK upgraders beside RCL 8 controller
       for (let u = 0; u < 3; u++) {
         const up = pickFree("W1N1", t1, Math.max(0, ctrlPos.x - 2), Math.min(49, ctrlPos.x + 2), Math.max(0, ctrlPos.y - 2), Math.min(49, ctrlPos.y + 2));
@@ -304,7 +361,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         });
         cr.store.energy = 50;
       }
-    } else if (archetype >= 0.45 && archetype < 0.55) {
+    } else if (archetype >= 0.30 && archetype < 0.37) {
       // Swap priority archetype (M5): slow A & B swap while faster C contests B's tile
       t1[30 * 50 + 30] = 0;
       t1[30 * 50 + 31] = 0;
@@ -313,8 +370,8 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       const swB = spawnCreepRecord(fastWorld, { name: "swB", ownerId: "blue", pos: { x: 31, y: 30, roomName: "W1N1" }, body: ["move"] });
       const swC = spawnCreepRecord(fastWorld, { name: "swC", ownerId: "blue", pos: { x: 31, y: 31, roomName: "W1N1" }, body: ["move", "move"] });
       swapIds = { a: swA.id, b: swB.id, c: swC.id };
-    } else if (archetype >= 0.55 && archetype < 0.72) {
-      // Group 1 squad fight archetype (C5, C6, C7, M8, L6): boosted 50-part squads, towers on both sides, ramparts
+    } else if (archetype >= 0.37 && archetype < 0.50) {
+      // Group 1 squad fight archetype (C5, C6, C7, L6): boosted 50-part squads, towers on both sides, ramparts
       if (!fastWorld.structures["tw1"]) {
         fastWorld.structures["tw1"] = {
           id: "tw1", structureType: "tower", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" },
@@ -352,19 +409,35 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       if (rng() < 0.15) {
         fastWorld.structures["ctrl1"].safeMode = 50;
       }
-    } else if (archetype >= 0.72 && archetype < 0.84) {
-      // Group 2 Keeper Lair + Source Keeper archetype (N1, N2)
+    } else if (archetype >= 0.50 && archetype < 0.64) {
+      // Group 2 Keeper Lair + Source Keeper archetype (N1, N2 including active respawn countdown 1..20t)
       fastWorld.config.enableKeepers = true;
-      fastWorld.structures["lair1"] = {
+      const lairVariant = rng();
+      const lair: any = {
         id: "lair1", structureType: "keeperLair", ownerId: "Source Keeper",
         pos: { x: 14, y: 14, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
       };
-      const k = spawnCreepRecord(fastWorld, {
-        name: "Keeperlair1", ownerId: "Source Keeper", pos: { x: 14, y: 14, roomName: "W1N1" },
-        body: [...Array(17).fill("tough"), ...Array(13).fill("move"), ...Array(10).fill("attack"), ...Array(10).fill("ranged_attack")],
-        lairId: "lair1",
-      });
-      if (rng() < 0.5) k.hits = 4900;
+      if (lairVariant < 0.5) {
+        // Variant 1: test < 5000 trigger threshold and exact timer start (299)
+        const k = spawnCreepRecord(fastWorld, {
+          name: "Keeperlair1", ownerId: "Source Keeper", pos: { x: 14, y: 14, roomName: "W1N1" },
+          body: skBody, lairId: "lair1",
+        });
+        if (rng() < 0.5) setCreepHitsConsistent(k, 4000 + Math.floor(rng() * 1000));
+      } else {
+        // Variant 2: timer already running (1..20t left) with keeper damaged or dead so respawn itself runs
+        const tts = 1 + Math.floor(rng() * 20);
+        lair.ticksToSpawn = tts;
+        if (rng() < 0.8) ticks = Math.max(ticks, tts + 1);
+        if (rng() < 0.5) {
+          const k = spawnCreepRecord(fastWorld, {
+            name: "Keeperlair1", ownerId: "Source Keeper", pos: { x: 14, y: 14, roomName: "W1N1" },
+            body: skBody, lairId: "lair1",
+          });
+          setCreepHitsConsistent(k, 1000 + Math.floor(rng() * 4000));
+        }
+      }
+      fastWorld.structures["lair1"] = lair;
       spawnCreepRecord(fastWorld, {
         name: "victim_b", ownerId: "blue", pos: { x: 15, y: 14, roomName: "W1N1" },
         body: ["tough", "tough", "move", "attack"],
@@ -375,7 +448,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
           body: ["tough", "move"],
         });
       }
-    } else if (archetype >= 0.84 && archetype < 0.90) {
+    } else if (archetype >= 0.64 && archetype < 0.69) {
       // Group 2 Level 0 Invader Core archetype (N4)
       fastWorld.config.enableInvaders = true;
       delete fastWorld.structures["sp1"];
@@ -387,6 +460,81 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         pos: { x: 14, y: 14, roomName: "W1N1" }, hits: 100000, hitsMax: 100000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
       };
       spawnCreepRecord(fastWorld, { name: "b_obs", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" }, body: ["move"] });
+    } else if (archetype >= 0.69 && archetype < 0.81) {
+      // M8 Pull archetype: chain of 2, chain of 3, and border pull across W1N1 <-> W0N1
+      const pVar = rng();
+      if (pVar < 0.34) {
+        // Variant A: chain of 2 on plain/swamp/road (optional 3rd contesting creep)
+        t1[35 * 50 + 30] = 0;
+        t1[35 * 50 + 31] = rng() < 0.4 ? 2 : 0;
+        t1[35 * 50 + 32] = rng() < 0.4 ? 2 : 0;
+        t1[34 * 50 + 32] = 0;
+        if (rng() < 0.3) {
+          fastWorld.structures["p_road"] = {
+            id: "p_road", structureType: "road", pos: { x: 31, y: 35, roomName: "W1N1" },
+            hits: 5000, hitsMax: 5000, store: {}, storeCapacity: 0, ticksToDecay: 1000, effects: [], notifyWhenAttacked: true,
+          };
+        }
+        const pullerBoost = rng() < 0.4 ? { move: "ZO" } : undefined;
+        const pA = spawnCreepRecord(fastWorld, { name: "pA", ownerId: "blue", pos: { x: 31, y: 35, roomName: "W1N1" }, body: ["move", "move"], boosts: pullerBoost });
+        const sB = spawnCreepRecord(fastWorld, { name: "sB", ownerId: "blue", pos: { x: 30, y: 35, roomName: "W1N1" }, body: ["work", "work", "carry"] });
+        if (rng() < 0.5) sB.store.energy = 25;
+        const t0: Array<{ factionId: string; kind: string; actorId: string; args: Record<string, any> }> = [
+          { factionId: "blue", kind: "pull", actorId: pA.id, args: { targetId: sB.id } },
+          { factionId: "blue", kind: "move", actorId: pA.id, args: { direction: C.RIGHT } },
+          { factionId: "blue", kind: "move_follow", actorId: sB.id, args: { targetId: pA.id } },
+        ];
+        if (rng() < 0.5) {
+          const cont = spawnCreepRecord(fastWorld, { name: "pCont", ownerId: "red", pos: { x: 32, y: 34, roomName: "W1N1" }, body: ["move", "move"] });
+          t0.push({ factionId: "red", kind: "move", actorId: cont.id, args: { direction: C.BOTTOM } });
+        }
+        pullTickIntents = [t0];
+      } else if (pVar < 0.67) {
+        // Variant B: chain of 3 (optionally spawned in reverse order, mid with MOVE + fatigue > 0)
+        for (let x = 28; x <= 33; x++) t1[36 * 50 + x] = rng() < 0.35 ? 2 : 0;
+        const rev = rng() < 0.5;
+        let pA: CreepState, mB: CreepState, sC: CreepState;
+        const mBody = rng() < 0.5 ? ["work", "move"] : ["work", "carry"];
+        const mkA = () => spawnCreepRecord(fastWorld, { name: "pA3", ownerId: "blue", pos: { x: 31, y: 36, roomName: "W1N1" }, body: ["move", "move", "move"] });
+        const mkB = () => spawnCreepRecord(fastWorld, { name: "mB3", ownerId: "blue", pos: { x: 30, y: 36, roomName: "W1N1" }, body: mBody });
+        const mkC = () => spawnCreepRecord(fastWorld, { name: "sC3", ownerId: "blue", pos: { x: 29, y: 36, roomName: "W1N1" }, body: ["work", "work"] });
+        if (rev) { sC = mkC(); mB = mkB(); pA = mkA(); }
+        else { pA = mkA(); mB = mkB(); sC = mkC(); }
+        if (rng() < 0.5 && mBody.includes("move")) mB.fatigue = 2 + Math.floor(rng() * 6);
+        pullTickIntents = [[
+          { factionId: "blue", kind: "pull", actorId: pA.id, args: { targetId: mB.id } },
+          { factionId: "blue", kind: "move", actorId: pA.id, args: { direction: C.RIGHT } },
+          { factionId: "blue", kind: "pull", actorId: mB.id, args: { targetId: sC.id } },
+          { factionId: "blue", kind: "move_follow", actorId: mB.id, args: { targetId: pA.id } },
+          { factionId: "blue", kind: "move_follow", actorId: sC.id, args: { targetId: mB.id } },
+        ]];
+      } else {
+        // Variant C: border pull across W1N1 <-> W0N1 (puller enters, bounces back, swaps 0-MOVE sled onto border)
+        for (let x = 45; x <= 49; x++) t1[25 * 50 + x] = 0;
+        t2[25 * 50 + 0] = 0;
+        t2[25 * 50 + 1] = 0;
+        ticks = Math.max(ticks, 4);
+        const pA = spawnCreepRecord(fastWorld, { name: "bpA", ownerId: "blue", pos: { x: 48, y: 25, roomName: "W1N1" }, body: ["move", "move"] });
+        const sB = spawnCreepRecord(fastWorld, { name: "bsB", ownerId: "blue", pos: { x: 47, y: 25, roomName: "W1N1" }, body: ["work", "work"] });
+        const t0: Array<{ factionId: string; kind: string; actorId: string; args: Record<string, any> }> = [
+          { factionId: "blue", kind: "pull", actorId: pA.id, args: { targetId: sB.id } },
+          { factionId: "blue", kind: "move", actorId: pA.id, args: { direction: C.RIGHT } },
+          { factionId: "blue", kind: "move_follow", actorId: sB.id, args: { targetId: pA.id } },
+        ];
+        if (rng() < 0.5) {
+          const sC = spawnCreepRecord(fastWorld, { name: "bsC", ownerId: "blue", pos: { x: 46, y: 25, roomName: "W1N1" }, body: ["work"] });
+          t0.push({ factionId: "blue", kind: "pull", actorId: sB.id, args: { targetId: sC.id } });
+          t0.push({ factionId: "blue", kind: "move_follow", actorId: sC.id, args: { targetId: sB.id } });
+        }
+        // Tick 1: pA idles on W0N1:0,25 and bounces back to W1N1:49,25; Tick 2: swap sB onto exit tile
+        const t1Intents: Array<{ factionId: string; kind: string; actorId: string; args: Record<string, any> }> = [];
+        const t2Intents: Array<{ factionId: string; kind: string; actorId: string; args: Record<string, any> }> = [
+          { factionId: "blue", kind: "pull", actorId: pA.id, args: { targetId: sB.id } },
+          { factionId: "blue", kind: "move", actorId: pA.id, args: { direction: C.LEFT } },
+          { factionId: "blue", kind: "move_follow", actorId: sB.id, args: { targetId: pA.id } },
+        ];
+        pullTickIntents = [t0, t1Intents, t2Intents];
+      }
     } else {
       const creepCount = 2 + Math.floor(rng() * 6);
       for (let k = 0; k < creepCount; k++) {
@@ -405,6 +553,10 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         fastWorld.intents.push({ factionId: "blue", kind: "move", actorId: swapIds.a, args: { direction: C.RIGHT }, seq: fastWorld.intentSeq++ });
         fastWorld.intents.push({ factionId: "blue", kind: "move", actorId: swapIds.b, args: { direction: C.LEFT }, seq: fastWorld.intentSeq++ });
         fastWorld.intents.push({ factionId: "blue", kind: "move", actorId: swapIds.c, args: { direction: C.TOP }, seq: fastWorld.intentSeq++ });
+      } else if (pullTickIntents && t < pullTickIntents.length) {
+        for (const pi of pullTickIntents[t]) {
+          fastWorld.intents.push({ ...pi, seq: fastWorld.intentSeq++ });
+        }
       } else {
         generateRandomIntentsForTick(fastWorld, rng);
       }
@@ -435,15 +587,12 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       for (const rn of activeRooms) {
         const r = refResults.find((x) => x.rn === rn);
         if (!r) continue;
-        // Build pre-move creep id list not needed because we compare against refResults AFTER interRoom
         const d = diffRoomStates(fastWorld, r.refObjects, rn, refWorld.time - 1, undefined, intentsCopy);
-        // Filter out benign cross-room entries caused by multi-room fast vs single-room snapshot
         for (const item of d) {
           if (item.field === "alive" && item.fastValue === true && item.refValue === false) {
             const fc = fastWorld.creeps[item.objectId];
             if (fc && Object.values(refWorld.creeps).some((rc) => rc.name === fc.name)) continue;
           }
-          // Ignore single-room referee exiting north/south/east/west into a room outside this 2-room world
           if (item.field === "pos" && typeof item.refValue === "string") {
             const refRn = item.refValue.split(":")[0];
             if (refRn && !fastWorld.rooms[refRn]) {
@@ -466,15 +615,19 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
           creeps: Object.values(fastWorld.creeps).map((c) => ({ id: c.id, owner: c.ownerId, pos: c.pos, bodyLen: c.body.length, fatigue: c.fatigue, energy: c.store.energy })),
           intents: intentsCopy.map((i: any) => ({ f: i.factionId, k: i.kind, a: i.actorId, args: i.args })),
         };
-        if (!quiet) console.error(JSON.stringify({ status: "DIFF_FOUND", ...failure }, null, 2));
+        if (!quiet) {
+          console.error(JSON.stringify({ status: "DIFF_FOUND", ...failure }, null, 2));
+          console.error(`Reproduce with: npm run sim:fuzz -- --cases ${cases} --seed ${seed}`);
+        }
         return { passed: false, casesRun: ci + 1, elapsedSec: (performance.now() - startMs) / 1000, failure };
       }
 
       // Keep fastWorld and refWorld synced on auto-generated IDs (creeps, dropped resources, sites, structures)
-      // so random intents generated on the next tick target the exact same object on both engines.
       for (const fc of Object.values(fastWorld.creeps)) {
         if (!refWorld.creeps[fc.id]) {
-          const match = Object.values(refWorld.creeps).find((rc) => rc.name === fc.name && rc.ownerId === fc.ownerId);
+          const match = Object.values(refWorld.creeps).find(
+            (rc) => rc.name === fc.name && rc.ownerId === fc.ownerId && Boolean(rc.spawning) === Boolean(fc.spawning),
+          );
           if (match) {
             delete refWorld.creeps[match.id];
             match.id = fc.id;

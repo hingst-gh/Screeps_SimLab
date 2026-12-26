@@ -17,6 +17,7 @@ import { createScreepsRealm } from "../engine/apiFactory.ts";
 import { computeFactionVision, resolveTick, setTestMutation } from "../engine/tickResolver.ts";
 import { createPathFinder } from "../engine/pathfinder.ts";
 import { runFuzzSuite } from "../referee/fuzzer.ts";
+import { diffRoomStates } from "../referee/converter.ts";
 import { emitNpcIntents, INVADER_BODIES, spawnInvaderWave } from "../engine/npcAi.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { FastRealmDriver, runTicksWithWatchdog } from "../runtime/botDrivers.ts";
@@ -430,11 +431,368 @@ describe("rules matrix — 3.3 PathFinder", () => {
 describe("rules matrix — 3.4 Structures, decay and limits", () => {
   it("S1: rampart initial decay tick timing", { todo: "Phase 2 (Should/Later)" }, () => {});
   it("S2: rampart.setPublic same-tick ordering vs engine processor.js", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("S3: road/container decay timers", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("S3: road/container decay timers, swamp/wall scaling, wearout after decay, and container drop", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    ensureRoom(world, "W1N1");
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 2,
+      pos: { x: 5, y: 5, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    // Plain road at (11,10) with hits=100, ticksToDecay=10; 10-part creep steps onto it -> wearout=10 (ROAD_WEAROUT=1)
+    world.structures["rd_plain"] = {
+      id: "rd_plain", structureType: "road", pos: { x: 11, y: 10, roomName: "W1N1" },
+      hits: 100, hitsMax: 5000, store: {}, storeCapacity: 0, ticksToDecay: 10, effects: [], notifyWhenAttacked: true,
+    };
+    // Swamp road at (15,15) decays by 500 on tick 1 when ticksToDecay=1
+    world.rooms["W1N1"].terrain[15 * 50 + 15] = 2;
+    world.structures["rd_swamp"] = {
+      id: "rd_swamp", structureType: "road", pos: { x: 15, y: 15, roomName: "W1N1" },
+      hits: 25000, hitsMax: 25000, store: {}, storeCapacity: 0, ticksToDecay: 1, effects: [], notifyWhenAttacked: true,
+    };
+    // Built road on swamp gets 5x hitsMax
+    world.rooms["W1N1"].terrain[20 * 50 + 21] = 2;
+    world.constructionSites["cs_swamp_rd"] = {
+      id: "cs_swamp_rd", ownerId: "blue", pos: { x: 21, y: 20, roomName: "W1N1" },
+      structureType: "road", progress: 1495, progressTotal: 1500,
+    };
+    const bld = spawnCreepRecord(world, { name: "bld", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" }, body: ["work", "carry"] });
+    bld.store.energy = 10;
+    // Owned-room container (no ownerId on container!) resets to 499 (500-1)
+    world.structures["ct_owned"] = {
+      id: "ct_owned", structureType: "container", pos: { x: 12, y: 12, roomName: "W1N1" },
+      hits: 250000, hitsMax: 250000, store: { energy: 100 }, storeCapacity: 2000, ticksToDecay: 1, effects: [], notifyWhenAttacked: true,
+    };
+    // Expiring container in unowned room drops contents without decaying them on same tick
+    ensureRoom(world, "W0N1");
+    world.structures["ct_die"] = {
+      id: "ct_die", structureType: "container", pos: { x: 10, y: 10, roomName: "W0N1" },
+      hits: 5000, hitsMax: 250000, store: { energy: 200 }, storeCapacity: 2000, ticksToDecay: 1, effects: [], notifyWhenAttacked: true,
+    };
+    const walker = spawnCreepRecord(world, {
+      name: "wk", ownerId: "blue", pos: { x: 10, y: 10, roomName: "W1N1" },
+      body: [...Array(9).fill("move"), "work"],
+    });
+    world.intents.push({ factionId: "blue", kind: "move", actorId: walker.id, args: { direction: C.RIGHT }, seq: world.intentSeq++ });
+    world.intents.push({ factionId: "blue", kind: "build", actorId: bld.id, args: { targetId: "cs_swamp_rd" }, seq: world.intentSeq++ });
+    resolveTick(world);
+    // Road survived the wearout tick because roads/tick ran before movement.execute
+    assert.ok(world.structures["rd_plain"]);
+    assert.equal(world.structures["rd_plain"].hits, 100);
+    assert.equal(world.structures["rd_plain"].ticksToDecay, 9 - C.ROAD_WEAROUT * 10);
+    assert.equal(world.structures["rd_swamp"].hits, 24500);
+    assert.equal(world.structures["rd_swamp"].ticksToDecay, C.ROAD_DECAY_TIME - 1);
+    const builtSwampRoad = Object.values(world.structures).find((s) => s.structureType === "road" && s.pos.x === 21 && s.pos.y === 20);
+    assert.ok(builtSwampRoad);
+    assert.equal(builtSwampRoad!.hitsMax, C.ROAD_HITS * C.CONSTRUCTION_COST_ROAD_SWAMP_RATIO);
+    assert.equal(world.structures["ct_owned"].hits, 250000 - C.CONTAINER_DECAY);
+    assert.equal(world.structures["ct_owned"].ticksToDecay, C.CONTAINER_DECAY_TIME_OWNED - 1);
+    assert.equal(world.structures["ct_die"], undefined);
+    const dropped = Object.values(world.resources).find((r) => r.pos.roomName === "W0N1" && r.pos.x === 10 && r.pos.y === 10);
+    assert.equal(dropped?.amount, 200);
+    // Next tick: worn road decays & is destroyed
+    resolveTick(world);
+    assert.equal(world.structures["rd_plain"], undefined);
+  });
   it("S4: createConstructionSite placement limits/errors", { todo: "Phase 2 (Should/Later)" }, () => {});
   it("S5: controller downgrade structure deactivation", { todo: "Phase 2 (Should/Later)" }, () => {});
   it("S6: source/mineral regen edge cases", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("S7: tombstone body energy refund & boost drop", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("S7: tombstone body energy refund, boost drop, container priority, and decay-after-energy-decay", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    ensureRoom(world, "W1N1");
+    // Full-TTL creep with boosted TOUGH + CARRY + WORK + MOVE + 10 energy dies via suicide
+    const c = spawnCreepRecord(world, {
+      name: "martyr", ownerId: "blue", pos: { x: 10, y: 10, roomName: "W1N1" },
+      body: ["tough", "work", "carry", "move"], boosts: { tough: "XGHO2" },
+    });
+    c.store.energy = 10;
+    const expectedBodyEnergy = Math.floor(
+      C.CREEP_CORPSE_RATE * (C.LAB_BOOST_ENERGY + 10 + 100 + 50 + 50),
+    );
+    const expectedBoost = Math.floor(C.CREEP_CORPSE_RATE * C.LAB_BOOST_MINERAL);
+    world.intents.push({ factionId: "blue", kind: "suicide", actorId: c.id, args: {}, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.creeps[c.id], undefined);
+    const tomb = Object.values(world.tombstones)[0];
+    assert.ok(tomb);
+    assert.equal(tomb.ticksToDecay, 4 * C.TOMBSTONE_DECAY_PER_PART - 1);
+    assert.equal(tomb.store.energy, expectedBodyEnergy + 10);
+    assert.equal(tomb.store.XGHO2, expectedBoost);
+
+    // Dying on a container routes refund & store into container first
+    world.structures["ct"] = {
+      id: "ct", structureType: "container", pos: { x: 12, y: 12, roomName: "W1N1" },
+      hits: 250000, hitsMax: 250000, store: { energy: 1990 }, storeCapacity: 2000, ticksToDecay: 500, effects: [], notifyWhenAttacked: true,
+    };
+    const c2 = spawnCreepRecord(world, { name: "ctdie", ownerId: "blue", pos: { x: 12, y: 12, roomName: "W1N1" }, body: ["work", "move"] });
+    world.intents.push({ factionId: "blue", kind: "suicide", actorId: c2.id, args: {}, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.structures["ct"].store.energy, 2000);
+    const tomb2 = Object.values(world.tombstones).find((t) => t.creepName === "ctdie")!;
+    assert.equal(tomb2.store.energy, Math.floor(C.CREEP_CORPSE_RATE * 150) - 10);
+
+    // Existing ground pile decays (8->7) BEFORE expiring tombstone drops 25 (7+25=32)
+    world.resources["g8"] = { id: "g8", pos: { x: 14, y: 14, roomName: "W1N1" }, resourceType: "energy", amount: 8 };
+    world.tombstones["texp"] = {
+      id: "texp", pos: { x: 14, y: 14, roomName: "W1N1" }, creepName: "old", creepId: "old", ownerId: "blue",
+      deathTime: 0, ticksToDecay: 1, store: { energy: 25 },
+    };
+    resolveTick(world);
+    assert.equal(world.tombstones["texp"], undefined);
+    assert.equal(world.resources["g8"].amount, 32);
+  });
+
+  it("regression: container-first harvest overflow, SK before players, and rejected-move tie-break", () => {
+    // 1) Container-first harvest overflow + same-tick pickup does not leak +10 to ground pile
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      world.sources["s1"] = { id: "s1", pos: { x: 10, y: 10, roomName: "W1N1" }, energy: 3000, energyCapacity: 3000, ticksToRegeneration: 300, effects: [] };
+      world.structures["ct1"] = {
+        id: "ct1", structureType: "container", pos: { x: 11, y: 10, roomName: "W1N1" },
+        hits: 250000, hitsMax: 250000, store: { energy: 0 }, storeCapacity: 2000, ticksToDecay: 500, effects: [], notifyWhenAttacked: true,
+      };
+      world.resources["r1"] = { id: "r1", pos: { x: 11, y: 10, roomName: "W1N1" }, resourceType: "energy", amount: 5 };
+      const miner = spawnCreepRecord(world, { name: "m", ownerId: "blue", pos: { x: 11, y: 10, roomName: "W1N1" }, body: ["work", "work", "work", "work", "work"] });
+      const hauler = spawnCreepRecord(world, { name: "h", ownerId: "blue", pos: { x: 12, y: 10, roomName: "W1N1" }, body: ["carry", "move"] });
+      world.intents.push({ factionId: "blue", kind: "harvest", actorId: miner.id, args: { targetId: "s1" }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "pickup", actorId: hauler.id, args: { targetId: "r1" }, seq: world.intentSeq++ });
+      resolveTick(world);
+      assert.equal(world.structures["ct1"].store.energy, 10);
+      assert.equal(hauler.store.energy, 5);
+    }
+
+    // 2) Source Keeper ("3") runs before player ("blue") matching JS array-index key order
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: true, enableDecay: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      world.structures["ramp_sk"] = {
+        id: "ramp_sk", structureType: "rampart", ownerId: "red", pos: { x: 14, y: 14, roomName: "W1N1" },
+        hits: 299, hitsMax: 0, store: {}, storeCapacity: 0, isPublic: true, ticksToDecay: 100, effects: [], notifyWhenAttacked: true,
+      };
+      world.structures["tw_b"] = {
+        id: "tw_b", structureType: "tower", ownerId: "blue", pos: { x: 12, y: 12, roomName: "W1N1" },
+        hits: 3000, hitsMax: 3000, store: { energy: 500 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
+      };
+      const sk = spawnCreepRecord(world, { name: "sk", ownerId: "Source Keeper", pos: { x: 14, y: 14, roomName: "W1N1" }, body: ["attack", "move"] });
+      const victim = spawnCreepRecord(world, { name: "v", ownerId: "blue", pos: { x: 15, y: 14, roomName: "W1N1" }, body: ["attack", "move"] });
+      // Blue tower fires first in seq, but SK ("3") executes first while ramp_sk is still alive -> no hit-back on SK
+      world.intents.push({ factionId: "blue", kind: "tower_attack", actorId: "tw_b", args: { targetId: sk.id }, seq: world.intentSeq++ });
+      resolveTick(world);
+      assert.equal(world.structures["ramp_sk"], undefined);
+      assert.equal(sk.hits, 200);
+      assert.equal(victim.hits, 170);
+    }
+
+    // 3) Rejected move into obstacle does NOT flip contested-tile faction tie-break order
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      world.factions["red"] = createFactionState("red", "red");
+      ensureRoom(world, "W1N1");
+      world.structures["tw_obs"] = {
+        id: "tw_obs", structureType: "tower", ownerId: "blue", pos: { x: 10, y: 10, roomName: "W1N1" },
+        hits: 3000, hitsMax: 3000, store: { energy: 100 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
+      };
+      const b1 = spawnCreepRecord(world, { name: "b1", ownerId: "blue", pos: { x: 11, y: 10, roomName: "W1N1" }, body: ["move"] });
+      const r1 = spawnCreepRecord(world, { name: "r1", ownerId: "red", pos: { x: 15, y: 14, roomName: "W1N1" }, body: ["move"] });
+      const b2 = spawnCreepRecord(world, { name: "b2", ownerId: "blue", pos: { x: 15, y: 15, roomName: "W1N1" }, body: ["move"] });
+      // blue appears first in intents via rejected move b1->tower; blue must still win (14,15) over red
+      world.intents.push({ factionId: "blue", kind: "move", actorId: b1.id, args: { direction: C.LEFT }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "red", kind: "move", actorId: r1.id, args: { direction: C.BOTTOM_LEFT }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "move", actorId: b2.id, args: { direction: C.LEFT }, seq: world.intentSeq++ });
+      resolveTick(world);
+      assert.deepEqual(b2.pos, { x: 14, y: 15, roomName: "W1N1" });
+      assert.deepEqual(r1.pos, { x: 15, y: 14, roomName: "W1N1" });
+    }
+
+    // 4) Tower falloff at range 17 matches @screeps/engine subtraction order (240 / 160 / 320)
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      world.factions["red"] = createFactionState("red", "red");
+      ensureRoom(world, "W1N1");
+      for (const [id, y] of [["tw_a", 10], ["tw_h", 11], ["tw_r", 12]] as const) {
+        world.structures[id] = {
+          id, structureType: "tower", ownerId: "blue", pos: { x: 10, y, roomName: "W1N1" },
+          hits: 3000, hitsMax: 3000, store: { energy: 100 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
+        };
+      }
+      const enemy = spawnCreepRecord(world, { name: "e", ownerId: "red", pos: { x: 27, y: 10, roomName: "W1N1" }, body: ["tough", "tough", "tough", "tough", "tough"] });
+      const ally = spawnCreepRecord(world, { name: "a", ownerId: "blue", pos: { x: 27, y: 11, roomName: "W1N1" }, body: ["tough", "tough", "tough", "tough", "tough"] });
+      ally.hits = 100;
+      ally.body[0].hits = 100;
+      for (let i = 1; i < ally.body.length; i++) ally.body[i].hits = 0;
+      world.structures["rd_17"] = {
+        id: "rd_17", structureType: "road", pos: { x: 27, y: 12, roomName: "W1N1" },
+        hits: 1000, hitsMax: 5000, store: {}, storeCapacity: 0, ticksToDecay: 1000, effects: [], notifyWhenAttacked: false,
+      };
+      world.intents.push({ factionId: "blue", kind: "tower_attack", actorId: "tw_a", args: { targetId: enemy.id }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "tower_heal", actorId: "tw_h", args: { targetId: ally.id }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "tower_repair", actorId: "tw_r", args: { targetId: "rd_17" }, seq: world.intentSeq++ });
+      resolveTick(world);
+      assert.equal(enemy.hits, 260); // 500 - 240
+      assert.equal(ally.hits, 260); // 100 + 160
+      assert.equal(world.structures["rd_17"].hits, 1320); // 1000 + 320
+    }
+
+    // 5) Overwritten move_follow still preserves raw actor insertion order on RCL 8 L3 upgrade cap
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      world.structures["ctrl"] = {
+        id: "ctrl", structureType: "controller", ownerId: "blue", pos: { x: 10, y: 10, roomName: "W1N1" },
+        hits: 0, hitsMax: 0, level: 8, progress: 0, progressTotal: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      };
+      const work10 = Array.from({ length: 10 }, () => "work" as const);
+      const a = spawnCreepRecord(world, { name: "a", ownerId: "blue", pos: { x: 11, y: 10, roomName: "W1N1" }, body: [...work10, "carry", "move"] });
+      const b = spawnCreepRecord(world, { name: "b", ownerId: "blue", pos: { x: 10, y: 11, roomName: "W1N1" }, body: [...work10, "carry", "move"] });
+      a.store.energy = 20;
+      b.store.energy = 20;
+      const anchor = spawnCreepRecord(world, { name: "anc", ownerId: "blue", pos: { x: 12, y: 10, roomName: "W1N1" }, body: ["move"] });
+      world.intents.push({ factionId: "blue", kind: "move_follow", actorId: a.id, args: { targetId: anchor.id }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "upgrade_controller", actorId: b.id, args: { targetId: "ctrl" }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "move", actorId: a.id, args: { direction: C.BOTTOM }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "upgrade_controller", actorId: a.id, args: { targetId: "ctrl" }, seq: world.intentSeq++ });
+      resolveTick(world);
+      assert.equal(a.store.energy, 10); // a ran first (spent 10)
+      assert.equal(b.store.energy, 15); // b capped to remaining 5
+    }
+
+    // 6) Pulled creep moving into a source is rejected before movement.add, keeping _pulled intact so -2 fatigue flows to puller
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      world.sources["s_obs"] = { id: "s_obs", pos: { x: 11, y: 12, roomName: "W1N1" }, energy: 3000, energyCapacity: 3000, ticksToRegeneration: 300, effects: [] };
+      const puller = spawnCreepRecord(world, { name: "p", ownerId: "blue", pos: { x: 12, y: 12, roomName: "W1N1" }, body: ["work", "move"] });
+      const target = spawnCreepRecord(world, { name: "t", ownerId: "blue", pos: { x: 12, y: 13, roomName: "W1N1" }, body: ["work", "move"] });
+      puller.fatigue = 10;
+      target.fatigue = 0;
+      world.intents.push({ factionId: "blue", kind: "pull", actorId: puller.id, args: { targetId: target.id }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "move", actorId: target.id, args: { direction: C.TOP_LEFT }, seq: world.intentSeq++ }); // toward source (11,12)
+      resolveTick(world);
+      assert.deepEqual(target.pos, { x: 12, y: 13, roomName: "W1N1" });
+      assert.equal(puller.fatigue, 6); // 10 - 2 (own move) - 2 (target's move via surviving _pulled)
+    }
+
+    // 7) Source Keeper ages every tick like any creep (creeps/tick.js:67-76) and refunds scaled body energy
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      world.structures["ct_sk"] = {
+        id: "ct_sk", structureType: "container", pos: { x: 15, y: 15, roomName: "W1N1" },
+        hits: 250000, hitsMax: 250000, store: { energy: 0 }, storeCapacity: 2000, ticksToDecay: 500, effects: [], notifyWhenAttacked: false,
+      };
+      const skBody: string[] = [
+        ...Array.from({ length: 17 }, () => "tough"),
+        ...Array.from({ length: 13 }, () => "move"),
+        ...Array.from({ length: 10 }, () => ["attack", "ranged_attack"]).flat(),
+      ];
+      const sk = spawnCreepRecord(world, { name: "KeeperTest", ownerId: "Source Keeper", pos: { x: 15, y: 15, roomName: "W1N1" }, body: skBody });
+      for (let t = 0; t < 6; t++) resolveTick(world, true);
+      assert.equal(sk.ticksToLive, 1494);
+      // Kill SK on tick 7 (startTtl = 1494): floor(3120 * 0.2 * 1494 / 1500) = 621 (not 624)
+      sk.hits = 1;
+      for (let i = 0; i < sk.body.length; i++) sk.body[i].hits = i === sk.body.length - 1 ? 1 : 0;
+      const killer = spawnCreepRecord(world, { name: "k", ownerId: "blue", pos: { x: 14, y: 15, roomName: "W1N1" }, body: ["attack", "move"] });
+      world.intents.push({ factionId: "blue", kind: "attack", actorId: killer.id, args: { targetId: sk.id }, seq: world.intentSeq++ });
+      resolveTick(world, true);
+      assert.equal(world.creeps[sk.id], undefined);
+      assert.equal(world.structures["ct_sk"].store.energy, 621);
+
+      // Also verify natural TTL expiry at ticksToLive === 1
+      const oldSk = spawnCreepRecord(world, { name: "KeeperOld", ownerId: "Source Keeper", pos: { x: 20, y: 20, roomName: "W1N1" }, body: ["move"] });
+      oldSk.ticksToLive = 1;
+      resolveTick(world, true);
+      assert.equal(world.creeps[oldSk.id], undefined);
+    }
+
+    // 8) Replaced Source Keeper still runs creeps/tick.js (wearing road by 50) before removal at tick end
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: true, enableDecay: true });
+      ensureRoom(world, "W1N1");
+      world.structures["lair_r"] = {
+        id: "lair_r", structureType: "keeperLair", ownerId: "Source Keeper",
+        pos: { x: 14, y: 14, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+        ticksToSpawn: 1, effects: [], notifyWhenAttacked: false,
+      };
+      world.sources["src_r"] = {
+        id: "src_r", pos: { x: 16, y: 14, roomName: "W1N1" }, energy: 3000, energyCapacity: 3000, ticksToRegeneration: 300, effects: [],
+      };
+      world.structures["rd_sk"] = {
+        id: "rd_sk", structureType: "road", pos: { x: 14, y: 14, roomName: "W1N1" },
+        hits: 5000, hitsMax: 5000, store: {}, storeCapacity: 0, ticksToDecay: 12, effects: [], notifyWhenAttacked: false,
+      };
+      const skBody: string[] = [
+        ...Array.from({ length: 17 }, () => "tough"),
+        ...Array.from({ length: 13 }, () => "move"),
+        ...Array.from({ length: 10 }, () => ["attack", "ranged_attack"]).flat(),
+      ];
+      const oldSk = spawnCreepRecord(world, {
+        name: "Keeperlair_r", ownerId: "Source Keeper", pos: { x: 13, y: 14, roomName: "W1N1" }, body: skBody, roleHint: "keeper", lairId: "lair_r",
+      });
+      resolveTick(world);
+      assert.equal(world.creeps[oldSk.id], undefined);
+      const fresh = Object.values(world.creeps).find((c) => c.ownerId === "Source Keeper" && c.name === "Keeperlair_r");
+      assert.ok(fresh);
+      assert.deepEqual(fresh.pos, { x: 14, y: 14, roomName: "W1N1" });
+      assert.equal(world.structures["rd_sk"].ticksToDecay, -39); // 12 - 1 (decay) - 50 (wearout from oldSk)
+    }
+
+    // 9) Two creeps sharing a tile: when the second moves away, the stationary first creep still blocks a third mover
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      const v = spawnCreepRecord(world, { name: "v", ownerId: "blue", pos: { x: 14, y: 14, roomName: "W1N1" }, body: ["tough", "move"] });
+      const sk = spawnCreepRecord(world, { name: "sk", ownerId: "Source Keeper", pos: { x: 14, y: 14, roomName: "W1N1" }, body: ["tough", "move"] });
+      const m = spawnCreepRecord(world, { name: "m", ownerId: "blue", pos: { x: 15, y: 14, roomName: "W1N1" }, body: ["tough", "move"] });
+      world.intents.push({ factionId: "Source Keeper", kind: "move", actorId: sk.id, args: { direction: C.TOP }, seq: world.intentSeq++ });
+      world.intents.push({ factionId: "blue", kind: "move", actorId: m.id, args: { direction: C.LEFT }, seq: world.intentSeq++ });
+      resolveTick(world, true);
+      assert.deepEqual(sk.pos, { x: 14, y: 13, roomName: "W1N1" });
+      assert.deepEqual(v.pos, { x: 14, y: 14, roomName: "W1N1" });
+      assert.deepEqual(m.pos, { x: 15, y: 14, roomName: "W1N1" });
+      assert.equal(m.fatigue, 0);
+    }
+
+    // 10) diffRoomStates matches newly built structures by (roomName, x, y, type) when auto-IDs differ
+    {
+      const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+      ensureRoom(world, "W1N1");
+      world.structures["fast_rd_1"] = {
+        id: "fast_rd_1", structureType: "road", pos: { x: 20, y: 20, roomName: "W1N1" },
+        hits: 5000, hitsMax: 5000, store: {}, storeCapacity: 0, ticksToDecay: 999, effects: [], notifyWhenAttacked: true,
+      };
+      const tick = 3500;
+      const refObjectsMatch = {
+        n50: { _id: "n50", type: "road", room: "W1N1", x: 20, y: 20, hits: 5000, hitsMax: 5000, nextDecayTime: tick + 1 + 999 },
+      };
+      assert.deepEqual(diffRoomStates(world, refObjectsMatch, "W1N1", tick), []);
+
+      // Still reports ticksToDecay mismatch on matched structure
+      const refObjectsDecayDiff = {
+        n50: { _id: "n50", type: "road", room: "W1N1", x: 20, y: 20, hits: 5000, hitsMax: 5000, nextDecayTime: tick + 1 + 950 },
+      };
+      const decayDiffs = diffRoomStates(world, refObjectsDecayDiff, "W1N1", tick);
+      assert.equal(decayDiffs.length, 1);
+      assert.equal(decayDiffs[0].field, "ticksToDecay");
+
+      // Still reports exists=false when structure is actually missing from fastWorld
+      delete world.structures["fast_rd_1"];
+      const missingDiffs = diffRoomStates(world, refObjectsMatch, "W1N1", tick);
+      assert.equal(missingDiffs.length, 1);
+      assert.equal(missingDiffs[0].field, "exists");
+      assert.equal(missingDiffs[0].fastValue, false);
+      assert.equal(missingDiffs[0].refValue, true);
+    }
+  });
   it("S8: market, factory, links, labs, observer, power spawn full parity", { todo: "Phase 2 (Should/Later)" }, () => {});
 });
 
@@ -516,7 +874,7 @@ describe("rules matrix — 3.6 Invaders, Source Keepers, strongholds", () => {
     assert.ok(!world.intents.some((i) => i.kind === "ranged_mass_attack"));
   });
 
-  it("N2: Keeper lair starts 300-tick respawn timer on first damage and replaces keeper after 300 ticks", () => {
+  it("N2: Keeper lair starts exact 299-tick relative countdown on first damage and replaces keeper with alternating body", () => {
     const world = createWorldState(1, { enableInvaders: false, enableKeepers: true, enableDecay: false });
     world.factions["blue"] = createFactionState("blue", "blue");
     ensureRoom(world, "W1N1");
@@ -526,28 +884,37 @@ describe("rules matrix — 3.6 Invaders, Source Keepers, strongholds", () => {
     };
     const k = spawnCreepRecord(world, {
       name: "Keeperlair1", ownerId: "Source Keeper", pos: { x: 15, y: 15, roomName: "W1N1" },
-      body: [...Array(17).fill("tough"), ...Array(13).fill("move"), ...Array(10).fill("attack"), ...Array(10).fill("ranged_attack")],
+      body: [...Array(17).fill("tough"), ...Array(13).fill("move"), ...Array.from({ length: 10 }, () => ["attack", "ranged_attack"]).flat()],
       lairId: "lair1",
     });
     // Full HP -> no timer
     resolveTick(world);
     assert.equal(world.structures["lair1"].ticksToSpawn, undefined);
 
-    // Damage keeper by 1 HP -> starts 300-tick timer
+    // Damage keeper by 1 HP -> starts exact keeper-lairs/tick.js timer (nextSpawnTime = gameTime + 300 => relative 299)
     k.hits = 4999;
     resolveTick(world);
-    assert.equal(world.structures["lair1"].ticksToSpawn, C.ENERGY_REGEN_TIME);
+    assert.equal(world.structures["lair1"].ticksToSpawn, C.ENERGY_REGEN_TIME - 1);
 
-    // Advance 300 ticks -> old keeper replaced with fresh 5000-HP keeper
-    for (let i = 0; i < C.ENERGY_REGEN_TIME; i++) resolveTick(world);
+    // Advance 298 ticks -> ticksToSpawn is 1, old keeper still present
+    for (let i = 0; i < C.ENERGY_REGEN_TIME - 2; i++) resolveTick(world);
+    assert.equal(world.structures["lair1"].ticksToSpawn, 1);
+    assert.ok(world.creeps[k.id]);
+
+    // 299th additional tick -> old keeper replaced with fresh 5000-HP keeper with alternating attack/ranged_attack
+    resolveTick(world);
     const fresh = Object.values(world.creeps).find((c) => c.ownerId === "Source Keeper" && c.name === "Keeperlair1");
     assert.ok(fresh);
     assert.equal(fresh!.hits, 5000);
     assert.notEqual(fresh!.id, k.id);
+    assert.equal(fresh!.body[30].type, "attack");
+    assert.equal(fresh!.body[31].type, "ranged_attack");
+    assert.equal(fresh!.body[48].type, "attack");
+    assert.equal(fresh!.body[49].type, "ranged_attack");
     assert.equal(world.structures["lair1"].ticksToSpawn, undefined);
   });
 
-  it("N3: Invader raid generator matches backend-local cronjobs.js body templates and deterministic spawning", () => {
+  it("N3: Invader raid generator matches backend-local cronjobs.js body choice, raid size bounds, SK rooms, and energy trigger", () => {
     assert.equal(INVADER_BODIES.smallMelee.length, 10);
     assert.equal(INVADER_BODIES.smallRanged.length, 10);
     assert.equal(INVADER_BODIES.smallHealer.length, 10);
@@ -555,11 +922,43 @@ describe("rules matrix — 3.6 Invaders, Source Keepers, strongholds", () => {
     assert.equal(INVADER_BODIES.bigRanged.length, 50);
     assert.equal(INVADER_BODIES.bigHealer.length, 50);
 
+    // Check body size & raid count bounds across 60 seeds for RCL 0..8 and SK room
+    for (const rcl of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+      const expectedLen = rcl >= 4 ? 50 : 10;
+      const expectedMax = rcl < 4 ? 5 : rcl < 6 ? 2 : rcl < 8 ? 3 : 5;
+      for (let seed = 1; seed <= 60; seed++) {
+        const w = createWorldState(seed, { enableInvaders: true, enableKeepers: false, enableDecay: false });
+        ensureRoom(w, "W1N1");
+        const spawned = spawnInvaderWave(w, "W1N1", rcl);
+        assert.ok(spawned.length >= 1 && spawned.length <= expectedMax, `RCL ${rcl} seed ${seed}: count=${spawned.length} > max=${expectedMax}`);
+        assert.ok(spawned.every((c) => c.ownerId === "Invader" && c.body.length === expectedLen));
+      }
+    }
+
+    // SK room always spawns >= 2 invaders
+    for (let seed = 1; seed <= 20; seed++) {
+      const w = createWorldState(seed, { enableInvaders: true, enableKeepers: false, enableDecay: false });
+      ensureRoom(w, "W4N4");
+      const spawned = spawnInvaderWave(w, "W4N4", 6);
+      assert.ok(spawned.length >= 2 && spawned.length <= 3, `SK seed ${seed}: count=${spawned.length}`);
+    }
+
+    // Energy threshold trigger resets harvestedEnergyTotal and respects room controller level
     const world = createWorldState(42, { enableInvaders: true, enableKeepers: false, enableDecay: false });
     ensureRoom(world, "W1N1");
-    const spawned = spawnInvaderWave(world, "W1N1", 6);
-    assert.ok(spawned.length >= 1);
-    assert.ok(spawned.every((c) => c.ownerId === "Invader" && c.body.length === 50));
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 6,
+      pos: { x: 25, y: 25, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    world.rooms["W1N1"].harvestedEnergyTotal = C.INVADERS_ENERGY_GOAL - 1;
+    resolveTick(world);
+    assert.equal(Object.values(world.creeps).filter((c) => c.ownerId === "Invader").length, 0);
+    world.rooms["W1N1"].harvestedEnergyTotal = C.INVADERS_ENERGY_GOAL;
+    resolveTick(world);
+    const raiders = Object.values(world.creeps).filter((c) => c.ownerId === "Invader");
+    assert.ok(raiders.length >= 1 && raiders.length <= 3);
+    assert.ok(raiders.every((c) => c.body.length === 50), "RCL 6 energy-triggered raid must spawn 50-part invaders");
+    assert.equal(world.rooms["W1N1"].harvestedEnergyTotal, 0);
   });
 
   it("N4: Level 0 Invader core reserves unowned controller each tick up to CONTROLLER_RESERVE_MAX", () => {
@@ -696,16 +1095,26 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
 });
 
 describe("fuzzer self-test (mutation detection)", () => {
-  for (const mut of ["no_hitback", "per_creep_l3", "delayed_border"] as const) {
+  for (const mut of ["no_hitback", "per_creep_l3", "delayed_border", "lair_4000", "lair_short", "no_pull"] as const) {
     it(`detects mutation: ${mut}`, async () => {
       setTestMutation(mut);
       try {
-        const res = await runFuzzSuite({ cases: 250, seed: 1, quiet: true });
+        const res = await runFuzzSuite({ cases: 400, seed: 1, quiet: true });
         assert.equal(res.passed, false, `Expected fuzzer to catch mutation "${mut}"`);
         assert.ok(res.failure && res.failure.diffs.length > 0);
       } finally {
         setTestMutation("none");
       }
+    });
+  }
+});
+
+describe("differential fuzzer multi-seed gate", () => {
+  const gateSeeds = [1, 2, 3, 4, 5, 7, 10, 12, 12345, 31337];
+  for (const seed of gateSeeds) {
+    it(`matches @screeps/engine@4.4.4 across 150 multi-tick cases (seed=${seed})`, async () => {
+      const res = await runFuzzSuite({ cases: 150, seed, quiet: true });
+      assert.equal(res.passed, true, `Diff found on seed ${seed}: ${JSON.stringify(res.failure?.diffs)}`);
     });
   }
 });

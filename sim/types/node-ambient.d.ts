@@ -112,6 +112,10 @@ declare module "node:zlib" {
   export function deflateSync(data: Uint8Array, opts?: { level?: number }): Uint8Array;
 }
 
+declare module "node:crypto" {
+  export function randomBytes(size: number): Uint8Array & { readUInt32BE(offset: number): number };
+}
+
 declare module "node:vm" {
   export interface Context {
     [key: string]: any;

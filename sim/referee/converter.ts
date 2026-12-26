@@ -132,7 +132,7 @@ export function worldRoomToEnginePayload(
       obj.nextDecayTime = gameTime + (s.ticksToDecay ?? C.RAMPART_DECAY_TIME);
     }
     if (s.structureType === "road" || s.structureType === "container") {
-      obj.nextDecayTime = gameTime + (s.ticksToDecay ?? 100);
+      obj.nextDecayTime = s.ticksToDecay !== undefined ? gameTime + s.ticksToDecay : undefined;
     }
     if (s.structureType === "spawn") {
       obj.spawning = s.spawning
@@ -729,7 +729,7 @@ export function applyRefereeObjectsToWorld(
         safeModeAvailable: o.safeModeAvailable,
         safeModeCooldown: o.safeModeCooldown ? Math.max(0, o.safeModeCooldown - world.time) : undefined,
         upgradeBlocked: o.upgradeBlocked ? Math.max(0, o.upgradeBlocked - world.time) : undefined,
-        ticksToDecay: o.nextDecayTime ? Math.max(0, o.nextDecayTime - world.time) : undefined,
+        ticksToDecay: o.nextDecayTime != null ? o.nextDecayTime - world.time : undefined,
       };
       if (o.type === "controller" && o.reservation) {
         s.reservation = {
@@ -809,9 +809,11 @@ export function diffRoomStates(
   for (const rc of refCreepsInRoom) {
     seenIds.add(rc._id);
     let fc = fastCreepsById.get(rc._id);
-    if (!fc && rc.spawning) {
-      // Match newborn creeps inserted by referee with auto-generated IDs (e.g. "n1")
-      fc = fastCreepsList.find((c) => c.name === rc.name && c.spawning && c.pos.roomName === roomName);
+    if (!fc) {
+      // Match newborn or respawned creeps inserted by referee with auto-generated IDs (e.g. "n1")
+      fc = fastCreepsList.find(
+        (c) => c.name === rc.name && Boolean(c.spawning) === Boolean(rc.spawning) && c.pos.roomName === roomName,
+      );
       if (fc) seenIds.add(fc.id);
     }
     if (!fc) {
@@ -833,14 +835,15 @@ export function diffRoomStates(
     if (c.pos.roomName !== roomName || seenIds.has(c.id)) continue;
     // Ignore creeps that just entered from another room during this tick (invisible to single-room processRoom)
     if (preRoomCreepIds && !preRoomCreepIds.has(c.id) && !c.spawning) continue;
-    // Ignore newborn creeps inserted by referee with auto-generated IDs when checking by name
-    if (refCreepsInRoom.some((rc: any) => rc.name === c.name && rc.spawning === c.spawning)) continue;
+    // Ignore newborn/respawned creeps inserted by referee with auto-generated IDs when checking by name
+    if (refCreepsInRoom.some((rc: any) => rc.name === c.name && Boolean(rc.spawning) === Boolean(c.spawning))) continue;
     diffs.push({
       roomName, tick, objectId: c.id, objectType: "creep", field: "alive",
       fastValue: true, refValue: false, intents: intentsFor(c.id),
     });
   }
 
+  const fastStructsInRoom = Object.values(fastWorld.structures).filter((s) => s.pos.roomName === roomName);
   for (const rs of Object.values(refObjects)) {
     if (
       !rs ||
@@ -854,7 +857,13 @@ export function diffRoomStates(
       rs.type === "ruin" ||
       rs.type === "flag"
     ) continue;
-    const fs = fastWorld.structures[rs._id];
+    let fs: StructureState | undefined = fastWorld.structures[rs._id];
+    if (!fs) {
+      // Match structures newly built during this tick (ref uses auto-ID like "n50", fast uses world.ids.nextId())
+      fs = fastStructsInRoom.find(
+        (s) => s.structureType === rs.type && s.pos.x === rs.x && s.pos.y === rs.y,
+      );
+    }
     if (!fs) {
       diffs.push({
         roomName, tick, objectId: rs._id, objectType: rs.type, field: "exists",
@@ -868,8 +877,61 @@ export function diffRoomStates(
       push(rs._id, rs.type, "level", fs.level ?? 0, rs.level ?? 0);
       push(rs._id, rs.type, "progress", fs.progress ?? 0, rs.progress ?? 0);
     }
+    if (rs.type === "keeperLair" && fastWorld.config.enableKeepers) {
+      const refTts = rs.nextSpawnTime != null ? rs.nextSpawnTime - (tick + 1) : undefined;
+      push(rs._id, rs.type, "ticksToSpawn", fs.ticksToSpawn, refTts);
+    }
+    if ((rs.type === "road" || rs.type === "container") && fastWorld.config.enableDecay) {
+      const refTtd = rs.nextDecayTime != null ? rs.nextDecayTime - (tick + 1) : undefined;
+      push(rs._id, rs.type, "ticksToDecay", fs.ticksToDecay, refTtd);
+    }
+    if (rs.type === "container") {
+      push(rs._id, rs.type, "store.energy", fs.store.energy ?? 0, rs.store?.energy ?? 0);
+    }
     if (rs.type === "tower" || rs.type === "spawn" || rs.type === "extension") {
       push(rs._id, rs.type, "store.energy", fs.store.energy ?? 0, rs.store?.energy ?? 0);
+    }
+  }
+
+  if (fastWorld.config.enableDecay) {
+    for (const fs of Object.values(fastWorld.structures)) {
+      if (fs.pos.roomName !== roomName) continue;
+      if (fs.structureType !== "road" && fs.structureType !== "container") continue;
+      if (!refObjects[fs.id]) {
+        const refMatch = Object.values(refObjects).find(
+          (o: any) => o && o.type === fs.structureType && o.x === fs.pos.x && o.y === fs.pos.y,
+        );
+        if (!refMatch) {
+          diffs.push({
+            roomName, tick, objectId: fs.id, objectType: fs.structureType, field: "exists",
+            fastValue: true, refValue: false, intents: intentsFor(fs.id),
+          });
+        }
+      }
+    }
+
+    const fastDrops = new Map<string, number>();
+    for (const r of Object.values(fastWorld.resources)) {
+      if (r.pos.roomName !== roomName || r.amount <= 0) continue;
+      const k = `${roomName}:${r.pos.x},${r.pos.y}:${r.resourceType}`;
+      fastDrops.set(k, (fastDrops.get(k) ?? 0) + r.amount);
+    }
+    const refDrops = new Map<string, number>();
+    for (const o of Object.values(refObjects)) {
+      if (!o || o.type !== "energy") continue;
+      const rt = o.resourceType ?? "energy";
+      const amt = o[rt] ?? 0;
+      if (amt <= 0) continue;
+      const k = `${roomName}:${o.x},${o.y}:${rt}`;
+      refDrops.set(k, (refDrops.get(k) ?? 0) + amt);
+    }
+    const allDropKeys = new Set([...fastDrops.keys(), ...refDrops.keys()]);
+    for (const k of allDropKeys) {
+      const fv = fastDrops.get(k) ?? 0;
+      const rv = refDrops.get(k) ?? 0;
+      if (fv !== rv) {
+        diffs.push({ roomName, tick, objectId: k, objectType: "energy", field: "amount", fastValue: fv, refValue: rv, intents: [] });
+      }
     }
   }
 

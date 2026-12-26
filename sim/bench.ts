@@ -12,10 +12,9 @@ import { formatExclusionsNotice } from "./referee/exclusions.ts";
 import { runMatch } from "./runner/matchRunner.ts";
 import { buildSuite } from "./scenarios/suites.ts";
 
-const DEFAULT_BOT_CANDIDATE = "C:\\dev\\screeps-colony-ref\\dist\\main.js";
-
 function parseArgs(argv: string[]) {
-  let botPath = existsSync(DEFAULT_BOT_CANDIDATE) ? DEFAULT_BOT_CANDIDATE : "";
+  const envBot = process.env.SIM_BOT?.trim() ?? "";
+  let botPath = envBot ? resolve(envBot) : "";
   let botTicks = 4000;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--bot" && argv[i + 1]) botPath = resolve(argv[++i]);
@@ -136,7 +135,7 @@ async function main() {
   const { botPath, botTicks } = parseArgs(process.argv.slice(2));
   console.log("=== Unified Screeps Sim Lab — Table 0.1 Benchmark ===");
   console.log(`Node ${process.version} | ${process.platform} ${process.arch} | pathfinderFallback=${isUsingPathfinderFallback()}`);
-  console.log(`Bot: ${botPath || "(none — pass --bot <path>)"} | botTicks=${botTicks}`);
+  console.log(`Bot: ${botPath || "(none — pass --bot <path> or set SIM_BOT)"} | botTicks=${botTicks}`);
   console.log(formatExclusionsNotice());
 
   const rows: Array<Record<string, any>> = [];

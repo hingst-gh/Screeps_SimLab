@@ -459,6 +459,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         if (engineMode === "reference") {
           const intentsCopy = world.intents.slice();
           world.intents = [];
+          for (let i = 0; i < intentsCopy.length; i++) {
+            const f = world.factions[intentsCopy[i].factionId];
+            if (f) f.ledger.ordersCount++;
+          }
           const activeRooms = new Set<string>();
           for (const c of Object.values(world.creeps)) activeRooms.add(c.pos.roomName);
           for (const s of Object.values(world.structures)) if (s.ownerId) activeRooms.add(s.pos.roomName);

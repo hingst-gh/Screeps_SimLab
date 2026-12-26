@@ -1866,13 +1866,13 @@ export function createScreepsRealm(params: {
       ];
       const structs = tickIdx.getStructuresAt(this.name, x, y);
       for (let i = 0; i < structs.length; i++) out.push({ type: "structure", structure: wrappedObjects.get(structs[i].id) });
-      const occ = tickIdx.getOccupantAt(this.name, x, y);
-      if (occ) {
-        if ("body" in occ) {
-          if (!occ.spawning) out.push({ type: "creep", creep: wrappedObjects.get(occ.id) });
-        } else {
-          out.push({ type: "powerCreep", powerCreep: wrappedObjects.get(occ.id) });
-        }
+      const creepsAt = tickIdx.getCreepsAt(this.name, x, y);
+      for (let i = 0; i < creepsAt.length; i++) {
+        if (!creepsAt[i].spawning) out.push({ type: "creep", creep: wrappedObjects.get(creepsAt[i].id) });
+      }
+      const pcsAt = tickIdx.getPowerCreepsAt(this.name, x, y);
+      for (let i = 0; i < pcsAt.length; i++) {
+        out.push({ type: "powerCreep", powerCreep: wrappedObjects.get(pcsAt[i].id) });
       }
       const resAt = tickIdx.getResourcesAt(this.name, x, y);
       for (let i = 0; i < resAt.length; i++) out.push({ type: "resource", resource: wrappedObjects.get(resAt[i].id) });

@@ -1,18 +1,32 @@
 // sim/engine/npcAi.ts — Source Keepers, NPC Invaders, Invader Cores / Strongholds,
 // and environment decay / regeneration timers.
+//
+// Portions ported from @screeps/engine (keepers/pretick.js, keeper-lairs/tick.js,
+// invader-core/*) and @screeps/backend-local (lib/cronjobs.js).
+// Copyright (c) Artem Chivchalov / Screeps — licensed under the ISC License.
+// See THIRD_PARTY.md for details.
 
 import { SCREEPS_CONSTANTS as C } from "./constants.ts";
 import { createPathFinder } from "./pathfinder.ts";
 import { deltaToDirection, posRange } from "./coords.ts";
 import { createPrng } from "./prng.ts";
+import { SpatialIndex } from "./spatialIndex.ts";
 import {
   spawnCreepRecord,
-  isFriendly,
   addStore,
   type WorldState,
   type CreepState,
   type StructureState,
 } from "./worldState.ts";
+
+export type DropResourceFn = (
+  world: WorldState,
+  idx: SpatialIndex,
+  pos: { x: number; y: number; roomName: string },
+  res: string,
+  amount: number,
+  createdIds?: Set<string>,
+) => void;
 
 // Invader body templates ported from github.com/screeps/backend-local/blob/master/lib/cronjobs.js
 export const INVADER_BODIES: Record<string, string[]> = {
@@ -41,11 +55,11 @@ export const INVADER_BODIES: Record<string, string[]> = {
   ],
 };
 
+// Match @screeps/engine keeper-lairs/tick.js:27-48 (17 tough, 13 move, 10 alternating attack/ranged_attack)
 const SK_BODY: string[] = [
   ...Array(17).fill("tough"),
   ...Array(13).fill("move"),
-  ...Array(10).fill("attack"),
-  ...Array(10).fill("ranged_attack"),
+  ...Array.from({ length: 10 }, () => ["attack", "ranged_attack"]).flat(),
 ];
 
 export function emitNpcIntents(world: WorldState): void {
@@ -276,61 +290,82 @@ function runInvaderCreep(
   }
 }
 
-export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?: Set<string>): void {
+export function tickKeeperLairs(
+  world: WorldState,
+  newlySpawnedKeeperIds?: Set<string>,
+  mutation: string = "none",
+  replacedKeeperIds?: Set<string>,
+): void {
   // 1. Source Keepers lair respawns (N2 — exact port of @screeps/engine keeper-lairs/tick.js)
-  if (world.config.enableKeepers) {
-    for (const s of Object.values(world.structures)) {
-      if (s.structureType !== "keeperLair") continue;
-      const expectedName = `Keeper${s.id}`;
-      const keeper = Object.values(world.creeps).find(
-        (c) => c.ownerId === "Source Keeper" && (c.name === expectedName || c.lairId === s.id),
+  if (!world.config.enableKeepers) return;
+  const hpThreshold = mutation === "lair_4000" ? 4000 : 5000;
+  for (const s of Object.values(world.structures)) {
+    if (s.structureType !== "keeperLair") continue;
+    const expectedName = `Keeper${s.id}`;
+    const keeper = Object.values(world.creeps).find(
+      (c) => c.ownerId === "Source Keeper" && (c.name === expectedName || c.lairId === s.id),
+    );
+    if (s.ticksToSpawn === undefined || s.ticksToSpawn === null) {
+      if (!keeper || keeper.hits < hpThreshold) {
+        // keeper-lairs/tick.js:15 sets nextSpawnTime = gameTime + 300; post-tick relative is 299.
+        s.ticksToSpawn = mutation === "lair_short" ? C.ENERGY_REGEN_TIME - 2 : C.ENERGY_REGEN_TIME - 1;
+      }
+      continue;
+    }
+    // keeper-lairs/tick.js:19 triggers when gameTime >= nextSpawnTime - 1 (relative ticksToSpawn <= 1).
+    if (s.ticksToSpawn <= 1) {
+      if (keeper) {
+        if (replacedKeeperIds) replacedKeeperIds.add(keeper.id);
+        else delete world.creeps[keeper.id];
+      }
+      const fresh = spawnCreepRecord(world, {
+        name: expectedName,
+        ownerId: "Source Keeper",
+        pos: { ...s.pos },
+        body: SK_BODY,
+        roleHint: "keeper",
+        lairId: s.id,
+      });
+      if (newlySpawnedKeeperIds) newlySpawnedKeeperIds.add(fresh.id);
+      s.ticksToSpawn = undefined;
+    } else {
+      s.ticksToSpawn -= 1;
+    }
+  }
+}
+
+export function tickInvaderTriggersAndCores(world: WorldState): void {
+  if (!world.config.enableInvaders) return;
+  for (const room of Object.values(world.rooms)) {
+    if (room.roomType === "normal" && room.harvestedEnergyTotal >= C.INVADERS_ENERGY_GOAL) {
+      room.harvestedEnergyTotal = 0;
+      const ctrl = Object.values(world.structures).find(
+        (s) => s.pos.roomName === room.name && s.structureType === "controller",
       );
-      if (s.ticksToSpawn === undefined || s.ticksToSpawn === null) {
-        if (!keeper || keeper.hits < 5000) {
-          s.ticksToSpawn = C.ENERGY_REGEN_TIME;
+      spawnInvaderWave(world, room.name, ctrl?.level ?? 0);
+    }
+  }
+  for (const core of Object.values(world.structures)) {
+    if (core.structureType !== "invaderCore") continue;
+    tickInvaderCore(world, core);
+  }
+}
+
+export function tickSourcesMineralsDeposits(world: WorldState): void {
+  const sources = world.sources;
+  for (const id in sources) {
+    const src = sources[id];
+    if (src.effects.length > 0) {
+      const regenEff = src.effects.find((e) => e.effect === C.PWR_REGEN_SOURCE);
+      if (regenEff) {
+        const info = C.POWER_INFO[C.PWR_REGEN_SOURCE];
+        const period = info.period ?? 15;
+        if (world.time % period === 0) {
+          const amt = info.effect?.[(regenEff.level ?? 1) - 1] ?? 50;
+          src.energy = Math.min(src.energyCapacity, src.energy + amt);
         }
-        continue;
       }
-      if (s.ticksToSpawn > 0) s.ticksToSpawn -= 1;
-      if (s.ticksToSpawn <= 0) {
-        if (keeper) delete world.creeps[keeper.id];
-        spawnCreepRecord(world, {
-          name: expectedName,
-          ownerId: "Source Keeper",
-          pos: { ...s.pos },
-          body: SK_BODY,
-          roleHint: "keeper",
-          lairId: s.id,
-        });
-        s.ticksToSpawn = undefined;
-      }
-    }
-  }
-
-  // 2. NPC Invader raid triggers & Invader Cores
-  if (world.config.enableInvaders) {
-    for (const room of Object.values(world.rooms)) {
-      if (room.roomType === "normal" && room.harvestedEnergyTotal >= C.INVADERS_ENERGY_GOAL) {
-        room.harvestedEnergyTotal = 0;
-        spawnInvaderWave(world, room.name);
-      }
-    }
-    for (const core of Object.values(world.structures)) {
-      if (core.structureType !== "invaderCore") continue;
-      tickInvaderCore(world, core);
-    }
-  }
-
-  // 3. Sources & Minerals regeneration + PowerCreep periodic effects
-  for (const src of Object.values(world.sources)) {
-    const regenEff = src.effects.find((e) => e.effect === C.PWR_REGEN_SOURCE);
-    if (regenEff) {
-      const info = C.POWER_INFO[C.PWR_REGEN_SOURCE];
-      const period = info.period ?? 15;
-      if (world.time % period === 0) {
-        const amt = info.effect?.[(regenEff.level ?? 1) - 1] ?? 50;
-        src.energy = Math.min(src.energyCapacity, src.energy + amt);
-      }
+      tickEffects(src.effects);
     }
     if (src.energy < src.energyCapacity) {
       if (src.ticksToRegeneration > 0) src.ticksToRegeneration--;
@@ -341,14 +376,18 @@ export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?:
     } else {
       src.ticksToRegeneration = C.ENERGY_REGEN_TIME;
     }
-    tickEffects(src.effects);
   }
 
-  for (const min of Object.values(world.minerals)) {
-    const regenEff = min.effects.find((e) => e.effect === C.PWR_REGEN_MINERAL);
-    if (regenEff && world.time % 10 === 0) {
-      const amt = C.POWER_INFO[C.PWR_REGEN_MINERAL].effect?.[(regenEff.level ?? 1) - 1] ?? 2;
-      min.mineralAmount += amt;
+  const minerals = world.minerals;
+  for (const id in minerals) {
+    const min = minerals[id];
+    if (min.effects.length > 0) {
+      const regenEff = min.effects.find((e) => e.effect === C.PWR_REGEN_MINERAL);
+      if (regenEff && world.time % 10 === 0) {
+        const amt = C.POWER_INFO[C.PWR_REGEN_MINERAL].effect?.[(regenEff.level ?? 1) - 1] ?? 2;
+        min.mineralAmount += amt;
+      }
+      tickEffects(min.effects);
     }
     if (min.mineralAmount <= 0) {
       if (min.ticksToRegeneration > 0) min.ticksToRegeneration--;
@@ -357,41 +396,36 @@ export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?:
         min.ticksToRegeneration = C.MINERAL_REGEN_TIME;
       }
     }
-    tickEffects(min.effects);
   }
 
-  for (const dep of Object.values(world.deposits)) {
+  const deposits = world.deposits;
+  for (const id in deposits) {
+    const dep = deposits[id];
     if (dep.cooldown > 0) dep.cooldown--;
     if (world.config.enableDecay) {
       dep.ticksToDecay--;
-      if (dep.ticksToDecay <= 0) delete world.deposits[dep.id];
+      if (dep.ticksToDecay <= 0) delete deposits[id];
     }
   }
+}
 
-  // 4. Decay (resources, tombstones, ruins, roads, containers, ramparts, powerBanks, portals)
-  if (world.config.enableDecay) {
-    for (const [id, r] of Object.entries(world.resources)) {
-      if (skipResourceDecayIds?.has(id)) continue;
-      const decay = Math.ceil(r.amount / C.ENERGY_DECAY);
-      r.amount -= decay;
-      if (r.amount <= 0) delete world.resources[id];
-    }
-    for (const [id, t] of Object.entries(world.tombstones)) {
-      t.ticksToDecay--;
-      if (t.ticksToDecay <= 0) delete world.tombstones[id];
-    }
-    for (const [id, ru] of Object.entries(world.ruins)) {
-      ru.ticksToDecay--;
-      if (ru.ticksToDecay <= 0) delete world.ruins[id];
-    }
-  }
-
-  // 5. Structure cooldowns, controller timers, decay
-  for (const [id, s] of Object.entries(world.structures)) {
+export function tickStructuresDecayAndTimers(
+  world: WorldState,
+  idx: SpatialIndex,
+  containerDecayNewResources?: Set<string>,
+  dropFn?: DropResourceFn,
+): void {
+  const structures = world.structures;
+  const decayEnabled = world.config.enableDecay;
+  for (const id in structures) {
+    const s = structures[id];
     if (s.cooldown && s.cooldown > 0) s.cooldown--;
-    tickEffects(s.effects);
+    if (s.effects.length > 0) tickEffects(s.effects);
 
-    if (s.structureType === "controller") {
+    const st = s.structureType;
+    if (!decayEnabled && st !== "controller") continue;
+
+    if (st === "controller") {
       if (s.upgradeBlocked && s.upgradeBlocked > 0) s.upgradeBlocked--;
       if (s.safeMode && s.safeMode > 0) s.safeMode--;
       if (s.safeModeCooldown && s.safeModeCooldown > 0) s.safeModeCooldown--;
@@ -399,7 +433,7 @@ export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?:
         s.reservation.ticksToEnd--;
         if (s.reservation.ticksToEnd <= 0) s.reservation = null;
       }
-      if (world.config.enableDecay && s.ownerId && s.level && s.level > 0) {
+      if (decayEnabled && s.ownerId && s.level && s.level > 0) {
         s.ticksToDowngrade = (s.ticksToDowngrade ?? C.CONTROLLER_DOWNGRADE[s.level]) - 1;
         if (s.ticksToDowngrade <= 0) {
           s.level -= 1;
@@ -411,63 +445,168 @@ export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?:
           }
         }
       }
+      continue;
     }
 
-    if (world.config.enableDecay) {
-      if (s.structureType === "rampart" || s.structureType === "road" || s.structureType === "container") {
-        if (s.ticksToDecay !== undefined) {
-          s.ticksToDecay--;
-          if (s.ticksToDecay <= 0) {
-            const amt =
-              s.structureType === "rampart"
-                ? C.RAMPART_DECAY_AMOUNT
-                : s.structureType === "road"
-                  ? C.ROAD_DECAY_AMOUNT
-                  : C.CONTAINER_DECAY;
-            const interval =
-              s.structureType === "rampart"
-                ? C.RAMPART_DECAY_TIME
-                : s.structureType === "road"
-                  ? C.ROAD_DECAY_TIME
-                  : s.ownerId
-                    ? C.CONTAINER_DECAY_TIME_OWNED
-                    : C.CONTAINER_DECAY_TIME;
-            s.hits -= amt;
-            s.ticksToDecay = interval;
-            if (s.hits <= 0) delete world.structures[id];
-          }
+    if (st === "road") {
+      // Match @screeps/engine roads/tick.js:10-32
+      if (s.ticksToDecay === undefined || s.ticksToDecay <= 1) {
+        let decayAmount = C.ROAD_DECAY_AMOUNT;
+        const room = world.rooms[s.pos.roomName];
+        if (room) {
+          const tile = room.terrain[s.pos.y * 50 + s.pos.x];
+          if ((tile & 2) !== 0) decayAmount *= C.CONSTRUCTION_COST_ROAD_SWAMP_RATIO;
+          if ((tile & 1) !== 0) decayAmount *= C.CONSTRUCTION_COST_ROAD_WALL_RATIO;
         }
-      } else if (s.structureType === "powerBank" || s.structureType === "portal") {
-        if (s.ticksToDecay !== undefined) {
-          s.ticksToDecay--;
-          if (s.ticksToDecay <= 0) delete world.structures[id];
+        s.hits -= decayAmount;
+        if (s.hits <= 0) {
+          idx.removeStructure(s);
+          delete structures[id];
+        } else {
+          s.ticksToDecay = C.ROAD_DECAY_TIME - 1;
+        }
+      } else {
+        s.ticksToDecay -= 1;
+      }
+    } else if (st === "container") {
+      // Match @screeps/engine containers/tick.js:10-32
+      if (s.ticksToDecay === undefined || s.ticksToDecay <= 1) {
+        s.hits = (s.hits || 0) - C.CONTAINER_DECAY;
+        if (s.hits <= 0) {
+          idx.removeStructure(s);
+          if (dropFn) {
+            for (const res in s.store) {
+              const amt = s.store[res];
+              if (amt > 0) dropFn(world, idx, s.pos, res, amt, containerDecayNewResources);
+            }
+          }
+          delete structures[id];
+        } else {
+          const ctrl = idx.controllersByRoom.get(s.pos.roomName);
+          const interval = ctrl && (ctrl.level ?? 0) > 0 ? C.CONTAINER_DECAY_TIME_OWNED : C.CONTAINER_DECAY_TIME;
+          s.ticksToDecay = interval - 1;
+        }
+      } else {
+        s.ticksToDecay -= 1;
+      }
+    } else if (st === "rampart") {
+      // Match @screeps/engine ramparts/tick.js:26-40
+      if (s.ticksToDecay !== undefined) {
+        if (s.ticksToDecay <= 1) {
+          s.hits = (s.hits || 0) - C.RAMPART_DECAY_AMOUNT;
+          if (s.hits <= 0) {
+            idx.removeStructure(s);
+            delete structures[id];
+          } else {
+            s.ticksToDecay = C.RAMPART_DECAY_TIME - 1;
+          }
+        } else {
+          s.ticksToDecay -= 1;
+        }
+      }
+    } else if (st === "powerBank" || st === "portal") {
+      if (s.ticksToDecay !== undefined) {
+        s.ticksToDecay--;
+        if (s.ticksToDecay <= 0) {
+          idx.removeStructure(s);
+          delete structures[id];
         }
       }
     }
   }
+}
 
-  // 6. Creep & PowerCreep TTL & effects
+export function tickEnergyDecay(
+  world: WorldState,
+  idx: SpatialIndex,
+  skipResourceDecayIds?: Set<string>,
+): void {
+  if (!world.config.enableDecay) return;
+  const resources = world.resources;
+  for (const id in resources) {
+    if (skipResourceDecayIds && skipResourceDecayIds.has(id)) continue;
+    const r = resources[id];
+    const decay = Math.ceil(r.amount / C.ENERGY_DECAY);
+    r.amount -= decay;
+    if (r.amount <= 0) {
+      idx.removeResource(r);
+      delete resources[id];
+    }
+  }
+}
+
+export function tickTombstonesAndRuins(
+  world: WorldState,
+  idx: SpatialIndex,
+  dropFn?: DropResourceFn,
+  skipTombstoneIds?: Set<string> | null,
+  skipRuinIds?: Set<string> | null,
+): void {
+  if (!world.config.enableDecay) return;
+  const tombstones = world.tombstones;
+  for (const id in tombstones) {
+    if (skipTombstoneIds && skipTombstoneIds.has(id)) continue;
+    const t = tombstones[id];
+    if (t.ticksToDecay <= 1) {
+      if (dropFn) {
+        for (const res in t.store) {
+          const amt = t.store[res];
+          if (amt > 0) dropFn(world, idx, t.pos, res, amt);
+        }
+      }
+      delete tombstones[id];
+    } else {
+      t.ticksToDecay -= 1;
+    }
+  }
+  const ruins = world.ruins;
+  for (const id in ruins) {
+    if (skipRuinIds && skipRuinIds.has(id)) continue;
+    const ru = ruins[id];
+    if (ru.ticksToDecay <= 1) {
+      if (dropFn) {
+        for (const res in ru.store) {
+          const amt = ru.store[res];
+          if (amt > 0) dropFn(world, idx, ru.pos, res, amt);
+        }
+      }
+      delete ruins[id];
+    } else {
+      ru.ticksToDecay -= 1;
+    }
+  }
+}
+
+export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?: Set<string>): void {
+  const idx = new SpatialIndex();
+  idx.rebuild(world);
+  tickKeeperLairs(world);
+  tickInvaderTriggersAndCores(world);
+  tickSourcesMineralsDeposits(world);
+  tickStructuresDecayAndTimers(world, idx);
+  tickEnergyDecay(world, idx, skipResourceDecayIds);
+  tickTombstonesAndRuins(world, idx);
+
+  // Creep & PowerCreep TTL & effects (fallback path when called standalone)
   for (const [id, c] of Object.entries(world.creeps)) {
     tickEffects(c.effects);
     if (c.spawning) continue;
-    if (c.ownerId !== "Source Keeper") {
-      c.ticksToLive--;
-      if (c.ticksToLive <= 0) {
-        const tombId = world.ids.nextId();
-        world.tombstones[tombId] = {
-          id: tombId,
-          pos: { ...c.pos },
-          creepName: c.name,
-          creepId: c.id,
-          ownerId: c.ownerId,
-          deathTime: world.time,
-          ticksToDecay: c.body.length * C.TOMBSTONE_DECAY_PER_PART,
-          store: { ...c.store },
-        };
-        const f = world.factions[c.ownerId];
-        if (f) f.ledger.creepsLost++;
-        delete world.creeps[id];
-      }
+    c.ticksToLive--;
+    if (c.ticksToLive <= 0) {
+      const tombId = world.ids.nextId();
+      world.tombstones[tombId] = {
+        id: tombId,
+        pos: { ...c.pos },
+        creepName: c.name,
+        creepId: c.id,
+        ownerId: c.ownerId,
+        deathTime: world.time,
+        ticksToDecay: Math.max(0, c.body.length * C.TOMBSTONE_DECAY_PER_PART - 1),
+        store: { ...c.store },
+      };
+      const f = world.factions[c.ownerId];
+      if (f) f.ledger.creepsLost++;
+      delete world.creeps[id];
     }
   }
 
@@ -487,7 +626,7 @@ export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?:
           creepId: pc.id,
           ownerId: pc.ownerId,
           deathTime: world.time,
-          ticksToDecay: C.TOMBSTONE_DECAY_POWER_CREEP,
+          ticksToDecay: Math.max(0, C.TOMBSTONE_DECAY_POWER_CREEP - 1),
           store: { ...pc.store },
         };
         pc.pos = null;
@@ -498,7 +637,7 @@ export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?:
   }
 }
 
-function tickEffects(effects: Array<{ ticksRemaining: number }>): void {
+export function tickEffects(effects: Array<{ ticksRemaining: number }>): void {
   for (let i = effects.length - 1; i >= 0; i--) {
     effects[i].ticksRemaining--;
     if (effects[i].ticksRemaining <= 0) effects.splice(i, 1);
@@ -506,9 +645,15 @@ function tickEffects(effects: Array<{ ticksRemaining: number }>): void {
 }
 
 // N3: Ported from github.com/screeps/backend-local/blob/master/lib/cronjobs.js (createRaid / createCreep)
-export function spawnInvaderWave(world: WorldState, roomName: string, controllerLevel = 0): CreepState[] {
+export function spawnInvaderWave(world: WorldState, roomName: string, controllerLevel?: number): CreepState[] {
   const room = world.rooms[roomName];
   if (!room) return [];
+  const resolvedLevel =
+    controllerLevel ??
+    Object.values(world.structures).find(
+      (s) => s.pos.roomName === roomName && s.structureType === "controller",
+    )?.level ??
+    0;
   const rng = createPrng((world.seed ^ (world.time * 2654435761)) >>> 0);
   const exits: Array<[number, number]> = [];
   for (let i = 1; i < 49; i++) {
@@ -520,7 +665,7 @@ export function spawnInvaderWave(world: WorldState, roomName: string, controller
   if (exits.length === 0) exits.push([2, 25]);
 
   const isCenter = room.roomType === "sk";
-  const size = controllerLevel >= 4 ? "big" : "small";
+  const size = resolvedLevel >= 4 ? "big" : "small";
   let max = 1;
   let count = 1;
   let boostChance = 0.5;
@@ -530,9 +675,9 @@ export function spawnInvaderWave(world: WorldState, roomName: string, controller
     if (rng() > 0.8 || isCenter) {
       max = 5;
       if (size === "big") {
-        if (controllerLevel < 6) max = 2;
-        else if (controllerLevel < 7) max = 3;
-        else if (controllerLevel < 8) { boostChance = 0.4; max = 3; }
+        if (resolvedLevel < 6) max = 2;
+        else if (resolvedLevel < 7) max = 3;
+        else if (resolvedLevel < 8) { boostChance = 0.4; max = 3; }
         else { boostChance = 0.4; max = 5; }
       }
     }

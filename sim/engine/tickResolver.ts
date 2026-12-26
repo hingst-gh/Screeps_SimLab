@@ -1,14 +1,12 @@
 // sim/engine/tickResolver.ts — Spatially indexed deterministic Screeps tick resolver.
 // Verified against @screeps/engine@4.4.4 via sim/referee/fuzzer.ts.
-// Implements all Must rules: C1, C2, M1, M2, M3, M4, M5, M6, M7, S2, L3.
+// Implements Must + Phase 2 Groups 1-2 + S3 + S7 rules matching processor.js phase order.
 
 import { SCREEPS_CONSTANTS as C } from "./constants.ts";
 import { DIRECTION_DELTAS, getAdjacentRoomName, getRoomLinearDistance, posRange } from "./coords.ts";
 import { SpatialIndex } from "./spatialIndex.ts";
 import {
   addStore,
-  applyDamageToCreep,
-  applyHealToCreep,
   calcActiveBodyparts,
   calcBodyCost,
   calcCreepCarryCapacity,
@@ -25,13 +23,29 @@ import {
   type PowerCreepState,
   type StructureState,
 } from "./worldState.ts";
-import { emitNpcIntents, tickEnvironmentAndNpcs } from "./npcAi.ts";
+import {
+  emitNpcIntents,
+  tickEffects,
+  tickEnergyDecay,
+  tickInvaderTriggersAndCores,
+  tickKeeperLairs,
+  tickSourcesMineralsDeposits,
+  tickStructuresDecayAndTimers,
+  tickTombstonesAndRuins,
+} from "./npcAi.ts";
 
 const OBSTACLE_SET = new Set<string>(C.OBSTACLE_OBJECT_TYPES);
 const sharedIndex = new SpatialIndex();
 
 // Test-only mutation switch used exclusively by the fuzzer self-test in sim/tests/rules.test.ts.
-export type TestMutation = "none" | "no_hitback" | "per_creep_l3" | "delayed_border";
+export type TestMutation =
+  | "none"
+  | "no_hitback"
+  | "per_creep_l3"
+  | "delayed_border"
+  | "lair_4000"
+  | "lair_short"
+  | "no_pull";
 let activeTestMutation: TestMutation = "none";
 
 export function setTestMutation(m: TestMutation): void {
@@ -84,6 +98,8 @@ function logEvent(
   }
 }
 
+// Match @screeps/engine processor/intents/_create-energy.js:6-54:
+// deposit into a surviving container on the tile first, then merge/create a ground pile.
 function dropResource(
   world: WorldState,
   idx: SpatialIndex,
@@ -92,15 +108,26 @@ function dropResource(
   amount: number,
   createdIds?: Set<string>,
 ): void {
-  if (amount <= 0) return;
+  let rem = Math.round(amount);
+  if (rem <= 0) return;
+  const container = idx.getContainerAt(pos.roomName, pos.x, pos.y);
+  if (container && world.structures[container.id] && container.hits > 0) {
+    const free = Math.max(0, container.storeCapacity - sumStore(container.store));
+    const toContainer = Math.min(rem, free);
+    if (toContainer > 0) {
+      addStore(container.store, res, toContainer);
+      rem -= toContainer;
+    }
+  }
+  if (rem <= 0) return;
   const atTile = idx.getResourcesAt(pos.roomName, pos.x, pos.y);
   const existing = atTile.find((r) => r.resourceType === res && world.resources[r.id] && r.amount > 0);
   if (existing) {
-    existing.amount += amount;
+    existing.amount += rem;
     return;
   }
   const id = world.ids.nextId();
-  const rec = { id, pos: { ...pos }, resourceType: res, amount };
+  const rec = { id, pos: { ...pos }, resourceType: res, amount: rem };
   world.resources[id] = rec;
   idx.addResource(rec);
   if (createdIds) createdIds.add(id);
@@ -119,10 +146,15 @@ function getEffectLevel(effects: Array<{ effect: number; level?: number }>, effe
   return 0;
 }
 
-function towerRangeFactor(dist: number, optimal: number, falloffRange: number, falloff: number): number {
-  if (dist <= optimal) return 1;
-  const clamped = Math.min(falloffRange, dist);
-  return 1 - falloff * ((clamped - optimal) / (falloffRange - optimal));
+function calcTowerEffect(base: number, dist: number, opEffect: number, disEffect: number): number {
+  let amount = base;
+  if (dist > C.TOWER_OPTIMAL_RANGE) {
+    const range = dist > C.TOWER_FALLOFF_RANGE ? C.TOWER_FALLOFF_RANGE : dist;
+    amount -= (amount * C.TOWER_FALLOFF * (range - C.TOWER_OPTIMAL_RANGE)) / (C.TOWER_FALLOFF_RANGE - C.TOWER_OPTIMAL_RANGE);
+  }
+  if (opEffect !== 1) amount *= opEffect;
+  if (disEffect !== 1) amount *= disEffect;
+  return Math.floor(amount);
 }
 
 function calcCarryWeight(c: CreepState): number {
@@ -160,6 +192,57 @@ const ACTION_OVERRIDDEN_BY: Record<string, string[]> = {
   ranged_attack: ["ranged_mass_attack", "build", "repair", "ranged_heal"],
 };
 
+// Exact execution order from @screeps/engine creeps/intents.js:15-17
+const CREEP_ACTION_ORDER: Record<string, number> = {
+  drop: 0,
+  transfer: 1,
+  withdraw: 2,
+  pickup: 3,
+  heal: 4,
+  ranged_heal: 5,
+  dismantle: 6,
+  attack: 7,
+  harvest: 8,
+  move: 9,
+  move_follow: 9,
+  repair: 10,
+  build: 11,
+  ranged_mass_attack: 12,
+  ranged_attack: 13,
+  say: 14,
+  suicide: 15,
+  claim_controller: 16,
+  upgrade_controller: 17,
+  reserve_controller: 18,
+  attack_controller: 19,
+  generate_safe_mode: 20,
+  sign_controller: 21,
+  pull: 22,
+};
+
+function toRefFactionKey(factionId: string): string {
+  if (factionId === "Invader") return "2";
+  if (factionId === "Source Keeper") return "3";
+  return factionId;
+}
+
+function isArrayIndexKey(k: string): boolean {
+  const n = Number(k);
+  return Number.isInteger(n) && n >= 0 && n < 0xffffffff && String(n) === k;
+}
+
+function orderFactionIdsLikeJs(factionIds: Iterable<string>): string[] {
+  const intKeys: Array<{ fid: string; num: number }> = [];
+  const otherKeys: string[] = [];
+  for (const fid of factionIds) {
+    const rk = toRefFactionKey(fid);
+    if (isArrayIndexKey(rk)) intKeys.push({ fid, num: Number(rk) });
+    else otherKeys.push(fid);
+  }
+  intKeys.sort((a, b) => a.num - b.num);
+  return [...intKeys.map((e) => e.fid), ...otherKeys];
+}
+
 function arbitrateIntents(intents: IntentRecord[]): IntentRecord[] {
   const byCreepKind = new Map<string, Map<string, IntentRecord>>();
   const other: IntentRecord[] = [];
@@ -167,15 +250,7 @@ function arbitrateIntents(intents: IntentRecord[]): IntentRecord[] {
   for (let i = 0; i < intents.length; i++) {
     const intent = intents[i];
     const k = intent.kind;
-    if (
-      k === "move" || k === "move_follow" || k === "pull" || k === "say" || k === "suicide" ||
-      k === "transfer" || k === "withdraw" || k === "pickup" || k === "drop" ||
-      k === "upgrade_controller" || k === "claim_controller" || k === "reserve_controller" ||
-      k === "sign_controller" || k === "generate_safe_mode" || k === "harvest" ||
-      k === "attack" || k === "build" || k === "repair" || k === "dismantle" ||
-      k === "attack_controller" || k === "heal" || k === "ranged_heal" ||
-      k === "ranged_attack" || k === "ranged_mass_attack"
-    ) {
+    if (k in CREEP_ACTION_ORDER) {
       let slots = byCreepKind.get(intent.actorId);
       if (!slots) { slots = new Map(); byCreepKind.set(intent.actorId, slots); }
       const slot = k === "move_follow" ? "move" : k;
@@ -197,10 +272,47 @@ function arbitrateIntents(intents: IntentRecord[]): IntentRecord[] {
   return out;
 }
 
+interface MoveCandidate {
+  kind: "creep" | "pc";
+  actor: CreepState | PowerCreepState;
+  fromX: number;
+  fromY: number;
+  roomName: string;
+  toX: number;
+  toY: number;
+}
+
+const LOGISTICS_KINDS = new Set(["drop", "transfer", "withdraw", "pickup", "pc_drop", "pc_transfer", "pc_withdraw", "pc_pickup"]);
+const COMBAT_KINDS = new Set(["heal", "ranged_heal", "attack", "ranged_mass_attack", "ranged_attack", "tower_attack", "tower_heal", "tower_repair"]);
+const WORK_KINDS = new Set(["dismantle", "harvest", "repair", "build", "upgrade_controller", "claim_controller", "reserve_controller", "attack_controller", "sign_controller", "generate_safe_mode"]);
+const STRUCT_AND_ROOM_INTENT_KINDS = new Set([
+  "spawn_creep",
+  "spawn_cancel",
+  "spawn_set_directions",
+  "renew_creep",
+  "recycle_creep",
+  "activate_safe_mode",
+  "unclaim_controller",
+  "link_transfer",
+  "lab_reaction",
+  "lab_boost",
+  "factory_produce",
+  "terminal_send",
+  "observe_room",
+  "process_power",
+  "invader_core_reserve",
+  "invader_core_attack_controller",
+  "market_deal",
+  "pc_use_power",
+  "launch_nuke",
+]);
+
 export function resolveTick(world: WorldState, skipNpcAi = false): void {
   world.lastBeams = [];
-  for (const room of Object.values(world.rooms)) {
-    room.eventLog = [];
+  const rooms = world.rooms;
+  for (const rn in rooms) {
+    const room = rooms[rn];
+    if (room.eventLog.length > 0) room.eventLog = [];
   }
 
   if (!skipNpcAi) emitNpcIntents(world);
@@ -208,18 +320,41 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   const idx = sharedIndex;
   idx.rebuild(world);
 
-  const intents = arbitrateIntents(world.intents);
+  const rawIntents = world.intents;
+  const intents = arbitrateIntents(rawIntents);
   world.intents = [];
 
-  // Record orders count per faction
   for (let i = 0; i < intents.length; i++) {
     const f = world.factions[intents[i].factionId];
     if (f) f.ledger.ordersCount++;
   }
 
-  // ── 1. Pre-movement intents: setPublic (S2), flags, sites, say, suicide ─
-  // Per @screeps/engine set-public.js + @screeps/driver bulk.update (mutates in place),
-  // setPublic takes effect BEFORE movement.check().
+  // Snapshot start-of-tick TTL, positions, and tombstone/ruin keys before any intents run (processor.js:50)
+  const startPos = new Map<string, { x: number; y: number; roomName: string }>();
+  const startTtlByCreep = new Map<string, number>();
+  let preTombstones: Set<string> | null = null;
+  for (const id in world.tombstones) {
+    if (!preTombstones) preTombstones = new Set<string>();
+    preTombstones.add(id);
+  }
+  let preRuins: Set<string> | null = null;
+  for (const id in world.ruins) {
+    if (!preRuins) preRuins = new Set<string>();
+    preRuins.add(id);
+  }
+  const preCreeps = world.creeps;
+  for (const id in preCreeps) {
+    const c = preCreeps[id];
+    startTtlByCreep.set(id, c.ticksToLive);
+    if (!c.spawning) startPos.set(id, { x: c.pos.x, y: c.pos.y, roomName: c.pos.roomName });
+  }
+  const prePcs = world.powerCreeps;
+  for (const id in prePcs) {
+    const pc = prePcs[id];
+    if (pc.pos) startPos.set(id, { x: pc.pos.x, y: pc.pos.y, roomName: pc.pos.roomName });
+  }
+
+  // ── Pre-movement room/meta intents (S2 keeps setPublic before movement) ──
   for (let i = 0; i < intents.length; i++) {
     const it = intents[i];
     if (it.kind === "rampart_set_public") {
@@ -227,9 +362,6 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       if (s && s.ownerId === it.factionId && s.structureType === "rampart") {
         s.isPublic = Boolean(it.args.isPublic);
       }
-    } else if (it.kind === "say") {
-      const c = world.creeps[it.actorId];
-      if (c && c.ownerId === it.factionId) c.saying = it.args.message;
     } else if (it.kind === "pc_say") {
       const pc = world.powerCreeps[it.actorId];
       if (pc && pc.ownerId === it.factionId) pc.saying = it.args.message;
@@ -278,9 +410,6 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
         idx.removeStructure(s);
         delete world.structures[it.actorId];
       }
-    } else if (it.kind === "suicide") {
-      const c = world.creeps[it.actorId];
-      if (c && c.ownerId === it.factionId) killCreep(world, c);
     } else if (it.kind === "pc_suicide") {
       const pc = world.powerCreeps[it.actorId];
       if (pc && pc.ownerId === it.factionId && pc.pos) {
@@ -291,21 +420,12 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     }
   }
 
-  // Snapshot start-of-tick positions before movement so M1/M2 border crossing checks old pos!
-  const startPos = new Map<string, { x: number; y: number; roomName: string }>();
-  for (const c of Object.values(world.creeps)) {
-    if (!c.spawning) startPos.set(c.id, { x: c.pos.x, y: c.pos.y, roomName: c.pos.roomName });
-  }
-  for (const pc of Object.values(world.powerCreeps)) {
-    if (pc.pos) startPos.set(pc.id, { x: pc.pos.x, y: pc.pos.y, roomName: pc.pos.roomName });
-  }
-
-  // ── 2 & 3. Unified per-faction, per-actor Spawn + Logistics + Combat + Work + move.add check
-  //           (processor.js:242 + creeps/intents.js:15 + creeps/move.js:40):
-  //           Mirror intents.users[userId].objects[actorId] insertion order; within each creep,
-  //           run drop/transfer/withdraw/pickup -> heal/rangedHeal/dismantle/attack/harvest
-  //           -> move.checkAdd -> repair/build/rangedMassAttack/rangedAttack/etc.
+  // ── STAGE 1: Execute intents in exact processor.js order ─────────────────
+  // JS Object.keys order puts array-index ref user IDs first ("2"=Invader, "3"=Source Keeper),
+  // then player faction IDs in first-intent insertion order; within each faction, actors in
+  // insertion order; within each creep, CREEP_ACTION_ORDER from creeps/intents.js:15-17.
   const canEnterTileForMoveAdd = (roomName: string, x: number, y: number, ownerId: string, kind: "creep" | "pc"): boolean => {
+    if (idx.hasNaturalObstacleAt(roomName, x, y)) return false;
     const structs = idx.getStructuresAt(roomName, x, y);
     for (let j = 0; j < structs.length; j++) {
       const s = structs[j];
@@ -321,132 +441,494 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     }
     return true;
   };
-  const rejectedMoveIds = new Set<IntentRecord>();
+
+  const destBuckets = new Map<string, MoveCandidate[]>();
+  const affectedCnt = new Map<string, number>();
+  const pulledBy = new Map<string, string>(); // targetId -> pullerId
+  const pulling = new Map<string, string>(); // pullerId -> targetId
+  const addMoveCandidate = (cand: MoveCandidate) => {
+    const destKey = `${cand.roomName}:${cand.toX}:${cand.toY}`;
+    let list = destBuckets.get(destKey);
+    if (!list) { list = []; destBuckets.set(destKey, list); }
+    list.push(cand);
+    affectedCnt.set(destKey, (affectedCnt.get(destKey) ?? 0) + 1);
+  };
+
   const pendingCombat = { creepDamage: new Map<string, number>(), creepHeal: new Map<string, number>() };
+  const upgradedPerController = new Map<string, number>();
+  const newlySpawnedBySpawnIds = new Set<string>();
+
+  const isStage1Kind = (k: string): boolean =>
+    k in CREEP_ACTION_ORDER ||
+    k === "pc_move" ||
+    LOGISTICS_KINDS.has(k) ||
+    COMBAT_KINDS.has(k) ||
+    WORK_KINDS.has(k) ||
+    STRUCT_AND_ROOM_INTENT_KINDS.has(k);
+
   const factionActorGroups = new Map<string, Map<string, IntentRecord[]>>();
-  const LOGISTICS_KINDS = new Set(["drop", "transfer", "withdraw", "pickup", "pc_drop", "pc_transfer", "pc_withdraw", "pc_pickup"]);
-  const PRE_MOVE_COMBAT_KINDS = new Set(["heal", "ranged_heal", "attack", "tower_attack", "tower_heal", "tower_repair"]);
-  const POST_MOVE_COMBAT_KINDS = new Set(["ranged_mass_attack", "ranged_attack"]);
-  const PRE_MOVE_WORK_KINDS = new Set(["dismantle", "harvest"]);
-  const POST_MOVE_WORK_KINDS = new Set(["repair", "build", "upgrade_controller", "claim_controller", "reserve_controller", "attack_controller", "sign_controller", "generate_safe_mode"]);
-  const MOVE_ADD_KINDS = new Set(["move", "move_follow", "pc_move"]);
-  for (let i = 0; i < intents.length; i++) {
-    const it = intents[i];
-    // Touch faction key for ANY intent so user iteration order matches
-    // converter.ts userIntents[uid] insertion order in @screeps/engine processor.js.
+  for (let i = 0; i < rawIntents.length; i++) {
+    const it = rawIntents[i];
     let actorMap = factionActorGroups.get(it.factionId);
     if (!actorMap) { actorMap = new Map(); factionActorGroups.set(it.factionId, actorMap); }
-    if (
-      it.kind === "spawn_creep" ||
-      LOGISTICS_KINDS.has(it.kind) ||
-      PRE_MOVE_COMBAT_KINDS.has(it.kind) ||
-      POST_MOVE_COMBAT_KINDS.has(it.kind) ||
-      PRE_MOVE_WORK_KINDS.has(it.kind) ||
-      POST_MOVE_WORK_KINDS.has(it.kind) ||
-      MOVE_ADD_KINDS.has(it.kind)
-    ) {
-      let arr = actorMap.get(it.actorId);
-      if (!arr) { arr = []; actorMap.set(it.actorId, arr); }
-      arr.push(it);
+    if (isStage1Kind(it.kind) && !actorMap.has(it.actorId)) {
+      actorMap.set(it.actorId, []);
     }
   }
-  const upgradedPerController = new Map<string, number>();
-  for (const actorMap of factionActorGroups.values()) {
-    for (const arr of actorMap.values()) {
-      const logi: IntentRecord[] = [];
-      const preCombat: IntentRecord[] = [];
-      const postCombat: IntentRecord[] = [];
-      const preWork: IntentRecord[] = [];
-      const postWork: IntentRecord[] = [];
-      const moves: IntentRecord[] = [];
+  for (let i = 0; i < intents.length; i++) {
+    const it = intents[i];
+    if (!isStage1Kind(it.kind)) continue;
+    let actorMap = factionActorGroups.get(it.factionId);
+    if (!actorMap) { actorMap = new Map(); factionActorGroups.set(it.factionId, actorMap); }
+    let arr = actorMap.get(it.actorId);
+    if (!arr) { arr = []; actorMap.set(it.actorId, arr); }
+    arr.push(it);
+  }
+
+  const orderedFactions = orderFactionIdsLikeJs(factionActorGroups.keys());
+  for (let fi = 0; fi < orderedFactions.length; fi++) {
+    const actorMap = factionActorGroups.get(orderedFactions[fi])!;
+    for (const [actorId, arr] of actorMap.entries()) {
+      if (arr.length === 0) continue;
+      const isCreepActor = Boolean(world.creeps[actorId]);
+      if (isCreepActor && arr.length > 1) {
+        arr.sort((a, b) => (CREEP_ACTION_ORDER[a.kind] ?? 99) - (CREEP_ACTION_ORDER[b.kind] ?? 99) || a.seq - b.seq);
+      }
+
       for (let i = 0; i < arr.length; i++) {
         const it = arr[i];
-        if (it.kind === "spawn_creep") {
-          const sp = world.structures[it.actorId];
-          if (!sp || sp.structureType !== "spawn" || sp.ownerId !== it.factionId || sp.spawning) continue;
-          const body: string[] = it.args.body;
-          const cost = calcBodyCost(body);
-          const roomStructs = idx.structuresByRoom.get(sp.pos.roomName) ?? [];
-          const pool = roomStructs.filter(
-            (s) => s.ownerId === it.factionId && (s.structureType === "spawn" || s.structureType === "extension"),
-          );
-          let avail = 0;
-          for (const s of pool) avail += s.store.energy ?? 0;
-          if (avail < cost) continue;
-          let rem = cost;
-          for (const s of pool) {
-            if (rem <= 0) break;
-            rem -= removeStore(s.store, "energy", rem);
+        // Per creeps/intents.js:28: if creep already died (e.g. suicide), stop processing its actions
+        if (isCreepActor && !world.creeps[actorId]) break;
+
+        if (LOGISTICS_KINDS.has(it.kind)) {
+          resolveLogisticsIntent(world, idx, it);
+        } else if (COMBAT_KINDS.has(it.kind)) {
+          resolveCombatIntent(world, idx, it, pendingCombat);
+        } else if (WORK_KINDS.has(it.kind)) {
+          resolveWorkIntent(world, idx, it, upgradedPerController);
+        } else if (it.kind === "move" || it.kind === "move_follow" || it.kind === "pc_move") {
+          const isPc = it.kind === "pc_move";
+          const actor = isPc ? world.powerCreeps[it.actorId] : world.creeps[it.actorId];
+          if (!actor || !actor.pos || actor.ownerId !== it.factionId) continue;
+          if (!isPc && (actor as CreepState).spawning) continue;
+          let tx = actor.pos.x;
+          let ty = actor.pos.y;
+          if (it.kind === "move_follow") {
+            const target = world.creeps[it.args.targetId];
+            if (!target || target.pos.roomName !== actor.pos.roomName || posRange(actor.pos.x, actor.pos.y, target.pos.x, target.pos.y) !== 1) {
+              continue;
+            }
+            tx = target.pos.x;
+            ty = target.pos.y;
+          } else {
+            const delta = DIRECTION_DELTAS[it.args.direction];
+            if (!delta) continue;
+            tx = actor.pos.x + delta[0];
+            ty = actor.pos.y + delta[1];
+            if (tx < 0 || tx > 49 || ty < 0 || ty > 49) continue;
           }
-          const opLvl = getEffectLevel(sp.effects, C.PWR_OPERATE_SPAWN);
-          const speedMult = opLvl > 0 ? C.POWER_INFO[C.PWR_OPERATE_SPAWN].effect?.[opLvl - 1] ?? 1 : 1;
-          const needTime = Math.max(1, Math.round(body.length * C.CREEP_SPAWN_TIME * speedMult));
-          sp.spawning = { name: it.args.name, needTime, remainingTime: needTime, directions: it.args.directions, body, ownerId: it.factionId, cost };
-          const f = world.factions[it.factionId];
-          if (f) { f.ledger.bodyEnergyCost += cost; f.ledger.creepsSpawned++; }
-          spawnCreepRecord(world, { name: it.args.name, ownerId: it.factionId, pos: { ...sp.pos }, body, spawning: true });
-        } else if (LOGISTICS_KINDS.has(it.kind)) {
-          logi.push(it);
-        } else if (PRE_MOVE_COMBAT_KINDS.has(it.kind)) {
-          preCombat.push(it);
-        } else if (POST_MOVE_COMBAT_KINDS.has(it.kind)) {
-          postCombat.push(it);
-        } else if (PRE_MOVE_WORK_KINDS.has(it.kind)) {
-          preWork.push(it);
-        } else if (MOVE_ADD_KINDS.has(it.kind)) {
-          moves.push(it);
-        } else {
-          postWork.push(it);
-        }
-      }
-      if (logi.length > 0) resolveLogistics(world, idx, logi);
-      if (preCombat.length > 0) resolveCombatAndTowers(world, idx, preCombat, pendingCombat);
-      if (preWork.length > 0) resolveWork(world, idx, preWork, upgradedPerController);
-      // Evaluate creeps/move.js:40 obstacle/private-rampart check at the exact point `move` runs in creeps/intents.js:15!
-      for (let i = 0; i < moves.length; i++) {
-        const it = moves[i];
-        const actor = it.kind === "pc_move" ? world.powerCreeps[it.actorId] : world.creeps[it.actorId];
-        if (!actor || !actor.pos || actor.ownerId !== it.factionId) continue;
-        if (it.kind !== "pc_move" && (actor as CreepState).spawning) continue;
-        let tx = actor.pos.x;
-        let ty = actor.pos.y;
-        if (it.kind === "move_follow") {
+          if (tx === actor.pos.x && ty === actor.pos.y) continue;
+          if (!canEnterTileForMoveAdd(actor.pos.roomName, tx, ty, actor.ownerId, isPc ? "pc" : "creep")) continue;
+          addMoveCandidate({
+            kind: isPc ? "pc" : "creep",
+            actor,
+            fromX: actor.pos.x,
+            fromY: actor.pos.y,
+            roomName: actor.pos.roomName,
+            toX: tx,
+            toY: ty,
+          });
+        } else if (it.kind === "say") {
+          const c = world.creeps[it.actorId];
+          if (c && c.ownerId === it.factionId) c.saying = it.args.message;
+        } else if (it.kind === "suicide") {
+          const c = world.creeps[it.actorId];
+          if (c && !c.spawning && c.ownerId === it.factionId) {
+            const dropRate = c.ownerId === "Invader" ? 0 : C.CREEP_CORPSE_RATE;
+            killCreep(world, idx, c, dropRate, startTtlByCreep.get(c.id));
+          }
+        } else if (it.kind === "pull") {
+          if (activeTestMutation === "no_pull") continue;
+          const puller = world.creeps[it.actorId];
           const target = world.creeps[it.args.targetId];
-          if (!target || target.pos.roomName !== actor.pos.roomName || posRange(actor.pos.x, actor.pos.y, target.pos.x, target.pos.y) !== 1) {
-            rejectedMoveIds.add(it);
-            continue;
+          if (!puller || !target || puller.spawning || target.spawning || puller.ownerId !== it.factionId) continue;
+          if (puller.pos.roomName !== target.pos.roomName) continue;
+          if (posRange(puller.pos.x, puller.pos.y, target.pos.x, target.pos.y) > 1) continue;
+          // Match @screeps/engine movement.js:69-75 recursive cycle check
+          let cur: string | undefined = target.id;
+          let cyclic = false;
+          while (cur) {
+            if (cur === puller.id) { cyclic = true; break; }
+            cur = pulling.get(cur);
           }
-          tx = target.pos.x;
-          ty = target.pos.y;
-        } else {
-          const delta = DIRECTION_DELTAS[it.args.direction];
-          if (!delta) { rejectedMoveIds.add(it); continue; }
-          tx = actor.pos.x + delta[0];
-          ty = actor.pos.y + delta[1];
-          if (tx < 0 || tx > 49 || ty < 0 || ty > 49) { rejectedMoveIds.add(it); continue; }
-        }
-        if (!canEnterTileForMoveAdd(actor.pos.roomName, tx, ty, actor.ownerId, it.kind === "pc_move" ? "pc" : "creep")) {
-          rejectedMoveIds.add(it);
+          if (!cyclic) {
+            pulling.set(puller.id, target.id);
+            pulledBy.set(target.id, puller.id);
+          }
+        } else if (STRUCT_AND_ROOM_INTENT_KINDS.has(it.kind)) {
+          resolveStructureOrPowerIntent(world, idx, it, newlySpawnedBySpawnIds);
         }
       }
-      if (postWork.length > 0) resolveWork(world, idx, postWork, upgradedPerController);
-      if (postCombat.length > 0) resolveCombatAndTowers(world, idx, postCombat, pendingCombat);
     }
   }
 
-  // ── 4. Movement Resolution (M1, M2, M3, M5, M6, M7, M8) ──────────────────
-  const tickPhaseNewResources = new Set<string>();
-  const moveFilteredIntents = rejectedMoveIds.size > 0 ? intents.filter((it) => !rejectedMoveIds.has(it)) : intents;
-  const busyDestKeys = resolveMovement(world, idx, moveFilteredIntents, startPos, tickPhaseNewResources);
+  // ── STAGE 2: Movement validation (movement.check) ────────────────────────
+  const { winnersByActor, busyDestKeys } = checkMovement(world, idx, destBuckets, affectedCnt, pulling, pulledBy);
 
-  // ── 6. Structures, Market, PowerCreeps, Nukes (C7, M9) ───────────────────
-  resolveStructuresAndPowers(world, idx, intents, busyDestKeys);
+  // ── STAGE 3: Tick phases matching processor.js:354-422 ───────────────────
+  // 3.1 Structures tick (spawns + _born-creep, keeperLairs, roads/containers/ramparts decay, invaders, nukes)
+  if (idx.spawns.length > 0) {
+    const roomEnergyAvailable = new Map<string, number>();
+    for (let si = 0; si < idx.spawns.length; si++) {
+      const rn = idx.spawns[si].pos.roomName;
+      if (roomEnergyAvailable.has(rn)) continue;
+      const rStructs = idx.structuresByRoom.get(rn);
+      let avail = 0;
+      if (rStructs) {
+        for (let j = 0; j < rStructs.length; j++) {
+          const rs = rStructs[j];
+          if ((rs.structureType === "spawn" || rs.structureType === "extension") && world.structures[rs.id]) {
+            avail += rs.store.energy ?? 0;
+          }
+        }
+      }
+      roomEnergyAvailable.set(rn, avail);
+    }
+    for (let si = 0; si < idx.spawns.length; si++) {
+      const sp = idx.spawns[si];
+      if (!world.structures[sp.id]) continue;
+      if (sp.spawning) {
+        const f = sp.ownerId ? world.factions[sp.ownerId] : undefined;
+        if (f) f.ledger.spawnBusyTicks++;
+        if (sp.spawning.remainingTime > 0) sp.spawning.remainingTime -= 1;
+        if (sp.spawning.remainingTime <= 0) {
+          const drop = findSpawnDropTile(world, idx, sp, sp.spawning.directions, busyDestKeys);
+          if (drop) {
+            const c = (idx.creepsByRoom.get(sp.pos.roomName) ?? []).find(
+              (cr) => cr.name === sp.spawning!.name && cr.ownerId === sp.spawning!.ownerId && cr.spawning,
+            );
+            if (c) { c.spawning = false; c.pos = { x: drop.x, y: drop.y, roomName: sp.pos.roomName }; }
+            sp.spawning = null;
+          } else {
+            // M9: keep remainingTime = 1 so spawn retries next tick (spawns/tick.js:26)
+            sp.spawning.remainingTime = 1;
+          }
+        }
+      }
+      // Match spawns/tick.js:32-47: passive regen only in owned room with RCL >= 1
+      const ctrl = idx.controllersByRoom.get(sp.pos.roomName);
+      if (sp.ownerId && ctrl && (ctrl.level ?? 0) >= 1 && ctrl.ownerId === sp.ownerId) {
+        const roomAvail = roomEnergyAvailable.get(sp.pos.roomName) ?? 0;
+        if (roomAvail < C.SPAWN_ENERGY_CAPACITY && (sp.store.energy ?? 0) < C.SPAWN_ENERGY_CAPACITY) {
+          addStore(sp.store, "energy", 1);
+        }
+      }
+    }
+  }
 
-  // ── 7. Apply queued creep damage/heal/death + Environment & NPCs ─────────
-  applyCreepDamageAndHeal(world, idx, pendingCombat.creepDamage, pendingCombat.creepHeal, tickPhaseNewResources);
-  tickEnvironmentAndNpcs(world, tickPhaseNewResources);
+  let newlySpawnedKeeperIds: Set<string> | null = null;
+  let replacedKeeperIds: Set<string> | null = null;
+  if (world.config.enableKeepers) {
+    newlySpawnedKeeperIds = new Set<string>();
+    replacedKeeperIds = new Set<string>();
+    tickKeeperLairs(world, newlySpawnedKeeperIds, activeTestMutation, replacedKeeperIds);
+  }
 
-  // ── 8. Advance World Clock & Reset rawMemory flags ───────────────────────
+  const containerDecayNewResources = world.config.enableDecay ? new Set<string>() : undefined;
+  tickStructuresDecayAndTimers(world, idx, containerDecayNewResources, dropResource);
+  if (world.config.enableInvaders) tickInvaderTriggersAndCores(world);
+
+  // Nuke countdowns
+  const nukes = world.nukes;
+  for (const id in nukes) {
+    const nuke = nukes[id];
+    nuke.timeToLand -= 1;
+    if (nuke.timeToLand <= 0) {
+      resolveNukeImpact(world, idx, nuke.pos);
+      delete nukes[id];
+    }
+  }
+
+  // 3.2 Sources, minerals, deposits
+  tickSourcesMineralsDeposits(world);
+
+  // 3.3 Energy decay (pre-existing ground piles decay before tombstone/ruin/stomp/damage drops)
+  tickEnergyDecay(world, idx, containerDecayNewResources);
+
+  // 3.4 Tombstones & ruins decay (skip Stage 1 creations matching bulk.insert snapshot behavior)
+  let hasTombstonesOrRuins = false;
+  let newlyCreatedTombstones: Set<string> | null = null;
+  let newlyCreatedRuins: Set<string> | null = null;
+  for (const id in world.tombstones) {
+    hasTombstonesOrRuins = true;
+    if (!preTombstones || !preTombstones.has(id)) {
+      if (!newlyCreatedTombstones) newlyCreatedTombstones = new Set<string>();
+      newlyCreatedTombstones.add(id);
+    }
+  }
+  for (const id in world.ruins) {
+    hasTombstonesOrRuins = true;
+    if (!preRuins || !preRuins.has(id)) {
+      if (!newlyCreatedRuins) newlyCreatedRuins = new Set<string>();
+      newlyCreatedRuins.add(id);
+    }
+  }
+  if (hasTombstonesOrRuins) {
+    tickTombstonesAndRuins(world, idx, dropResource, newlyCreatedTombstones, newlyCreatedRuins);
+  }
+
+  // 3.5 Creeps & PowerCreeps tick (exact creeps/tick.js + _add-fatigue.js accumulator)
+  const internalFatigue = new Map<string, number>();
+  const addFatigue = (obj: CreepState, dFatigue: number) => {
+    let cur = internalFatigue.get(obj.id);
+    if (cur === undefined) { cur = obj.fatigue; internalFatigue.set(obj.id, cur); }
+    let rem = dFatigue;
+    if (cur > 0 && rem < 0) {
+      const resting = Math.min(cur, -rem);
+      cur -= resting;
+      rem += resting;
+      internalFatigue.set(obj.id, cur);
+      obj.fatigue = Math.max(0, cur);
+      if (rem === 0) return;
+    }
+    let target: CreepState = obj;
+    while (pulledBy.has(target.id)) {
+      const puller = world.creeps[pulledBy.get(target.id)!];
+      if (!puller) break;
+      target = puller;
+    }
+    let tCur = internalFatigue.get(target.id);
+    if (tCur === undefined) { tCur = target.fatigue; internalFatigue.set(target.id, tCur); }
+    tCur += rem;
+    internalFatigue.set(target.id, tCur);
+    target.fatigue = Math.max(0, tCur);
+  };
+
+  const creeps = world.creeps;
+  for (const cid in creeps) {
+    const c = creeps[cid];
+    if (newlySpawnedKeeperIds && newlySpawnedKeeperIds.has(cid)) continue;
+    if (newlySpawnedBySpawnIds.has(cid)) continue;
+    if (!c) continue;
+    if (c.effects.length > 0) tickEffects(c.effects);
+    if (c.spawning) continue;
+
+    const startTtl = startTtlByCreep.get(c.id) ?? c.ticksToLive;
+
+    // movement.execute(creep)
+    const cand = winnersByActor.get(c.id);
+    if (cand) {
+      const oldX = c.pos.x;
+      const oldY = c.pos.y;
+      c.pos.x = cand.toX;
+      c.pos.y = cand.toY;
+
+      const room = world.rooms[cand.roomName];
+      const road = idx.getRoadAt(cand.roomName, cand.toX, cand.toY);
+      const isSwamp = room ? (room.terrain[cand.toY * 50 + cand.toX] & 2) !== 0 : false;
+      const fatigueRate = road ? 1 : isSwamp ? 10 : 2;
+      if (road && world.structures[road.id]) {
+        // S3: movement.js:219 wears road.nextDecayTime AFTER roads/tick.js already ran this tick.
+        road.ticksToDecay = (road.ticksToDecay ?? C.ROAD_DECAY_TIME) - C.ROAD_WEAROUT * c.body.length;
+      }
+
+      // Stomp hostile construction site (movement.js:224-233)
+      const safeOwner = getRoomSafeModeOwner(idx, cand.roomName);
+      if (!safeOwner || safeOwner === c.ownerId) {
+        const sitesAtNew = idx.getSitesAt(cand.roomName, cand.toX, cand.toY);
+        const hostileSite = sitesAtNew.find((cs) => cs.ownerId !== c.ownerId && world.constructionSites[cs.id]);
+        if (hostileSite) {
+          if (hostileSite.progress > 1) {
+            dropResource(world, idx, hostileSite.pos, "energy", Math.floor(hostileSite.progress / 2));
+          }
+          delete world.constructionSites[hostileSite.id];
+        }
+      }
+
+      // M3: stepping from inner tile onto exit tile leaves fatigue 0 (movement.js:242-246)
+      if (isAtEdge(cand.toX, cand.toY) && !isAtEdge(oldX, oldY)) {
+        internalFatigue.set(c.id, 0);
+        c.fatigue = 0;
+      } else {
+        addFatigue(c, calcCreepWeightParts(c) * fatigueRate);
+      }
+    }
+
+    // M1 & M2: Border crossing (exact creeps/tick.js:32-58 order: x==0, y==0, x==49, y==49)
+    // Defer mutating c.pos until after TTL/combat death so tombstones & drops stay in the exit room.
+    let pendingInterRoom: { x: number; y: number; roomName: string } | null = null;
+    let isBorderExit = false;
+    if (c.ownerId !== "Invader" && c.ownerId !== "Source Keeper") {
+      const prev = startPos.get(c.id);
+      const skipDelayed = activeTestMutation === "delayed_border" && (!prev || !isAtEdge(prev.x, prev.y) || c.pos.roomName !== prev.roomName);
+      if (!skipDelayed && isAtEdge(c.pos.x, c.pos.y)) {
+        let exitDir = 0;
+        let nx = c.pos.x;
+        let ny = c.pos.y;
+        if (c.pos.x === 0) { exitDir = 7; nx = 49; }
+        else if (c.pos.y === 0) { exitDir = 1; ny = 49; }
+        else if (c.pos.x === 49) { exitDir = 3; nx = 0; }
+        else if (c.pos.y === 49) { exitDir = 5; ny = 0; }
+        if (exitDir !== 0) {
+          const nextRoom = getAdjacentRoomName(c.pos.roomName, exitDir);
+          if (nextRoom && world.rooms[nextRoom]) {
+            const fromRoom = c.pos.roomName;
+            pendingInterRoom = { x: nx, y: ny, roomName: nextRoom };
+            isBorderExit = true;
+            logEvent(world, fromRoom, C.EVENT_EXIT, c.id, { room: nextRoom, x: nx, y: ny });
+          }
+        }
+      }
+    }
+
+    // Portal jump check
+    const structsAtNew = idx.getStructuresAt(c.pos.roomName, c.pos.x, c.pos.y);
+    const portal = structsAtNew.find((s) => s.structureType === "portal" && s.destination);
+    if (portal && portal.destination && world.rooms[portal.destination.roomName]) {
+      pendingInterRoom = { ...portal.destination };
+      isBorderExit = false;
+    }
+
+    // TTL expiration (creeps/tick.js:73-76: gameTime >= ageTime - 1 <=> startTtl <= 1)
+    if (startTtl <= 1) {
+      killCreep(world, idx, c, C.CREEP_CORPSE_RATE, startTtl);
+      continue;
+    }
+    c.ticksToLive = startTtl - 1;
+
+    // Fatigue decay (creeps/tick.js:86-89)
+    const moves = calcPartBoostMultiplier(c, C.MOVE, "fatigue");
+    if (moves > 0) addFatigue(c, -2 * moves);
+
+    // Damage & heal resolution (C4, C6, creeps/tick.js:101-133)
+    const oldHits = c.hits;
+    const dmg = pendingCombat.creepDamage.get(c.id) ?? 0;
+    const heal = pendingCombat.creepHeal.get(c.id) ?? 0;
+    if (dmg > 0 || heal > 0 || c.hits <= 0) {
+      let mitigated = 0;
+      if (dmg > 0) {
+        let damageReduce = 0;
+        let damageEffective = dmg;
+        if (c.body.some((bp) => Boolean(bp.boost))) {
+          for (let j = 0; j < c.body.length && damageEffective > 0; j++) {
+            const part = c.body[j];
+            if (part.hits <= 0) continue;
+            const damageRatio = part.boost ? (C.BOOSTS[part.type]?.[part.boost]?.damage ?? 1) : 1;
+            const bodyPartHitsEffective = part.hits / damageRatio;
+            const absorbed = Math.min(bodyPartHitsEffective, damageEffective);
+            damageReduce += absorbed * (1 - damageRatio);
+            damageEffective -= absorbed;
+          }
+        }
+        mitigated = dmg - Math.round(damageReduce);
+      }
+      const nextHits = Math.min(c.hitsMax, c.hits - mitigated + heal);
+      if (nextHits <= 0) {
+        c.hits = 0;
+        killCreep(world, idx, c, C.CREEP_CORPSE_RATE, startTtl);
+        continue;
+      }
+      c.hits = nextHits;
+      if (c.hits !== oldHits) {
+        let remHits = c.hits;
+        for (let j = c.body.length - 1; j >= 0; j--) {
+          if (remHits > 100) {
+            c.body[j].hits = 100;
+            remHits -= 100;
+          } else {
+            c.body[j].hits = remHits;
+            remHits = 0;
+          }
+        }
+        c.storeCapacity = calcCreepCarryCapacity(c.body);
+        if (c.hits < oldHits) {
+          // Match creeps/_drop-resources-without-space.js:6-17 (C.RESOURCES_ALL order)
+          let excess = sumStore(c.store) - c.storeCapacity;
+          if (excess > 0) {
+            for (let ri = 0; ri < C.RESOURCES_ALL.length && excess > 0; ri++) {
+              const res = C.RESOURCES_ALL[ri];
+              const have = c.store[res] ?? 0;
+              if (have <= 0) continue;
+              const dropAmt = Math.min(have, excess);
+              removeStore(c.store, res, dropAmt);
+              dropResource(world, idx, c.pos, res, dropAmt);
+              excess -= dropAmt;
+            }
+          }
+        }
+      }
+    }
+
+    if (pendingInterRoom) {
+      if (isBorderExit && c.exitedOnTick === world.time - 1) {
+        const f = world.factions[c.ownerId];
+        if (f) f.ledger.borderBounces++;
+      }
+      c.pos = pendingInterRoom;
+      if (isBorderExit) c.exitedOnTick = world.time;
+    }
+  }
+  if (replacedKeeperIds) {
+    for (const kid of replacedKeeperIds) {
+      if (world.creeps[kid]) delete world.creeps[kid];
+    }
+  }
+
+  // PowerCreeps movement, road wearout (ROAD_WEAROUT_POWER_CREEP), portal jump, cooldowns, TTL
+  const powerCreeps = world.powerCreeps;
+  for (const pcId in powerCreeps) {
+    const pc = powerCreeps[pcId];
+    if (pc.effects.length > 0) tickEffects(pc.effects);
+    for (const pk in pc.powers) {
+      const ps = pc.powers[pk];
+      if (ps.cooldown > 0) ps.cooldown--;
+    }
+    if (!pc.pos) continue;
+    const cand = winnersByActor.get(pc.id);
+    if (cand) {
+      pc.pos.x = cand.toX;
+      pc.pos.y = cand.toY;
+      const road = idx.getRoadAt(cand.roomName, cand.toX, cand.toY);
+      if (road && world.structures[road.id]) {
+        road.ticksToDecay = (road.ticksToDecay ?? C.ROAD_DECAY_TIME) - C.ROAD_WEAROUT_POWER_CREEP;
+      }
+      const safeOwner = getRoomSafeModeOwner(idx, cand.roomName);
+      if (!safeOwner || safeOwner === pc.ownerId) {
+        const sitesAtNew = idx.getSitesAt(cand.roomName, cand.toX, cand.toY);
+        const hostileSite = sitesAtNew.find((cs) => cs.ownerId !== pc.ownerId && world.constructionSites[cs.id]);
+        if (hostileSite) {
+          if (hostileSite.progress > 1) {
+            dropResource(world, idx, hostileSite.pos, "energy", Math.floor(hostileSite.progress / 2));
+          }
+          delete world.constructionSites[hostileSite.id];
+        }
+      }
+      const structsAtNew = idx.getStructuresAt(cand.roomName, cand.toX, cand.toY);
+      const portal = structsAtNew.find((s) => s.structureType === "portal" && s.destination);
+      if (portal && portal.destination && world.rooms[portal.destination.roomName]) {
+        pc.pos = { ...portal.destination };
+      }
+    }
+    pc.ticksToLive--;
+    if (pc.ticksToLive <= 0) {
+      const tombId = world.ids.nextId();
+      world.tombstones[tombId] = {
+        id: tombId,
+        pos: { ...pc.pos },
+        creepName: pc.name,
+        creepId: pc.id,
+        ownerId: pc.ownerId,
+        deathTime: world.time,
+        ticksToDecay: Math.max(0, C.TOMBSTONE_DECAY_POWER_CREEP - 1),
+        store: { ...pc.store },
+      };
+      pc.pos = null;
+      pc.ticksToLive = 0;
+      pc.spawnCooldownTime = world.time + 1000;
+    }
+  }
+
+  // ── Advance World Clock & Reset rawMemory flags ──────────────────────────
   world.time += 1;
   for (const f of Object.values(world.factions)) {
     f.rawMemorySetThisTick = false;
@@ -478,6 +960,7 @@ function isTileBlockedForCreep(
   let hasRoad = false;
   for (let i = 0; i < structs.length; i++) {
     const s = structs[i];
+    if (!world.structures[s.id]) continue;
     if (s.structureType === "road") {
       hasRoad = true;
     } else if (s.structureType === "rampart") {
@@ -492,15 +975,27 @@ function isTileBlockedForCreep(
   const sites = idx.getSitesAt(roomName, x, y);
   for (let i = 0; i < sites.length; i++) {
     const cs = sites[i];
-    if (cs.ownerId === moverOwnerId && OBSTACLE_SET.has(cs.structureType)) return true;
+    if (world.constructionSites[cs.id] && cs.ownerId === moverOwnerId && OBSTACLE_SET.has(cs.structureType)) return true;
   }
 
-  // Non-moving creep / powerCreep occupant
-  const occ = idx.getOccupantAt(roomName, x, y);
-  if (occ && !movingIds.has(occ.id)) {
-    const safeOwner = getRoomSafeModeOwner(idx, roomName);
-    if (!(safeOwner && safeOwner === moverOwnerId && occ.ownerId !== moverOwnerId)) {
-      return true;
+  // Non-moving creep / powerCreep occupants
+  const safeOwner = getRoomSafeModeOwner(idx, roomName);
+  const creepsAt = idx.getCreepsAt(roomName, x, y);
+  for (let i = 0; i < creepsAt.length; i++) {
+    const occ = creepsAt[i];
+    if (world.creeps[occ.id] && !movingIds.has(occ.id)) {
+      if (!(safeOwner && safeOwner === moverOwnerId && occ.ownerId !== moverOwnerId)) {
+        return true;
+      }
+    }
+  }
+  const pcsAt = idx.getPowerCreepsAt(roomName, x, y);
+  for (let i = 0; i < pcsAt.length; i++) {
+    const occ = pcsAt[i];
+    if (world.powerCreeps[occ.id] && !movingIds.has(occ.id)) {
+      if (!(safeOwner && safeOwner === moverOwnerId && occ.ownerId !== moverOwnerId)) {
+        return true;
+      }
     }
   }
 
@@ -508,121 +1003,15 @@ function isTileBlockedForCreep(
   return false;
 }
 
-function resolveMovement(
+function checkMovement(
   world: WorldState,
   idx: SpatialIndex,
-  intents: IntentRecord[],
-  startPos: Map<string, { x: number; y: number; roomName: string }>,
-  newResources?: Set<string>,
-): Set<string> {
-  // Pull pairs: puller -> target
-  const pulledBy = new Map<string, string>(); // targetId -> pullerId
-  const pulling = new Map<string, string>(); // pullerId -> targetId
-  for (let i = 0; i < intents.length; i++) {
-    const it = intents[i];
-    if (it.kind !== "pull") continue;
-    const puller = world.creeps[it.actorId];
-    const target = world.creeps[it.args.targetId];
-    if (!puller || !target || puller.spawning || target.spawning) continue;
-    if (puller.pos.roomName !== target.pos.roomName) continue;
-    if (posRange(puller.pos.x, puller.pos.y, target.pos.x, target.pos.y) > 1) continue;
-    // Prevent pull cycles
-    let cur: string | undefined = target.id;
-    let cyclic = false;
-    while (cur) {
-      if (cur === puller.id) { cyclic = true; break; }
-      cur = pulling.get(cur);
-    }
-    if (!cyclic) {
-      pulling.set(puller.id, target.id);
-      pulledBy.set(target.id, puller.id);
-    }
-  }
-
-  interface MoveCandidate {
-    kind: "creep" | "pc";
-    actor: CreepState | PowerCreepState;
-    fromX: number;
-    fromY: number;
-    roomName: string;
-    toX: number;
-    toY: number;
-  }
-
-  const destBuckets = new Map<string, MoveCandidate[]>();
-  const affectedCnt = new Map<string, number>();
-
-  const addCandidate = (cand: MoveCandidate) => {
-    const destKey = `${cand.roomName}:${cand.toX}:${cand.toY}`;
-    let list = destBuckets.get(destKey);
-    if (!list) { list = []; destBuckets.set(destKey, list); }
-    list.push(cand);
-    affectedCnt.set(destKey, (affectedCnt.get(destKey) ?? 0) + 1);
-  };
-
-  const canEnterTileForAdd = (roomName: string, x: number, y: number, ownerId: string, kind: "creep" | "pc"): boolean => {
-    const structs = idx.getStructuresAt(roomName, x, y);
-    for (let j = 0; j < structs.length; j++) {
-      const s = structs[j];
-      if (s.structureType === "road") continue;
-      if (s.structureType === "rampart") {
-        if (!s.isPublic && !isFriendly(world, s.ownerId, ownerId)) return false;
-      } else if (OBSTACLE_SET.has(s.structureType)) {
-        return false;
-      } else if (kind === "pc" && s.structureType === "portal" && s.destination?.roomName && !world.rooms[s.destination.roomName]) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  for (let i = 0; i < intents.length; i++) {
-    const it = intents[i];
-    if (it.kind === "move" || it.kind === "move_follow") {
-      const c = world.creeps[it.actorId];
-      if (!c || c.spawning || c.ownerId !== it.factionId) continue;
-      let tx = c.pos.x;
-      let ty = c.pos.y;
-      if (it.kind === "move_follow") {
-        const target = world.creeps[it.args.targetId];
-        if (!target || target.pos.roomName !== c.pos.roomName) continue;
-        if (posRange(c.pos.x, c.pos.y, target.pos.x, target.pos.y) !== 1) continue;
-        tx = target.pos.x;
-        ty = target.pos.y;
-      } else {
-        const delta = DIRECTION_DELTAS[it.args.direction];
-        if (!delta) continue;
-        if (c.pos.x + delta[0] < 0 || c.pos.x + delta[0] > 49 || c.pos.y + delta[1] < 0 || c.pos.y + delta[1] > 49) continue;
-        tx = c.pos.x + delta[0];
-        ty = c.pos.y + delta[1];
-      }
-      if (tx === c.pos.x && ty === c.pos.y) continue;
-      // Match @screeps/engine creeps/move.js:40: reject moves into obstacle structures or
-      // hostile private ramparts before movement.add() so they don't contest the tile.
-      if (!canEnterTileForAdd(c.pos.roomName, tx, ty, c.ownerId, "creep")) continue;
-      addCandidate({ kind: "creep", actor: c, fromX: c.pos.x, fromY: c.pos.y, roomName: c.pos.roomName, toX: tx, toY: ty });
-    } else if (it.kind === "pc_move") {
-      const pc = world.powerCreeps[it.actorId];
-      if (!pc || !pc.pos || pc.ownerId !== it.factionId) continue;
-      const delta = DIRECTION_DELTAS[it.args.direction];
-      if (!delta) continue;
-      if (pc.pos.x + delta[0] < 0 || pc.pos.x + delta[0] > 49 || pc.pos.y + delta[1] < 0 || pc.pos.y + delta[1] > 49) continue;
-      const tx = pc.pos.x + delta[0];
-      const ty = pc.pos.y + delta[1];
-      if (tx === pc.pos.x && ty === pc.pos.y) continue;
-      if (!canEnterTileForAdd(pc.pos.roomName, tx, ty, pc.ownerId, "pc")) continue;
-      addCandidate({ kind: "pc", actor: pc, fromX: pc.pos.x, fromY: pc.pos.y, roomName: pc.pos.roomName, toX: tx, toY: ty });
-    }
-  }
-
-  // M5: Resolve contested destinations using exact @screeps/engine movement.js priority:
-  // (1) swap = 100 else affectedCnt at mover's tile, (2) _pulled, (3) _pull, (4) moves / weight.
-  // On exact 4-way tie, order by faction's first-intent order (matching processor.js intents.users).
-  const factionOrder = new Map<string, number>();
-  for (let i = 0; i < intents.length; i++) {
-    if (!factionOrder.has(intents[i].factionId)) factionOrder.set(intents[i].factionId, factionOrder.size);
-  }
-  const winnersByActor = new Map<string, { x: number; y: number }>();
+  destBuckets: Map<string, MoveCandidate[]>,
+  affectedCnt: Map<string, number>,
+  pulling: Map<string, string>,
+  pulledBy: Map<string, string>,
+): { winnersByActor: Map<string, MoveCandidate>; busyDestKeys: Set<string> } {
+  const winnersPosByActor = new Map<string, { x: number; y: number }>();
   const winnersByDest = new Map<string, MoveCandidate>();
 
   for (const [destKey, list] of destBuckets.entries()) {
@@ -630,6 +1019,8 @@ function resolveMovement(
     if (list.length === 1) {
       winner = list[0];
     } else {
+      // destBuckets already holds candidates in exact processor.js intents.users -> objects insertion order,
+      // so V8's stable sort preserves exact tie-break order without needing a separate fOrd key.
       const scored = list.map((cand) => {
         const fromKey = `${cand.roomName}:${cand.fromX}:${cand.fromY}`;
         const fromList = destBuckets.get(fromKey);
@@ -644,17 +1035,16 @@ function resolveMovement(
           const weight = Math.max(1, calcCreepWeightParts(c));
           rate4 = moves / weight;
         }
-        const fOrd = factionOrder.get(cand.actor.ownerId) ?? 999;
-        return { cand, rate1, rate2, rate3, rate4, fOrd };
+        return { cand, rate1, rate2, rate3, rate4 };
       });
-      scored.sort((a, b) => b.rate1 - a.rate1 || b.rate2 - a.rate2 || b.rate3 - a.rate3 || b.rate4 - a.rate4 || a.fOrd - b.fOrd);
+      scored.sort((a, b) => b.rate1 - a.rate1 || b.rate2 - a.rate2 || b.rate3 - a.rate3 || b.rate4 - a.rate4);
       winner = scored[0].cand;
     }
-    winnersByActor.set(winner.actor.id, { x: winner.toX, y: winner.toY });
+    winnersPosByActor.set(winner.actor.id, { x: winner.toX, y: winner.toY });
     winnersByDest.set(destKey, winner);
   }
 
-  // M6: Transitive failure removal (ring/cycle moves stay intact because all remain in winnersByDest!)
+  // M6: Transitive failure removal (ring/cycle moves stay intact because all remain in winnersByDest)
   const canMoveActor = (cand: MoveCandidate): boolean => {
     if (cand.kind === "pc") return true;
     const c = cand.actor as CreepState;
@@ -665,7 +1055,7 @@ function resolveMovement(
   const removeFromMatrix = (destKey: string) => {
     const cand = winnersByDest.get(destKey);
     if (!cand) return;
-    winnersByActor.delete(cand.actor.id);
+    winnersPosByActor.delete(cand.actor.id);
     winnersByDest.delete(destKey);
     const fromKey = `${cand.roomName}:${cand.fromX}:${cand.fromY}`;
     if (winnersByDest.has(fromKey)) {
@@ -685,145 +1075,26 @@ function resolveMovement(
     }
     if (
       !canMoveActor(cand) ||
-      isTileBlockedForCreep(world, idx, cand.roomName, cand.toX, cand.toY, cand.actor.ownerId, winnersByActor)
+      isTileBlockedForCreep(world, idx, cand.roomName, cand.toX, cand.toY, cand.actor.ownerId, winnersPosByActor)
     ) {
       removeFromMatrix(destKey);
     }
   }
 
-  // Apply approved moves + fatigue (M3: inner->exit leaves fatigue 0) + road wearout
+  const winnersByActor = new Map<string, MoveCandidate>();
   for (const cand of winnersByDest.values()) {
-    const actor = cand.actor;
-    if (!actor.pos) continue;
-    const oldX = actor.pos.x;
-    const oldY = actor.pos.y;
-    actor.pos.x = cand.toX;
-    actor.pos.y = cand.toY;
-
-    // Match @screeps/engine movement.js:224-233: stepping onto a hostile construction site
-    // stomps it (unless enemy room safeMode is active) and drops floor(progress / 2) energy.
-    const safeOwner = getRoomSafeModeOwner(idx, cand.roomName);
-    if (!safeOwner || safeOwner === actor.ownerId) {
-      const sitesAtNew = idx.getSitesAt(cand.roomName, cand.toX, cand.toY);
-      const hostileSite = sitesAtNew.find((cs) => cs.ownerId !== actor.ownerId && world.constructionSites[cs.id]);
-      if (hostileSite) {
-        if (hostileSite.progress > 1) {
-          dropResource(world, idx, hostileSite.pos, "energy", Math.floor(hostileSite.progress / 2), newResources);
-        }
-        delete world.constructionSites[hostileSite.id];
-      }
-    }
-
-    if (cand.kind === "creep") {
-      const c = actor as CreepState;
-      const room = world.rooms[cand.roomName];
-      const road = idx.getRoadAt(cand.roomName, cand.toX, cand.toY);
-      const isSwamp = room ? (room.terrain[cand.toY * 50 + cand.toX] & 2) !== 0 : false;
-      const fatigueRate = road ? 1 : isSwamp ? 10 : 2;
-      if (road) {
-        // Match @screeps/engine movement.js:218: walking wears road.ticksToDecay (nextDecayTime),
-        // NOT road.hits directly (hits drops when roads/tick.js decays).
-        road.ticksToDecay = (road.ticksToDecay ?? C.ROAD_DECAY_TIME) - C.ROAD_WEAROUT * c.body.length;
-      }
-      // M3: stepping from an inner tile onto an exit tile leaves fatigue at 0.
-      // M8: fatigue from pulled creeps transfers up the pull chain to the root puller (_add-fatigue.js).
-      if (isAtEdge(cand.toX, cand.toY) && !isAtEdge(oldX, oldY)) {
-        c.fatigue = 0;
-      } else {
-        let fTarget: CreepState = c;
-        while (pulledBy.has(fTarget.id)) {
-          const pId = pulledBy.get(fTarget.id)!;
-          const puller = world.creeps[pId];
-          if (!puller) break;
-          fTarget = puller;
-        }
-        fTarget.fatigue += calcCreepWeightParts(c) * fatigueRate;
-      }
-    }
-
-    // Portal jump check
-    const structsAtNew = idx.getStructuresAt(cand.roomName, cand.toX, cand.toY);
-    const portal = structsAtNew.find((s) => s.structureType === "portal" && s.destination);
-    if (portal && portal.destination && world.rooms[portal.destination.roomName]) {
-      actor.pos = { ...portal.destination };
-    }
+    winnersByActor.set(cand.actor.id, cand);
   }
-
-  // M1 & M2: Authentic @screeps/engine@4.4.4 creeps/tick.js:31-58 + global.js:43.
-  // Because @screeps/driver mutates object.{x,y} in place during movement.execute(),
-  // isAtEdge(object) checks the POST-MOVEMENT position:
-  // - Stepping 48 -> 49 on Tick T transitions immediately to 0 in the new room at start of Tick T+1 (fatigue 0 per M3).
-  // - Idling on 0 on Tick T+1 bounces back to 49 in the old room at start of Tick T+2 and increments borderBounces (M2).
-  for (const c of Object.values(world.creeps)) {
-    if (c.spawning || c.ownerId === "Invader" || c.ownerId === "Source Keeper") continue;
-    if (activeTestMutation === "delayed_border") {
-      const prev = startPos.get(c.id);
-      if (!prev || !isAtEdge(prev.x, prev.y) || c.pos.roomName !== prev.roomName) continue;
-    }
-    if (!isAtEdge(c.pos.x, c.pos.y)) continue;
-
-    let exitDir = 0;
-    let nx = c.pos.x;
-    let ny = c.pos.y;
-    if (c.pos.y === 0) { exitDir = 1; ny = 49; }
-    else if (c.pos.x === 49) { exitDir = 3; nx = 0; }
-    else if (c.pos.y === 49) { exitDir = 5; ny = 0; }
-    else if (c.pos.x === 0) { exitDir = 7; nx = 49; }
-    if (exitDir === 0) continue;
-
-    const nextRoom = getAdjacentRoomName(c.pos.roomName, exitDir);
-    if (!nextRoom || !world.rooms[nextRoom]) continue;
-
-    const fromRoom = c.pos.roomName;
-    if (c.exitedOnTick === world.time - 1) {
-      const f = world.factions[c.ownerId];
-      if (f) f.ledger.borderBounces++;
-    }
-    c.pos = { x: nx, y: ny, roomName: nextRoom };
-    c.exitedOnTick = world.time;
-    logEvent(world, fromRoom, C.EVENT_EXIT, c.id, { room: nextRoom, x: nx, y: ny });
-  }
-
-  // Fatigue decay at end of tick (matching @screeps/engine creeps/tick.js + _add-fatigue.js):
-  // MOVE parts clear own fatigue first, then pass any leftover negative fatigue up to the puller.
-  for (const c of Object.values(world.creeps)) {
-    if (c.spawning) continue;
-    const movePower = calcPartBoostMultiplier(c, C.MOVE, "fatigue") * 2;
-    if (movePower <= 0) continue;
-    let rem = movePower;
-    if (c.fatigue > 0) {
-      const resting = Math.min(c.fatigue, rem);
-      c.fatigue -= resting;
-      rem -= resting;
-    }
-    if (rem > 0 && pulledBy.has(c.id)) {
-      let cur: CreepState = c;
-      while (pulledBy.has(cur.id)) {
-        const puller = world.creeps[pulledBy.get(cur.id)!];
-        if (!puller) break;
-        cur = puller;
-      }
-      if (cur !== c && cur.fatigue > 0) {
-        cur.fatigue = Math.max(0, cur.fatigue - rem);
-      }
-    }
-  }
-
-  return new Set(winnersByDest.keys());
+  return { winnersByActor, busyDestKeys: new Set(winnersByDest.keys()) };
 }
 
-function resolveCombatAndTowers(
+function resolveCombatIntent(
   world: WorldState,
   idx: SpatialIndex,
-  intents: IntentRecord[],
-  pending: { creepDamage: Map<string, number>; creepHeal: Map<string, number> } = {
-    creepDamage: new Map<string, number>(),
-    creepHeal: new Map<string, number>(),
-  },
-): { creepDamage: Map<string, number>; creepHeal: Map<string, number> } {
+  it: IntentRecord,
+  pending: { creepDamage: Map<string, number>; creepHeal: Map<string, number> },
+): void {
   const { creepDamage, creepHeal } = pending;
-  const structDamage = new Map<string, number>();
-  const structRepair = new Map<string, number>();
 
   const addCreepDmg = (targetId: string, amt: number, attackerFaction: string) => {
     creepDamage.set(targetId, (creepDamage.get(targetId) ?? 0) + amt);
@@ -849,296 +1120,242 @@ function resolveCombatAndTowers(
     if (f) f.ledger.healingDone += amt;
   };
 
-  // Process combat intents grouped by faction in userIntents insertion order
-  // (matching @screeps/engine processor.js: all of one user's creeps/towers run before the next user's).
-  const combatFactionOrder = new Map<string, number>();
-  for (let i = 0; i < intents.length; i++) {
-    if (!combatFactionOrder.has(intents[i].factionId)) {
-      combatFactionOrder.set(intents[i].factionId, combatFactionOrder.size);
+  // ── C1 & C2: Creep melee attack + automatic hit-back + any-rampart shielding
+  if (it.kind === "attack") {
+    const attacker = world.creeps[it.actorId];
+    if (!attacker || attacker.spawning || attacker.ownerId !== it.factionId) return;
+    const safeOwner = getRoomSafeModeOwner(idx, attacker.pos.roomName);
+    if (safeOwner && !isFriendly(world, safeOwner, attacker.ownerId)) return;
+    const dmg = C.ATTACK_POWER * calcPartBoostMultiplier(attacker, C.ATTACK, "attack");
+    if (dmg <= 0) return;
+
+    const tCreep = world.creeps[it.args.targetId];
+    if (tCreep && !tCreep.spawning && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 1) {
+      // C2: ANY rampart on the tile shields the creep (even an enemy's public rampart!)
+      const ramp = idx.getRampartAt(tCreep.pos.roomName, tCreep.pos.x, tCreep.pos.y);
+      if (ramp) {
+        if (getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, attacker.ownerId);
+      } else {
+        addCreepDmg(tCreep.id, dmg, attacker.ownerId);
+        // C1: Automatic melee hit-back from start-of-tick active ATTACK parts.
+        const atkRamp = idx.getRampartAt(attacker.pos.roomName, attacker.pos.x, attacker.pos.y);
+        const attackerInOwnSafeMode = Boolean(safeOwner && safeOwner === attacker.ownerId);
+        if (activeTestMutation !== "no_hitback" && !atkRamp && !attackerInOwnSafeMode && !tCreep.spawning) {
+          const backDmg = C.ATTACK_POWER * calcPartBoostMultiplier(tCreep, C.ATTACK, "attack");
+          if (backDmg > 0) {
+            addCreepDmg(attacker.id, backDmg, tCreep.ownerId);
+            world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: tCreep.pos.x, fromY: tCreep.pos.y, toX: attacker.pos.x, toY: attacker.pos.y, kind: "attack" });
+            logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, tCreep.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: backDmg });
+          }
+        }
+      }
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "attack" });
+      logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tCreep.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
+      return;
+    }
+
+    const tStruct = world.structures[it.args.targetId];
+    if (tStruct && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 1) {
+      if (tStruct.structureType !== "controller" && getEffectLevel(tStruct.effects, C.PWR_FORTIFY) === 0) {
+        addStructDmg(tStruct.id, dmg, attacker.ownerId);
+        if (tStruct.structureType === "powerBank") {
+          const hitBack = Math.floor(dmg * C.POWER_BANK_HIT_BACK);
+          addCreepDmg(attacker.id, hitBack, "Source Keeper");
+          logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, tStruct.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: hitBack });
+        }
+        world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tStruct.pos.x, toY: tStruct.pos.y, kind: "attack" });
+        logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tStruct.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
+      }
     }
   }
-  const combatIntents = intents.slice().sort(
-    (a, b) => (combatFactionOrder.get(a.factionId)! - combatFactionOrder.get(b.factionId)!) || (a.seq - b.seq),
-  );
 
-  for (let i = 0; i < combatIntents.length; i++) {
-    const it = combatIntents[i];
+  // ── Ranged attack
+  else if (it.kind === "ranged_attack") {
+    const attacker = world.creeps[it.actorId];
+    if (!attacker || attacker.spawning || attacker.ownerId !== it.factionId) return;
+    const safeOwner = getRoomSafeModeOwner(idx, attacker.pos.roomName);
+    if (safeOwner && !isFriendly(world, safeOwner, attacker.ownerId)) return;
+    const dmg = C.RANGED_ATTACK_POWER * calcPartBoostMultiplier(attacker, C.RANGED_ATTACK, "rangedAttack");
+    if (dmg <= 0) return;
 
-    // ── C1 & C2: Creep melee attack + automatic hit-back + any-rampart shielding
-    if (it.kind === "attack") {
-      const attacker = world.creeps[it.actorId];
-      if (!attacker || attacker.spawning || attacker.ownerId !== it.factionId) continue;
-      const safeOwner = getRoomSafeModeOwner(idx, attacker.pos.roomName);
-      if (safeOwner && !isFriendly(world, safeOwner, attacker.ownerId)) continue;
-      const dmg = C.ATTACK_POWER * calcPartBoostMultiplier(attacker, C.ATTACK, "attack");
-      if (dmg <= 0) continue;
-
-      const tCreep = world.creeps[it.args.targetId];
-      if (tCreep && !tCreep.spawning && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 1) {
-        // C2: ANY rampart on the tile shields the creep (even an enemy's public rampart!)
-        const ramp = idx.getRampartAt(tCreep.pos.roomName, tCreep.pos.x, tCreep.pos.y);
-        if (ramp) {
-          if (getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, attacker.ownerId);
-        } else {
-          addCreepDmg(tCreep.id, dmg, attacker.ownerId);
-          // C1: Automatic melee hit-back from start-of-tick active ATTACK parts.
-          // Per @screeps/engine _damage.js: NO hit-back if attacker stands under ANY rampart
-          // or if the room is in safeMode owned by the attacker (rampart is NOT damaged).
-          const atkRamp = idx.getRampartAt(attacker.pos.roomName, attacker.pos.x, attacker.pos.y);
-          const attackerInOwnSafeMode = Boolean(safeOwner && safeOwner === attacker.ownerId);
-          if (activeTestMutation !== "no_hitback" && !atkRamp && !attackerInOwnSafeMode && !tCreep.spawning) {
-            const backDmg = C.ATTACK_POWER * calcPartBoostMultiplier(tCreep, C.ATTACK, "attack");
-            if (backDmg > 0) {
-              addCreepDmg(attacker.id, backDmg, tCreep.ownerId);
-              world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: tCreep.pos.x, fromY: tCreep.pos.y, toX: attacker.pos.x, toY: attacker.pos.y, kind: "attack" });
-              logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, tCreep.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: backDmg });
-            }
-          }
-        }
-        world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "attack" });
-        logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tCreep.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
-        continue;
+    const tCreep = world.creeps[it.args.targetId];
+    if (tCreep && !tCreep.spawning && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 3) {
+      const ramp = idx.getRampartAt(tCreep.pos.roomName, tCreep.pos.x, tCreep.pos.y);
+      if (ramp) {
+        if (getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, attacker.ownerId);
+      } else {
+        addCreepDmg(tCreep.id, dmg, attacker.ownerId);
       }
-
-      const tStruct = world.structures[it.args.targetId];
-      if (tStruct && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 1) {
-        if (tStruct.structureType !== "controller" && getEffectLevel(tStruct.effects, C.PWR_FORTIFY) === 0) {
-          addStructDmg(tStruct.id, dmg, attacker.ownerId);
-          if (tStruct.structureType === "powerBank") {
-            const hitBack = Math.floor(dmg * C.POWER_BANK_HIT_BACK);
-            addCreepDmg(attacker.id, hitBack, "Source Keeper");
-            logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, tStruct.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: hitBack });
-          }
-          world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tStruct.pos.x, toY: tStruct.pos.y, kind: "attack" });
-          logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tStruct.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
-        }
-      }
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "ranged" });
+      logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tCreep.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
+      return;
     }
 
-    // ── Ranged attack
-    else if (it.kind === "ranged_attack") {
-      const attacker = world.creeps[it.actorId];
-      if (!attacker || attacker.spawning || attacker.ownerId !== it.factionId) continue;
-      const safeOwner = getRoomSafeModeOwner(idx, attacker.pos.roomName);
-      if (safeOwner && !isFriendly(world, safeOwner, attacker.ownerId)) continue;
-      const dmg = C.RANGED_ATTACK_POWER * calcPartBoostMultiplier(attacker, C.RANGED_ATTACK, "rangedAttack");
-      if (dmg <= 0) continue;
-
-      const tCreep = world.creeps[it.args.targetId];
-      if (tCreep && !tCreep.spawning && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 3) {
-        const ramp = idx.getRampartAt(tCreep.pos.roomName, tCreep.pos.x, tCreep.pos.y);
-        if (ramp) {
-          if (getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, attacker.ownerId);
-        } else {
-          addCreepDmg(tCreep.id, dmg, attacker.ownerId);
-        }
-        world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "ranged" });
-        logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tCreep.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
-        continue;
-      }
-
-      const tStruct = world.structures[it.args.targetId];
-      if (tStruct && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 3) {
-        if (tStruct.structureType !== "controller" && getEffectLevel(tStruct.effects, C.PWR_FORTIFY) === 0) {
-          addStructDmg(tStruct.id, dmg, attacker.ownerId);
-          world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tStruct.pos.x, toY: tStruct.pos.y, kind: "ranged" });
-          logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tStruct.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
-        }
+    const tStruct = world.structures[it.args.targetId];
+    if (tStruct && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 3) {
+      if (tStruct.structureType !== "controller" && getEffectLevel(tStruct.effects, C.PWR_FORTIFY) === 0) {
+        addStructDmg(tStruct.id, dmg, attacker.ownerId);
+        world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tStruct.pos.x, toY: tStruct.pos.y, kind: "ranged" });
+        logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tStruct.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       }
     }
+  }
 
-    // ── Ranged mass attack (exact match to @screeps/engine rangedMassAttack.js)
-    else if (it.kind === "ranged_mass_attack") {
-      const attacker = world.creeps[it.actorId];
-      if (!attacker || attacker.spawning || attacker.ownerId !== it.factionId) continue;
-      const safeOwner = getRoomSafeModeOwner(idx, attacker.pos.roomName);
-      if (safeOwner && !isFriendly(world, safeOwner, attacker.ownerId)) continue;
-      const attackPower = C.RANGED_ATTACK_POWER * calcPartBoostMultiplier(attacker, C.RANGED_ATTACK, "rangedMassAttack");
-      if (attackPower <= 0) continue;
+  // ── Ranged mass attack (exact match to @screeps/engine rangedMassAttack.js)
+  else if (it.kind === "ranged_mass_attack") {
+    const attacker = world.creeps[it.actorId];
+    if (!attacker || attacker.spawning || attacker.ownerId !== it.factionId) return;
+    const safeOwner = getRoomSafeModeOwner(idx, attacker.pos.roomName);
+    if (safeOwner && !isFriendly(world, safeOwner, attacker.ownerId)) return;
+    const attackPower = C.RANGED_ATTACK_POWER * calcPartBoostMultiplier(attacker, C.RANGED_ATTACK, "rangedMassAttack");
+    if (attackPower <= 0) return;
 
-      const distRate: Record<number, number> = { 0: 1, 1: 1, 2: 0.4, 3: 0.1 };
-      // Match @screeps/engine rangedMassAttack.js:27-55 + roomObjects insertion order (structures before creeps):
-      // damage structures first so breaking a rampart exposes any creep underneath to RMA splash on the same tick.
-      const roomStructs = (idx.structuresByRoom.get(attacker.pos.roomName) ?? []).slice();
-      for (let j = 0; j < roomStructs.length; j++) {
-        const s = roomStructs[j];
-        if (!world.structures[s.id] || s.hits <= 0) continue;
-        if (s.structureType !== "powerBank" && (!s.ownerId || s.ownerId === attacker.ownerId)) continue;
-        const r = posRange(attacker.pos.x, attacker.pos.y, s.pos.x, s.pos.y);
-        if (r > 3) continue;
-        if (s.structureType !== "rampart" && idx.getRampartAt(s.pos.roomName, s.pos.x, s.pos.y)) continue;
-        if ((s.structureType === "rampart" || s.structureType === "constructedWall") &&
-            (getEffectLevel(s.effects, C.PWR_FORTIFY) > 0 || getEffectLevel(s.effects, C.EFFECT_INVULNERABILITY) > 0)) continue;
-        const dmg = Math.round(attackPower * distRate[r]);
-        addStructDmg(s.id, dmg, attacker.ownerId);
-        world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "ranged" });
-        logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: s.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
-      }
-      const roomCreeps = idx.creepsByRoom.get(attacker.pos.roomName) ?? [];
-      for (let j = 0; j < roomCreeps.length; j++) {
-        const c = roomCreeps[j];
-        if (c.ownerId === attacker.ownerId || c.spawning || c.hits <= 0) continue;
-        const r = posRange(attacker.pos.x, attacker.pos.y, c.pos.x, c.pos.y);
-        if (r > 3) continue;
-        // Skip any creep covered by a surviving rampart (even attacker's own rampart).
-        if (idx.getRampartAt(c.pos.roomName, c.pos.x, c.pos.y)) continue;
-        const dmg = Math.round(attackPower * distRate[r]);
-        addCreepDmg(c.id, dmg, attacker.ownerId);
-        world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: c.pos.x, toY: c.pos.y, kind: "ranged" });
-        logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: c.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
-      }
+    const distRate: Record<number, number> = { 0: 1, 1: 1, 2: 0.4, 3: 0.1 };
+    const roomStructs = (idx.structuresByRoom.get(attacker.pos.roomName) ?? []).slice();
+    for (let j = 0; j < roomStructs.length; j++) {
+      const s = roomStructs[j];
+      if (!world.structures[s.id] || s.hits <= 0) continue;
+      if (s.structureType !== "powerBank" && (!s.ownerId || s.ownerId === attacker.ownerId)) continue;
+      const r = posRange(attacker.pos.x, attacker.pos.y, s.pos.x, s.pos.y);
+      if (r > 3) continue;
+      if (s.structureType !== "rampart" && idx.getRampartAt(s.pos.roomName, s.pos.x, s.pos.y)) continue;
+      if ((s.structureType === "rampart" || s.structureType === "constructedWall") &&
+          (getEffectLevel(s.effects, C.PWR_FORTIFY) > 0 || getEffectLevel(s.effects, C.EFFECT_INVULNERABILITY) > 0)) continue;
+      const dmg = Math.round(attackPower * distRate[r]);
+      addStructDmg(s.id, dmg, attacker.ownerId);
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "ranged" });
+      logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: s.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
     }
+    const roomCreeps = idx.creepsByRoom.get(attacker.pos.roomName) ?? [];
+    for (let j = 0; j < roomCreeps.length; j++) {
+      const c = roomCreeps[j];
+      if (!world.creeps[c.id] || c.ownerId === attacker.ownerId || c.spawning || c.hits <= 0) continue;
+      const r = posRange(attacker.pos.x, attacker.pos.y, c.pos.x, c.pos.y);
+      if (r > 3) continue;
+      if (idx.getRampartAt(c.pos.roomName, c.pos.x, c.pos.y)) continue;
+      const dmg = Math.round(attackPower * distRate[r]);
+      addCreepDmg(c.id, dmg, attacker.ownerId);
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: c.pos.x, toY: c.pos.y, kind: "ranged" });
+      logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: c.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
+    }
+  }
 
-    // ── Healing
-    else if (it.kind === "heal" || it.kind === "ranged_heal") {
-      const healer = world.creeps[it.actorId];
+  // ── Healing
+  else if (it.kind === "heal" || it.kind === "ranged_heal") {
+    const healer = world.creeps[it.actorId];
+    const target = world.creeps[it.args.targetId];
+    if (!healer || !target || healer.spawning || healer.ownerId !== it.factionId) return;
+    if (healer.pos.roomName !== target.pos.roomName) return;
+    const safeOwner = getRoomSafeModeOwner(idx, healer.pos.roomName);
+    if (safeOwner && !isFriendly(world, safeOwner, healer.ownerId)) return;
+    const r = posRange(healer.pos.x, healer.pos.y, target.pos.x, target.pos.y);
+    const maxRange = it.kind === "heal" ? 1 : 3;
+    if (r > maxRange) return;
+    const base = it.kind === "heal" ? C.HEAL_POWER : C.RANGED_HEAL_POWER;
+    const amt = base * calcPartBoostMultiplier(healer, C.HEAL, it.kind === "heal" ? "heal" : "rangedHeal");
+    if (amt <= 0) return;
+    addCreepHeal(target.id, amt, healer.ownerId);
+    world.lastBeams.push({ roomName: healer.pos.roomName, fromX: healer.pos.x, fromY: healer.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "heal" });
+    logEvent(world, healer.pos.roomName, C.EVENT_HEAL, healer.id, { targetId: target.id, healType: it.kind === "heal" ? C.EVENT_HEAL_TYPE_MELEE : C.EVENT_HEAL_TYPE_RANGED, amount: amt });
+  }
+
+  // ── Towers (C2: ANY rampart shields creep; towers use Math.floor per towers/*.js)
+  else if (it.kind === "tower_attack" || it.kind === "tower_heal" || it.kind === "tower_repair") {
+    const tower = world.structures[it.actorId];
+    if (!tower || tower.structureType !== "tower" || tower.ownerId !== it.factionId) return;
+    if ((tower.store.energy ?? 0) < C.TOWER_ENERGY_COST) return;
+    const opLvl = getEffectLevel(tower.effects, C.PWR_OPERATE_TOWER);
+    const disLvl = getEffectLevel(tower.effects, C.PWR_DISRUPT_TOWER);
+    const opEffect = opLvl > 0 ? C.POWER_INFO[C.PWR_OPERATE_TOWER].effect?.[opLvl - 1] ?? 1 : 1;
+    const disEffect = disLvl > 0 ? C.POWER_INFO[C.PWR_DISRUPT_TOWER].effect?.[disLvl - 1] ?? 1 : 1;
+
+    if (it.kind === "tower_attack") {
       const target = world.creeps[it.args.targetId];
-      if (!healer || !target || healer.spawning || healer.ownerId !== it.factionId) continue;
-      if (healer.pos.roomName !== target.pos.roomName) continue;
-      // C7: match @screeps/engine heal.js:22 / rangedHeal.js:22: hostile heal blocked in safe mode
-      const safeOwner = getRoomSafeModeOwner(idx, healer.pos.roomName);
-      if (safeOwner && !isFriendly(world, safeOwner, healer.ownerId)) continue;
-      const r = posRange(healer.pos.x, healer.pos.y, target.pos.x, target.pos.y);
-      const maxRange = it.kind === "heal" ? 1 : 3;
-      if (r > maxRange) continue;
-      const base = it.kind === "heal" ? C.HEAL_POWER : C.RANGED_HEAL_POWER;
-      const amt = base * calcPartBoostMultiplier(healer, C.HEAL, it.kind === "heal" ? "heal" : "rangedHeal");
-      if (amt <= 0) continue;
-      addCreepHeal(target.id, amt, healer.ownerId);
-      world.lastBeams.push({ roomName: healer.pos.roomName, fromX: healer.pos.x, fromY: healer.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "heal" });
-      logEvent(world, healer.pos.roomName, C.EVENT_HEAL, healer.id, { targetId: target.id, healType: it.kind === "heal" ? C.EVENT_HEAL_TYPE_MELEE : C.EVENT_HEAL_TYPE_RANGED, amount: amt });
-    }
-
-    // ── Towers (C2: ANY rampart shields creep even enemy's public rampart!)
-    else if (it.kind === "tower_attack" || it.kind === "tower_heal" || it.kind === "tower_repair") {
-      const tower = world.structures[it.actorId];
-      if (!tower || tower.structureType !== "tower" || tower.ownerId !== it.factionId) continue;
-      if ((tower.store.energy ?? 0) < C.TOWER_ENERGY_COST) continue;
-      const opLvl = getEffectLevel(tower.effects, C.PWR_OPERATE_TOWER);
-      const disLvl = getEffectLevel(tower.effects, C.PWR_DISRUPT_TOWER);
-      let powerMult = 1;
-      if (opLvl > 0) powerMult *= C.POWER_INFO[C.PWR_OPERATE_TOWER].effect?.[opLvl - 1] ?? 1;
-      if (disLvl > 0) powerMult *= C.POWER_INFO[C.PWR_DISRUPT_TOWER].effect?.[disLvl - 1] ?? 1;
-
-      if (it.kind === "tower_attack") {
-        const target = world.creeps[it.args.targetId];
-        if (!target || target.pos.roomName !== tower.pos.roomName) continue;
-        removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
-        world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
-        const dist = posRange(tower.pos.x, tower.pos.y, target.pos.x, target.pos.y);
-        const dmg = Math.round(C.TOWER_POWER_ATTACK * towerRangeFactor(dist, C.TOWER_OPTIMAL_RANGE, C.TOWER_FALLOFF_RANGE, C.TOWER_FALLOFF) * powerMult);
-        const ramp = idx.getRampartAt(target.pos.roomName, target.pos.x, target.pos.y);
-        if (ramp) {
-          if (getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, tower.ownerId);
-        } else {
-          addCreepDmg(target.id, dmg, tower.ownerId);
-        }
-        world.lastBeams.push({ roomName: tower.pos.roomName, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_attack" });
-        logEvent(world, tower.pos.roomName, C.EVENT_ATTACK, tower.id, { targetId: target.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
-      } else if (it.kind === "tower_heal") {
-        const target = world.creeps[it.args.targetId];
-        if (!target || target.pos.roomName !== tower.pos.roomName) continue;
-        removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
-        world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
-        const dist = posRange(tower.pos.x, tower.pos.y, target.pos.x, target.pos.y);
-        const amt = Math.round(C.TOWER_POWER_HEAL * towerRangeFactor(dist, C.TOWER_OPTIMAL_RANGE, C.TOWER_FALLOFF_RANGE, C.TOWER_FALLOFF) * powerMult);
-        addCreepHeal(target.id, amt, tower.ownerId);
-        world.lastBeams.push({ roomName: tower.pos.roomName, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_heal" });
-      } else if (it.kind === "tower_repair") {
-        const target = world.structures[it.args.targetId];
-        if (!target || target.pos.roomName !== tower.pos.roomName) continue;
-        removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
-        world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
-        world.factions[it.factionId].ledger.repairEnergySpent += C.TOWER_ENERGY_COST;
-        const dist = posRange(tower.pos.x, tower.pos.y, target.pos.x, target.pos.y);
-        const amt = Math.round(C.TOWER_POWER_REPAIR * towerRangeFactor(dist, C.TOWER_OPTIMAL_RANGE, C.TOWER_FALLOFF_RANGE, C.TOWER_FALLOFF) * powerMult);
-        target.hits = Math.min(target.hitsMax, target.hits + amt);
-        world.lastBeams.push({ roomName: tower.pos.roomName, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_repair" });
+      if (!target || target.spawning || target.hits <= 0 || target.pos.roomName !== tower.pos.roomName) return;
+      const dist = posRange(tower.pos.x, tower.pos.y, target.pos.x, target.pos.y);
+      const dmg = calcTowerEffect(C.TOWER_POWER_ATTACK, dist, opEffect, disEffect);
+      if (dmg <= 0) return;
+      removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
+      world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+      const ramp = idx.getRampartAt(target.pos.roomName, target.pos.x, target.pos.y);
+      if (ramp) {
+        if (getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, tower.ownerId);
+      } else {
+        addCreepDmg(target.id, dmg, tower.ownerId);
       }
+      world.lastBeams.push({ roomName: tower.pos.roomName, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_attack" });
+      logEvent(world, tower.pos.roomName, C.EVENT_ATTACK, tower.id, { targetId: target.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
+    } else if (it.kind === "tower_heal") {
+      const target = world.creeps[it.args.targetId];
+      if (!target || target.spawning || target.pos.roomName !== tower.pos.roomName) return;
+      const dist = posRange(tower.pos.x, tower.pos.y, target.pos.x, target.pos.y);
+      const amt = calcTowerEffect(C.TOWER_POWER_HEAL, dist, opEffect, disEffect);
+      if (amt <= 0) return;
+      removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
+      world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+      addCreepHeal(target.id, amt, tower.ownerId);
+      world.lastBeams.push({ roomName: tower.pos.roomName, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_heal" });
+    } else if (it.kind === "tower_repair") {
+      const target = world.structures[it.args.targetId];
+      if (!target || target.pos.roomName !== tower.pos.roomName || target.hits >= target.hitsMax) return;
+      const dist = posRange(tower.pos.x, tower.pos.y, target.pos.x, target.pos.y);
+      const amt = calcTowerEffect(C.TOWER_POWER_REPAIR, dist, opEffect, disEffect);
+      if (amt <= 0) return;
+      removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
+      world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+      world.factions[it.factionId].ledger.repairEnergySpent += C.TOWER_ENERGY_COST;
+      target.hits = Math.min(target.hitsMax, target.hits + amt);
+      world.lastBeams.push({ roomName: tower.pos.roomName, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_repair" });
     }
   }
-
-  void structDamage;
-  void structRepair;
-  return { creepDamage, creepHeal };
 }
 
-function applyCreepDamageAndHeal(
+// S7: Exact port of @screeps/engine creeps/_die.js:6-95 (body energy & boost refund into container or tombstone).
+function killCreep(
   world: WorldState,
   idx: SpatialIndex,
-  creepDamage: Map<string, number>,
-  creepHeal: Map<string, number>,
-  newResources?: Set<string>,
+  c: CreepState,
+  dropRate: number = C.CREEP_CORPSE_RATE,
+  startTtl?: number,
 ): void {
-  // Apply net damage & heal simultaneously (C4: match @screeps/engine creeps/tick.js exact order:
-  // subtract raw damage (after TOUGH mitigation) from hits, then add heal (allowing overkill to beat heal!),
-  // clamp to hitsMax, then check <= 0 for death.)
-  const touchedCreeps = new Set([...creepDamage.keys(), ...creepHeal.keys()]);
-  for (const id of touchedCreeps) {
-    const c = world.creeps[id];
-    if (!c) continue;
-    const oldHits = c.hits;
-    const dmg = creepDamage.get(id) ?? 0;
-    const heal = creepHeal.get(id) ?? 0;
-    // C6: Match @screeps/engine utils.js:642 calcBodyDamage exactly (damage - Math.round(damageReduce))
-    let mitigated = 0;
-    if (dmg > 0) {
-      let damageReduce = 0;
-      let damageEffective = dmg;
-      if (c.body.some((bp) => Boolean(bp.boost))) {
-        for (let i = 0; i < c.body.length && damageEffective > 0; i++) {
-          const part = c.body[i];
-          if (part.hits <= 0) continue;
-          const damageRatio = part.boost ? (C.BOOSTS[part.type]?.[part.boost]?.damage ?? 1) : 1;
-          const bodyPartHitsEffective = part.hits / damageRatio;
-          const absorbed = Math.min(bodyPartHitsEffective, damageEffective);
-          damageReduce += absorbed * (1 - damageRatio);
-          damageEffective -= absorbed;
-        }
+  const ttl = startTtl ?? c.ticksToLive;
+  const tombStore: Record<string, number> = {};
+  const container = idx.getContainerAt(c.pos.roomName, c.pos.x, c.pos.y);
+  const deposit = (res: string, rawAmount: number) => {
+    let amt = rawAmount;
+    if (amt <= 0) return;
+    if (container && world.structures[container.id] && container.hits > 0) {
+      const free = Math.max(0, container.storeCapacity - sumStore(container.store));
+      const toContainer = Math.min(amt, free);
+      if (toContainer > 0) {
+        addStore(container.store, res, toContainer);
+        amt -= toContainer;
       }
-      mitigated = dmg - Math.round(damageReduce);
     }
-    const nextHits = Math.min(c.hitsMax, c.hits - mitigated + heal);
-    if (nextHits <= 0) {
-      c.hits = 0;
-      killCreep(world, c);
-      continue;
+    if (amt > 0) addStore(tombStore, res, amt);
+  };
+
+  if (dropRate > 0) {
+    const lifeTime = c.body.some((p) => p.type === C.CLAIM) ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME;
+    const lifeRate = (dropRate * ttl) / lifeTime;
+    const bodyResources: Record<string, number> = { energy: 0 };
+    for (let i = 0; i < c.body.length; i++) {
+      const part = c.body[i];
+      if (part.boost) {
+        bodyResources[part.boost] = (bodyResources[part.boost] ?? 0) + C.LAB_BOOST_MINERAL * lifeRate;
+        bodyResources.energy += C.LAB_BOOST_ENERGY * lifeRate;
+      }
+      bodyResources.energy += Math.min(C.CREEP_PART_MAX_ENERGY, (C.BODYPART_COST[part.type] ?? 0) * lifeRate);
     }
-    c.hits = nextHits;
-    // Match @screeps/engine creeps/tick.js:122-126: recalc body & storeCapacity when hits change,
-    // and drop excess carried resources when CARRY parts are destroyed.
-    if (c.hits !== oldHits) {
-      let remHits = c.hits;
-      for (let i = c.body.length - 1; i >= 0; i--) {
-        if (remHits > 100) {
-          c.body[i].hits = 100;
-          remHits -= 100;
-        } else {
-          c.body[i].hits = remHits;
-          remHits = 0;
-        }
-      }
-      c.storeCapacity = calcCreepCarryCapacity(c.body);
-      if (c.hits < oldHits) {
-        let excess = sumStore(c.store) - c.storeCapacity;
-        if (excess > 0) {
-          const keys = Object.keys(c.store).sort((a, b) => (a === "energy" ? 1 : b === "energy" ? -1 : a.localeCompare(b)));
-          for (const res of keys) {
-            if (excess <= 0) break;
-            const have = c.store[res] ?? 0;
-            if (have <= 0) continue;
-            const dropAmt = Math.min(have, excess);
-            removeStore(c.store, res, dropAmt);
-            dropResource(world, idx, c.pos, res, dropAmt, newResources);
-            excess -= dropAmt;
-          }
-        }
-      }
+    for (const [res, rawAmt] of Object.entries(bodyResources)) {
+      const amt = Math.floor(rawAmt);
+      if (amt > 0) deposit(res, amt);
+    }
+    for (const [res, amt] of Object.entries(c.store)) {
+      if (amt > 0) deposit(res, amt);
     }
   }
-}
 
-function killCreep(world: WorldState, c: CreepState): void {
   const tombId = world.ids.nextId();
   world.tombstones[tombId] = {
     id: tombId,
@@ -1147,19 +1364,31 @@ function killCreep(world: WorldState, c: CreepState): void {
     creepId: c.id,
     ownerId: c.ownerId,
     deathTime: world.time,
-    ticksToDecay: c.body.length * C.TOMBSTONE_DECAY_PER_PART,
-    store: { ...c.store },
+    // decayTime = gameTime + body.length * 5; relative post-tick ticksToDecay = body.length * 5 - 1
+    ticksToDecay: Math.max(0, c.body.length * C.TOMBSTONE_DECAY_PER_PART - 1),
+    store: tombStore,
   };
   const f = world.factions[c.ownerId];
   if (f) f.ledger.creepsLost++;
   logEvent(world, c.pos.roomName, C.EVENT_OBJECT_DESTROYED, c.id, { type: "creep" });
+  idx.removeCreep(c);
   delete world.creeps[c.id];
 }
 
 function destroyStructure(world: WorldState, idx: SpatialIndex, s: StructureState): void {
+  if (s.structureType === "spawn" && s.spawning) {
+    const spawningCreep = (idx.creepsByRoom.get(s.pos.roomName) ?? []).find(
+      (cr) => cr.ownerId === s.ownerId && cr.name === s.spawning!.name && cr.spawning,
+    );
+    if (spawningCreep) {
+      idx.removeCreep(spawningCreep);
+      delete world.creeps[spawningCreep.id];
+    }
+  }
   const ruId = world.ids.nextId();
   const loot: Record<string, number> = { ...s.store };
   if (s.structureType === "powerBank" && s.power) addStore(loot, "power", s.power);
+  const decayBase = s.structureType === "powerBank" ? C.RUIN_DECAY_STRUCTURES.powerBank : C.RUIN_DECAY;
   world.ruins[ruId] = {
     id: ruId,
     pos: { ...s.pos },
@@ -1167,7 +1396,7 @@ function destroyStructure(world: WorldState, idx: SpatialIndex, s: StructureStat
     structureId: s.id,
     ownerId: s.ownerId,
     destroyTime: world.time,
-    ticksToDecay: s.structureType === "powerBank" ? C.RUIN_DECAY_STRUCTURES.powerBank : C.RUIN_DECAY,
+    ticksToDecay: Math.max(0, decayBase - 1),
     store: loot,
   };
   if (s.ownerId && world.factions[s.ownerId]) world.factions[s.ownerId].ledger.structuresLost++;
@@ -1176,368 +1405,391 @@ function destroyStructure(world: WorldState, idx: SpatialIndex, s: StructureStat
   delete world.structures[s.id];
 }
 
-function resolveWork(
+function resolveWorkIntent(
   world: WorldState,
   idx: SpatialIndex,
-  intents: IntentRecord[],
-  upgradedPerController: Map<string, number> = new Map(),
+  it: IntentRecord,
+  upgradedPerController: Map<string, number>,
 ): void {
+  const c = world.creeps[it.actorId];
+  if (!c || c.spawning || c.ownerId !== it.factionId) return;
 
-  for (let i = 0; i < intents.length; i++) {
-    const it = intents[i];
-    const c = world.creeps[it.actorId];
-    if (!c || c.spawning || c.ownerId !== it.factionId) continue;
+  if (it.kind === "harvest") {
+    const workPower = calcPartBoostMultiplier(c, C.WORK, "harvest");
+    if (workPower <= 0) return;
 
-    if (it.kind === "harvest") {
-      const workPower = calcPartBoostMultiplier(c, C.WORK, "harvest");
-      if (workPower <= 0) continue;
-
-      const src = world.sources[it.args.targetId];
-      if (src && src.pos.roomName === c.pos.roomName && posRange(c.pos.x, c.pos.y, src.pos.x, src.pos.y) <= 1 && src.energy > 0) {
-        const ctrl = idx.controllersByRoom.get(c.pos.roomName);
-        if (ctrl && ((ctrl.ownerId && ctrl.ownerId !== c.ownerId) || (ctrl.reservation && ctrl.reservation.ownerId !== c.ownerId))) {
-          continue;
-        }
-        if (getEffectLevel(src.effects, C.PWR_DISRUPT_SOURCE) > 0) continue;
-        const amt = Math.min(src.energy, Math.round(C.HARVEST_POWER * workPower));
-        src.energy -= amt;
-        const free = Math.max(0, c.storeCapacity - sumStore(c.store));
-        const stored = Math.min(free, amt);
-        addStore(c.store, "energy", stored);
-        if (amt > stored) dropResource(world, idx, c.pos, "energy", amt - stored);
-        const f = world.factions[c.ownerId];
-        if (f) {
-          f.ledger.energyHarvested += amt;
-          const ctrl = idx.controllersByRoom.get(c.pos.roomName);
-          if (ctrl?.ownerId === c.ownerId) f.ledger.ownEnergyHarvested += amt;
-          else f.ledger.remoteEnergyHarvested += amt;
-        }
-        const room = world.rooms[c.pos.roomName];
-        if (room) room.harvestedEnergyTotal += amt;
-        logEvent(world, c.pos.roomName, C.EVENT_HARVEST, c.id, { targetId: src.id, amount: amt });
-        continue;
+    const src = world.sources[it.args.targetId];
+    if (src && src.pos.roomName === c.pos.roomName && posRange(c.pos.x, c.pos.y, src.pos.x, src.pos.y) <= 1 && src.energy > 0) {
+      const ctrl = idx.controllersByRoom.get(c.pos.roomName);
+      if (ctrl && ((ctrl.ownerId && ctrl.ownerId !== c.ownerId) || (ctrl.reservation && ctrl.reservation.ownerId !== c.ownerId))) {
+        return;
       }
-
-      const min = world.minerals[it.args.targetId];
-      if (min && min.pos.roomName === c.pos.roomName && posRange(c.pos.x, c.pos.y, min.pos.x, min.pos.y) <= 1 && min.mineralAmount > 0) {
-        const ext = idx.getStructuresAt(min.pos.roomName, min.pos.x, min.pos.y).find((s) => s.structureType === "extractor");
-        if (!ext || (ext.cooldown ?? 0) > 0) continue;
-        const amt = Math.min(min.mineralAmount, Math.round(C.HARVEST_MINERAL_POWER * workPower));
-        min.mineralAmount -= amt;
-        ext.cooldown = C.EXTRACTOR_COOLDOWN;
-        const free = Math.max(0, c.storeCapacity - sumStore(c.store));
-        const stored = Math.min(free, amt);
-        addStore(c.store, min.mineralType, stored);
-        if (amt > stored) dropResource(world, idx, c.pos, min.mineralType, amt - stored);
-        world.factions[c.ownerId].ledger.mineralsHarvested += amt;
-        continue;
+      if (getEffectLevel(src.effects, C.PWR_DISRUPT_SOURCE) > 0) return;
+      const amt = Math.min(src.energy, Math.round(C.HARVEST_POWER * workPower));
+      src.energy -= amt;
+      const free = Math.max(0, c.storeCapacity - sumStore(c.store));
+      const stored = Math.min(free, amt);
+      addStore(c.store, "energy", stored);
+      if (amt > stored) dropResource(world, idx, c.pos, "energy", amt - stored);
+      const f = world.factions[c.ownerId];
+      if (f) {
+        f.ledger.energyHarvested += amt;
+        if (ctrl?.ownerId === c.ownerId) f.ledger.ownEnergyHarvested += amt;
+        else f.ledger.remoteEnergyHarvested += amt;
       }
-
-      const dep = world.deposits[it.args.targetId];
-      if (dep && dep.pos.roomName === c.pos.roomName && posRange(c.pos.x, c.pos.y, dep.pos.x, dep.pos.y) <= 1 && dep.cooldown === 0) {
-        const amt = Math.round(C.HARVEST_DEPOSIT_POWER * workPower);
-        dep.harvested += amt;
-        dep.lastCooldown = Math.ceil(C.DEPOSIT_EXHAUST_MULTIPLY * Math.pow(dep.harvested, C.DEPOSIT_EXHAUST_POW));
-        dep.cooldown = dep.lastCooldown;
-        const free = Math.max(0, c.storeCapacity - sumStore(c.store));
-        const stored = Math.min(free, amt);
-        addStore(c.store, dep.depositType, stored);
-        if (amt > stored) dropResource(world, idx, c.pos, dep.depositType, amt - stored);
-        world.factions[c.ownerId].ledger.mineralsHarvested += amt;
-      }
-    } else if (it.kind === "build") {
-      const site = world.constructionSites[it.args.targetId];
-      if (!site || site.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, site.pos.x, site.pos.y) > 3) continue;
-      // Match @screeps/engine build.js:46-63: reject building non-walkable site if blocked by
-      // obstacle object or creep (enemy creeps ignored in own safe mode), or wall terrain (except road/extractor).
-      if (idx.getStructuresAt(site.pos.roomName, site.pos.x, site.pos.y).some((s) => s.structureType === site.structureType)) continue;
-      if (OBSTACLE_SET.has(site.structureType)) {
-        if (idx.hasNaturalObstacleAt(site.pos.roomName, site.pos.x, site.pos.y)) continue;
-        if (idx.getStructuresAt(site.pos.roomName, site.pos.x, site.pos.y).some((s) => OBSTACLE_SET.has(s.structureType))) continue;
-        const occ = idx.getOccupantAt(site.pos.roomName, site.pos.x, site.pos.y);
-        if (occ) {
-          const safeOwner = getRoomSafeModeOwner(idx, site.pos.roomName);
-          if (!(safeOwner && safeOwner === c.ownerId && occ.ownerId !== c.ownerId)) continue;
-        }
-      }
-      if (site.structureType !== "extractor" && site.structureType !== "road") {
-        const room = world.rooms[site.pos.roomName];
-        if (room && (room.terrain[site.pos.y * 50 + site.pos.x] & 1) !== 0) continue;
-      }
-      // C6: Match @screeps/engine build.js:68-82 (boosted WORK adds bonus progress without extra energy cost)
-      const buildPower = calcActiveBodyparts(c, C.WORK) * C.BUILD_POWER;
-      const buildRemaining = site.progressTotal - site.progress;
-      const buildEffect = Math.min(buildPower, buildRemaining, c.store.energy ?? 0);
-      if (buildEffect <= 0) continue;
-      const boostedBonuses = c.body.map((p) =>
-        p.type === C.WORK && p.boost && C.BOOSTS.work?.[p.boost]?.build > 0
-          ? (C.BOOSTS.work[p.boost].build - 1) * C.BUILD_POWER
-          : 0,
-      );
-      boostedBonuses.sort((a, b) => b - a);
-      let bonusSum = 0;
-      for (let bi = 0; bi < Math.min(buildEffect, boostedBonuses.length); bi++) bonusSum += boostedBonuses[bi];
-      const boostedEffect = Math.min(Math.floor(buildEffect + bonusSum), buildRemaining);
-      removeStore(c.store, "energy", buildEffect);
-      world.factions[c.ownerId].ledger.buildEnergySpent += buildEffect;
-      site.progress += boostedEffect;
-      world.lastBeams.push({ roomName: c.pos.roomName, fromX: c.pos.x, fromY: c.pos.y, toX: site.pos.x, toY: site.pos.y, kind: "build" });
-      logEvent(world, c.pos.roomName, C.EVENT_BUILD, c.id, { targetId: site.id, amount: boostedEffect, energySpent: buildEffect });
-      if (site.progress >= site.progressTotal) {
-        const ctrl = idx.controllersByRoom.get(site.pos.roomName);
-        const rcl = ctrl?.level ?? 1;
-        const id = world.ids.nextId();
-        const isOwned = site.structureType !== "road" && site.structureType !== "container" && site.structureType !== "constructedWall";
-        const hitsMax = getStructureMaxHits(site.structureType, rcl);
-        const newStruct: StructureState = {
-          id,
-          structureType: site.structureType,
-          ownerId: isOwned ? site.ownerId : undefined,
-          pos: { ...site.pos },
-          hits: site.structureType === "rampart" ? C.RAMPART_HITS : site.structureType === "constructedWall" ? C.WALL_HITS : hitsMax,
-          hitsMax,
-          store: { energy: 0 },
-          storeCapacity: getStructureStoreCapacity(site.structureType, rcl),
-          effects: [],
-          notifyWhenAttacked: true,
-          name: site.name,
-          ticksToDecay:
-            site.structureType === "rampart"
-              ? C.RAMPART_DECAY_TIME
-              : site.structureType === "road"
-                ? C.ROAD_DECAY_TIME
-                : site.structureType === "container"
-                  ? C.CONTAINER_DECAY_TIME_OWNED
-                  : undefined,
-        };
-        world.structures[id] = newStruct;
-        idx.addStructure(newStruct);
-        world.factions[c.ownerId].ledger.structuresBuilt++;
-        delete world.constructionSites[site.id];
-      }
-    } else if (it.kind === "repair") {
-      const s = world.structures[it.args.targetId];
-      if (!s || s.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) > 3) continue;
-      if (s.hits >= s.hitsMax) continue;
-      // C6: Match @screeps/engine repair.js:24-41 (boosted WORK adds bonus hits without extra energy cost)
-      const repairPower = calcActiveBodyparts(c, C.WORK) * C.REPAIR_POWER;
-      const repairEnergyRemaining = (c.store.energy ?? 0) / C.REPAIR_COST;
-      const repairHitsMax = s.hitsMax - s.hits;
-      const repairEffect = Math.min(repairPower, repairEnergyRemaining, repairHitsMax);
-      const repairCost = Math.min(c.store.energy ?? 0, Math.ceil(repairEffect * C.REPAIR_COST));
-      if (repairCost <= 0 && repairEffect <= 0) continue;
-      const boostedBonuses = c.body.map((p) =>
-        p.type === C.WORK && p.boost && C.BOOSTS.work?.[p.boost]?.repair > 0
-          ? (C.BOOSTS.work[p.boost].repair - 1) * C.REPAIR_POWER
-          : 0,
-      );
-      boostedBonuses.sort((a, b) => b - a);
-      let bonusSum = 0;
-      for (let bi = 0; bi < Math.min(repairEffect, boostedBonuses.length); bi++) bonusSum += boostedBonuses[bi];
-      const boostedEffect = Math.min(Math.floor(repairEffect + bonusSum), repairHitsMax);
-      if (!boostedEffect) continue;
-      removeStore(c.store, "energy", repairCost);
-      world.factions[c.ownerId].ledger.repairEnergySpent += repairCost;
-      s.hits = Math.min(s.hitsMax, s.hits + boostedEffect);
-      world.lastBeams.push({ roomName: c.pos.roomName, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "repair" });
-      logEvent(world, c.pos.roomName, C.EVENT_REPAIR, c.id, { targetId: s.id, amount: boostedEffect, energySpent: repairCost });
-    } else if (it.kind === "dismantle") {
-      let s = world.structures[it.args.targetId];
-      if (!s || s.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) > 1) continue;
-      if (s.structureType === "controller") continue;
-      const safeOwner = getRoomSafeModeOwner(idx, s.pos.roomName);
-      if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) continue;
-      // Match @screeps/engine dismantle.js:27-30: any rampart on the tile redirects dismantle to the rampart.
-      const ramp = idx.getRampartAt(s.pos.roomName, s.pos.x, s.pos.y);
-      if (ramp) s = ramp;
-      const dmg = Math.round(C.DISMANTLE_POWER * calcPartBoostMultiplier(c, C.WORK, "dismantle"));
-      const actual = Math.min(s.hits, dmg);
-      const gain = getEffectLevel(s.effects, C.PWR_FORTIFY) > 0 ? 0 : Math.floor(actual * C.DISMANTLE_COST);
-      if (actual > 0) {
-        s.hits -= actual;
-        const free = Math.max(0, c.storeCapacity - sumStore(c.store));
-        const stored = Math.min(free, gain);
-        if (stored > 0) addStore(c.store, "energy", stored);
-        if (gain > stored) dropResource(world, idx, c.pos, "energy", gain - stored);
-        world.factions[c.ownerId].ledger.damageDealtStructures += actual;
-        world.lastBeams.push({ roomName: c.pos.roomName, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "dismantle" });
-        logEvent(world, c.pos.roomName, C.EVENT_ATTACK, c.id, { targetId: s.id, attackType: C.EVENT_ATTACK_TYPE_DISMANTLE, damage: actual });
-        if (s.hits <= 0) destroyStructure(world, idx, s);
-      }
-    } else if (it.kind === "upgrade_controller") {
-      const ctrl = world.structures[it.args.targetId];
-      if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== c.ownerId) continue;
-      if (ctrl.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, ctrl.pos.x, ctrl.pos.y) > 3) continue;
-      if (ctrl.upgradeBlocked && ctrl.upgradeBlocked > 0) continue;
-      // C6: Match @screeps/engine upgradeController.js:33-57 (boosted WORK adds bonus progress without extra energy)
-      const workParts = calcActiveBodyparts(c, C.WORK);
-      let energySpend = Math.min(c.store.energy ?? 0, workParts * C.UPGRADE_CONTROLLER_POWER);
-      // L3: Controller level 8 cap is 15 energy PER CONTROLLER PER TICK summed over all creeps!
-      if ((ctrl.level ?? 0) >= 8) {
-        const opLvl = getEffectLevel(ctrl.effects, C.PWR_OPERATE_CONTROLLER);
-        const bonus = opLvl > 0 ? C.POWER_INFO[C.PWR_OPERATE_CONTROLLER].effect?.[opLvl - 1] ?? 0 : 0;
-        const already = activeTestMutation === "per_creep_l3" ? 0 : (upgradedPerController.get(ctrl.id) ?? 0);
-        const remaining = Math.max(0, C.CONTROLLER_MAX_UPGRADE_PER_TICK + bonus - already);
-        energySpend = Math.min(energySpend, remaining);
-      }
-      if (energySpend <= 0) continue;
-      const boostedBonuses = c.body.map((p) =>
-        p.type === C.WORK && p.boost && C.BOOSTS.work?.[p.boost]?.upgradeController > 0
-          ? C.BOOSTS.work[p.boost].upgradeController - 1
-          : 0,
-      );
-      boostedBonuses.sort((a, b) => b - a);
-      let bonusSum = 0;
-      for (let bi = 0; bi < Math.min(energySpend, boostedBonuses.length); bi++) bonusSum += boostedBonuses[bi];
-      const progressGain = Math.floor(energySpend + bonusSum);
-      upgradedPerController.set(ctrl.id, (upgradedPerController.get(ctrl.id) ?? 0) + energySpend);
-      removeStore(c.store, "energy", energySpend);
-      if ((ctrl.level ?? 0) < 8) {
-        ctrl.progress = (ctrl.progress ?? 0) + progressGain;
-      }
-      const lvl = ctrl.level ?? 1;
-      ctrl.ticksToDowngrade = Math.min(
-        C.CONTROLLER_DOWNGRADE[lvl] ?? 20000,
-        (ctrl.ticksToDowngrade ?? 0) + C.CONTROLLER_DOWNGRADE_RESTORE,
-      );
-      const faction = world.factions[c.ownerId];
-      faction.ledger.upgradeEnergySpent += energySpend;
-      faction.gcl.progress += progressGain;
-      while (faction.gcl.progress >= faction.gcl.progressTotal) {
-        faction.gcl.level += 1;
-        faction.gcl.progressTotal = Math.round(C.GCL_MULTIPLY * Math.pow(faction.gcl.level, C.GCL_POW));
-      }
-      ctrl.progress = ctrl.progress ?? 0;
-      if (lvl < 8 && ctrl.progress >= (C.CONTROLLER_LEVELS[lvl] ?? Infinity)) {
-        ctrl.progress -= C.CONTROLLER_LEVELS[lvl];
-        ctrl.level = lvl + 1;
-        ctrl.progressTotal = C.CONTROLLER_LEVELS[ctrl.level] ?? 0;
-        ctrl.ticksToDowngrade = Math.floor((C.CONTROLLER_DOWNGRADE[ctrl.level] ?? 20000) / 2);
-        ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 0) + 1;
-      }
-      logEvent(world, c.pos.roomName, C.EVENT_UPGRADE_CONTROLLER, c.id, { amount: progressGain, energySpent: energySpend });
-    } else if (it.kind === "claim_controller") {
-      const ctrl = world.structures[it.args.targetId];
-      if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId) continue;
-      const safeOwner = getRoomSafeModeOwner(idx, ctrl.pos.roomName);
-      if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) continue;
-      const faction = world.factions[c.ownerId];
-      const ownedCount = Object.values(world.structures).filter(
-        (s) => s.structureType === "controller" && s.ownerId === c.ownerId,
-      ).length;
-      if (ownedCount >= faction.gcl.level) continue;
-      ctrl.ownerId = c.ownerId;
-      ctrl.level = 1;
-      ctrl.progress = 0;
-      ctrl.progressTotal = C.CONTROLLER_LEVELS[1];
-      ctrl.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[1];
-      ctrl.safeModeAvailable = 1;
-      ctrl.reservation = null;
-    } else if (it.kind === "reserve_controller") {
-      const ctrl = world.structures[it.args.targetId];
-      if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId) continue;
-      const safeOwner = getRoomSafeModeOwner(idx, ctrl.pos.roomName);
-      if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) continue;
-      const power = calcActiveBodyparts(c, C.CLAIM) * C.CONTROLLER_RESERVE;
-      ctrl.reservation = {
-        username: world.factions[c.ownerId].username,
-        ownerId: c.ownerId,
-        ticksToEnd: Math.min(C.CONTROLLER_RESERVE_MAX, (ctrl.reservation?.ticksToEnd ?? 0) + power),
-      };
-      logEvent(world, c.pos.roomName, C.EVENT_RESERVE_CONTROLLER, c.id, { amount: power });
-    } else if (it.kind === "attack_controller") {
-      const ctrl = world.structures[it.args.targetId];
-      if (!ctrl || ctrl.structureType !== "controller") continue;
-      if (ctrl.safeMode && ctrl.safeMode > 0) continue;
-      const power = calcActiveBodyparts(c, C.CLAIM) * C.CONTROLLER_CLAIM_DOWNGRADE;
-      if (ctrl.ownerId) {
-        ctrl.ticksToDowngrade = Math.max(0, (ctrl.ticksToDowngrade ?? 0) - power);
-        ctrl.upgradeBlocked = C.CONTROLLER_ATTACK_BLOCKED_UPGRADE;
-      } else if (ctrl.reservation) {
-        ctrl.reservation.ticksToEnd -= calcActiveBodyparts(c, C.CLAIM);
-        if (ctrl.reservation.ticksToEnd <= 0) ctrl.reservation = null;
-      }
-      logEvent(world, c.pos.roomName, C.EVENT_ATTACK_CONTROLLER, c.id, {});
-    } else if (it.kind === "generate_safe_mode") {
-      const ctrl = world.structures[it.args.targetId];
-      if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== c.ownerId) continue;
-      if ((c.store.G ?? 0) >= 1000) {
-        removeStore(c.store, "G", 1000);
-        ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 0) + 1;
-      }
-    } else if (it.kind === "sign_controller") {
-      const ctrl = world.structures[it.args.targetId];
-      if (!ctrl || ctrl.structureType !== "controller") continue;
-      ctrl.sign = {
-        username: world.factions[c.ownerId].username,
-        text: it.args.text,
-        time: world.time,
-        datetime: new Date(),
-      };
+      const room = world.rooms[c.pos.roomName];
+      if (room) room.harvestedEnergyTotal += amt;
+      logEvent(world, c.pos.roomName, C.EVENT_HARVEST, c.id, { targetId: src.id, amount: amt });
+      return;
     }
+
+    const min = world.minerals[it.args.targetId];
+    if (min && min.pos.roomName === c.pos.roomName && posRange(c.pos.x, c.pos.y, min.pos.x, min.pos.y) <= 1 && min.mineralAmount > 0) {
+      const ext = idx.getStructuresAt(min.pos.roomName, min.pos.x, min.pos.y).find((s) => s.structureType === "extractor");
+      if (!ext || (ext.cooldown ?? 0) > 0) return;
+      const amt = Math.min(min.mineralAmount, Math.round(C.HARVEST_MINERAL_POWER * workPower));
+      min.mineralAmount -= amt;
+      ext.cooldown = C.EXTRACTOR_COOLDOWN;
+      const free = Math.max(0, c.storeCapacity - sumStore(c.store));
+      const stored = Math.min(free, amt);
+      addStore(c.store, min.mineralType, stored);
+      if (amt > stored) dropResource(world, idx, c.pos, min.mineralType, amt - stored);
+      world.factions[c.ownerId].ledger.mineralsHarvested += amt;
+      return;
+    }
+
+    const dep = world.deposits[it.args.targetId];
+    if (dep && dep.pos.roomName === c.pos.roomName && posRange(c.pos.x, c.pos.y, dep.pos.x, dep.pos.y) <= 1 && dep.cooldown === 0) {
+      const amt = Math.round(C.HARVEST_DEPOSIT_POWER * workPower);
+      dep.harvested += amt;
+      dep.lastCooldown = Math.ceil(C.DEPOSIT_EXHAUST_MULTIPLY * Math.pow(dep.harvested, C.DEPOSIT_EXHAUST_POW));
+      dep.cooldown = dep.lastCooldown;
+      const free = Math.max(0, c.storeCapacity - sumStore(c.store));
+      const stored = Math.min(free, amt);
+      addStore(c.store, dep.depositType, stored);
+      if (amt > stored) dropResource(world, idx, c.pos, dep.depositType, amt - stored);
+      world.factions[c.ownerId].ledger.mineralsHarvested += amt;
+    }
+  } else if (it.kind === "build") {
+    const site = world.constructionSites[it.args.targetId];
+    if (!site || site.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, site.pos.x, site.pos.y) > 3) return;
+    if (idx.getStructuresAt(site.pos.roomName, site.pos.x, site.pos.y).some((s) => world.structures[s.id] && s.structureType === site.structureType)) return;
+    if (OBSTACLE_SET.has(site.structureType)) {
+      if (idx.hasNaturalObstacleAt(site.pos.roomName, site.pos.x, site.pos.y)) return;
+      if (idx.getStructuresAt(site.pos.roomName, site.pos.x, site.pos.y).some((s) => world.structures[s.id] && OBSTACLE_SET.has(s.structureType))) return;
+      const safeOwner = getRoomSafeModeOwner(idx, site.pos.roomName);
+      const creepsAt = idx.getCreepsAt(site.pos.roomName, site.pos.x, site.pos.y);
+      for (let i = 0; i < creepsAt.length; i++) {
+        const occ = creepsAt[i];
+        if (world.creeps[occ.id] && !(safeOwner && safeOwner === c.ownerId && occ.ownerId !== c.ownerId)) return;
+      }
+      const pcsAt = idx.getPowerCreepsAt(site.pos.roomName, site.pos.x, site.pos.y);
+      for (let i = 0; i < pcsAt.length; i++) {
+        const occ = pcsAt[i];
+        if (world.powerCreeps[occ.id] && !(safeOwner && safeOwner === c.ownerId && occ.ownerId !== c.ownerId)) return;
+      }
+    }
+    if (site.structureType !== "extractor" && site.structureType !== "road") {
+      const room = world.rooms[site.pos.roomName];
+      if (room && (room.terrain[site.pos.y * 50 + site.pos.x] & 1) !== 0) return;
+    }
+    const buildPower = calcActiveBodyparts(c, C.WORK) * C.BUILD_POWER;
+    const buildRemaining = site.progressTotal - site.progress;
+    const buildEffect = Math.min(buildPower, buildRemaining, c.store.energy ?? 0);
+    if (buildEffect <= 0) return;
+    const boostedBonuses = c.body.map((p) =>
+      p.type === C.WORK && p.boost && C.BOOSTS.work?.[p.boost]?.build > 0
+        ? (C.BOOSTS.work[p.boost].build - 1) * C.BUILD_POWER
+        : 0,
+    );
+    boostedBonuses.sort((a, b) => b - a);
+    let bonusSum = 0;
+    for (let bi = 0; bi < Math.min(buildEffect, boostedBonuses.length); bi++) bonusSum += boostedBonuses[bi];
+    const boostedEffect = Math.min(Math.floor(buildEffect + bonusSum), buildRemaining);
+    removeStore(c.store, "energy", buildEffect);
+    world.factions[c.ownerId].ledger.buildEnergySpent += buildEffect;
+    site.progress += boostedEffect;
+    world.lastBeams.push({ roomName: c.pos.roomName, fromX: c.pos.x, fromY: c.pos.y, toX: site.pos.x, toY: site.pos.y, kind: "build" });
+    logEvent(world, c.pos.roomName, C.EVENT_BUILD, c.id, { targetId: site.id, amount: boostedEffect, energySpent: buildEffect });
+    if (site.progress >= site.progressTotal) {
+      const ctrl = idx.controllersByRoom.get(site.pos.roomName);
+      const rcl = ctrl?.level ?? 1;
+      const id = world.ids.nextId();
+      const isOwned = site.structureType !== "road" && site.structureType !== "container" && site.structureType !== "constructedWall";
+      let hitsMax = getStructureMaxHits(site.structureType, rcl);
+      let hits = site.structureType === "rampart" ? C.RAMPART_HITS : site.structureType === "constructedWall" ? C.WALL_HITS : hitsMax;
+      if (site.structureType === "road") {
+        // S3: Match @screeps/engine creeps/build.js:171-187 swamp/wall road hits scaling
+        hits = C.ROAD_HITS;
+        const room = world.rooms[site.pos.roomName];
+        if (room) {
+          const tile = room.terrain[site.pos.y * 50 + site.pos.x];
+          if ((tile & 2) !== 0) hits *= C.CONSTRUCTION_COST_ROAD_SWAMP_RATIO;
+          if ((tile & 1) !== 0) hits *= C.CONSTRUCTION_COST_ROAD_WALL_RATIO;
+        }
+        hitsMax = hits;
+      } else if (site.structureType === "rampart") {
+        hitsMax = ctrl && ctrl.ownerId === c.ownerId ? (C.RAMPART_HITS_MAX[ctrl.level ?? 0] ?? 0) : 0;
+      }
+      const newStruct: StructureState = {
+        id,
+        structureType: site.structureType,
+        ownerId: isOwned ? site.ownerId : undefined,
+        pos: { ...site.pos },
+        hits,
+        hitsMax,
+        store: { energy: 0 },
+        storeCapacity: getStructureStoreCapacity(site.structureType, rcl),
+        effects: [],
+        notifyWhenAttacked: true,
+        name: site.name,
+        ticksToDecay:
+          site.structureType === "rampart"
+            ? C.RAMPART_DECAY_TIME
+            : site.structureType === "road"
+              ? C.ROAD_DECAY_TIME
+              : site.structureType === "container"
+                ? C.CONTAINER_DECAY_TIME // build.js:261 starts containers at 100
+                : undefined,
+      };
+      world.structures[id] = newStruct;
+      idx.addStructure(newStruct);
+      world.factions[c.ownerId].ledger.structuresBuilt++;
+      delete world.constructionSites[site.id];
+    }
+  } else if (it.kind === "repair") {
+    const s = world.structures[it.args.targetId];
+    if (!s || s.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) > 3) return;
+    if (s.hits >= s.hitsMax) return;
+    const repairPower = calcActiveBodyparts(c, C.WORK) * C.REPAIR_POWER;
+    const repairEnergyRemaining = (c.store.energy ?? 0) / C.REPAIR_COST;
+    const repairHitsMax = s.hitsMax - s.hits;
+    const repairEffect = Math.min(repairPower, repairEnergyRemaining, repairHitsMax);
+    const repairCost = Math.min(c.store.energy ?? 0, Math.ceil(repairEffect * C.REPAIR_COST));
+    if (repairCost <= 0 && repairEffect <= 0) return;
+    const boostedBonuses = c.body.map((p) =>
+      p.type === C.WORK && p.boost && C.BOOSTS.work?.[p.boost]?.repair > 0
+        ? (C.BOOSTS.work[p.boost].repair - 1) * C.REPAIR_POWER
+        : 0,
+    );
+    boostedBonuses.sort((a, b) => b - a);
+    let bonusSum = 0;
+    for (let bi = 0; bi < Math.min(repairEffect, boostedBonuses.length); bi++) bonusSum += boostedBonuses[bi];
+    const boostedEffect = Math.min(Math.floor(repairEffect + bonusSum), repairHitsMax);
+    if (!boostedEffect) return;
+    removeStore(c.store, "energy", repairCost);
+    world.factions[c.ownerId].ledger.repairEnergySpent += repairCost;
+    s.hits = Math.min(s.hitsMax, s.hits + boostedEffect);
+    world.lastBeams.push({ roomName: c.pos.roomName, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "repair" });
+    logEvent(world, c.pos.roomName, C.EVENT_REPAIR, c.id, { targetId: s.id, amount: boostedEffect, energySpent: repairCost });
+  } else if (it.kind === "dismantle") {
+    let s = world.structures[it.args.targetId];
+    if (!s || s.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) > 1) return;
+    if (s.structureType === "controller") return;
+    const safeOwner = getRoomSafeModeOwner(idx, s.pos.roomName);
+    if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) return;
+    const ramp = idx.getRampartAt(s.pos.roomName, s.pos.x, s.pos.y);
+    if (ramp) s = ramp;
+    const dmg = Math.round(C.DISMANTLE_POWER * calcPartBoostMultiplier(c, C.WORK, "dismantle"));
+    const actual = Math.min(s.hits, dmg);
+    const gain = getEffectLevel(s.effects, C.PWR_FORTIFY) > 0 ? 0 : Math.floor(actual * C.DISMANTLE_COST);
+    if (actual > 0) {
+      s.hits -= actual;
+      const free = Math.max(0, c.storeCapacity - sumStore(c.store));
+      const stored = Math.min(free, gain);
+      if (stored > 0) addStore(c.store, "energy", stored);
+      if (gain > stored) dropResource(world, idx, c.pos, "energy", gain - stored);
+      world.factions[c.ownerId].ledger.damageDealtStructures += actual;
+      world.lastBeams.push({ roomName: c.pos.roomName, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "dismantle" });
+      logEvent(world, c.pos.roomName, C.EVENT_ATTACK, c.id, { targetId: s.id, attackType: C.EVENT_ATTACK_TYPE_DISMANTLE, damage: actual });
+      if (s.hits <= 0) destroyStructure(world, idx, s);
+    }
+  } else if (it.kind === "upgrade_controller") {
+    const ctrl = world.structures[it.args.targetId];
+    if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== c.ownerId) return;
+    if (ctrl.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, ctrl.pos.x, ctrl.pos.y) > 3) return;
+    if (ctrl.upgradeBlocked && ctrl.upgradeBlocked > 0) return;
+    const workParts = calcActiveBodyparts(c, C.WORK);
+    let energySpend = Math.min(c.store.energy ?? 0, workParts * C.UPGRADE_CONTROLLER_POWER);
+    if ((ctrl.level ?? 0) >= 8) {
+      const opLvl = getEffectLevel(ctrl.effects, C.PWR_OPERATE_CONTROLLER);
+      const bonus = opLvl > 0 ? C.POWER_INFO[C.PWR_OPERATE_CONTROLLER].effect?.[opLvl - 1] ?? 0 : 0;
+      const already = activeTestMutation === "per_creep_l3" ? 0 : (upgradedPerController.get(ctrl.id) ?? 0);
+      const remaining = Math.max(0, C.CONTROLLER_MAX_UPGRADE_PER_TICK + bonus - already);
+      energySpend = Math.min(energySpend, remaining);
+    }
+    if (energySpend <= 0) return;
+    const boostedBonuses = c.body.map((p) =>
+      p.type === C.WORK && p.boost && C.BOOSTS.work?.[p.boost]?.upgradeController > 0
+        ? C.BOOSTS.work[p.boost].upgradeController - 1
+        : 0,
+    );
+    boostedBonuses.sort((a, b) => b - a);
+    let bonusSum = 0;
+    for (let bi = 0; bi < Math.min(energySpend, boostedBonuses.length); bi++) bonusSum += boostedBonuses[bi];
+    const progressGain = Math.floor(energySpend + bonusSum);
+    upgradedPerController.set(ctrl.id, (upgradedPerController.get(ctrl.id) ?? 0) + energySpend);
+    removeStore(c.store, "energy", energySpend);
+    if ((ctrl.level ?? 0) < 8) {
+      ctrl.progress = (ctrl.progress ?? 0) + progressGain;
+    }
+    const lvl = ctrl.level ?? 1;
+    ctrl.ticksToDowngrade = Math.min(
+      C.CONTROLLER_DOWNGRADE[lvl] ?? 20000,
+      (ctrl.ticksToDowngrade ?? 0) + C.CONTROLLER_DOWNGRADE_RESTORE,
+    );
+    const faction = world.factions[c.ownerId];
+    faction.ledger.upgradeEnergySpent += energySpend;
+    faction.gcl.progress += progressGain;
+    while (faction.gcl.progress >= faction.gcl.progressTotal) {
+      faction.gcl.level += 1;
+      faction.gcl.progressTotal = Math.round(C.GCL_MULTIPLY * Math.pow(faction.gcl.level, C.GCL_POW));
+    }
+    ctrl.progress = ctrl.progress ?? 0;
+    if (lvl < 8 && ctrl.progress >= (C.CONTROLLER_LEVELS[lvl] ?? Infinity)) {
+      ctrl.progress -= C.CONTROLLER_LEVELS[lvl];
+      ctrl.level = lvl + 1;
+      ctrl.progressTotal = C.CONTROLLER_LEVELS[ctrl.level] ?? 0;
+      ctrl.ticksToDowngrade = Math.floor((C.CONTROLLER_DOWNGRADE[ctrl.level] ?? 20000) / 2);
+      ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 0) + 1;
+    }
+    logEvent(world, c.pos.roomName, C.EVENT_UPGRADE_CONTROLLER, c.id, { amount: progressGain, energySpent: energySpend });
+  } else if (it.kind === "claim_controller") {
+    const ctrl = world.structures[it.args.targetId];
+    if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId) return;
+    const safeOwner = getRoomSafeModeOwner(idx, ctrl.pos.roomName);
+    if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) return;
+    const faction = world.factions[c.ownerId];
+    const ownedCount = Object.values(world.structures).filter(
+      (s) => s.structureType === "controller" && s.ownerId === c.ownerId,
+    ).length;
+    if (ownedCount >= faction.gcl.level) return;
+    ctrl.ownerId = c.ownerId;
+    ctrl.level = 1;
+    ctrl.progress = 0;
+    ctrl.progressTotal = C.CONTROLLER_LEVELS[1];
+    ctrl.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[1];
+    ctrl.safeModeAvailable = 1;
+    ctrl.reservation = null;
+  } else if (it.kind === "reserve_controller") {
+    const ctrl = world.structures[it.args.targetId];
+    if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId) return;
+    const safeOwner = getRoomSafeModeOwner(idx, ctrl.pos.roomName);
+    if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) return;
+    const power = calcActiveBodyparts(c, C.CLAIM) * C.CONTROLLER_RESERVE;
+    ctrl.reservation = {
+      username: world.factions[c.ownerId].username,
+      ownerId: c.ownerId,
+      ticksToEnd: Math.min(C.CONTROLLER_RESERVE_MAX, (ctrl.reservation?.ticksToEnd ?? 0) + power),
+    };
+    logEvent(world, c.pos.roomName, C.EVENT_RESERVE_CONTROLLER, c.id, { amount: power });
+  } else if (it.kind === "attack_controller") {
+    const ctrl = world.structures[it.args.targetId];
+    if (!ctrl || ctrl.structureType !== "controller") return;
+    if (ctrl.safeMode && ctrl.safeMode > 0) return;
+    const power = calcActiveBodyparts(c, C.CLAIM) * C.CONTROLLER_CLAIM_DOWNGRADE;
+    if (ctrl.ownerId) {
+      ctrl.ticksToDowngrade = Math.max(0, (ctrl.ticksToDowngrade ?? 0) - power);
+      ctrl.upgradeBlocked = C.CONTROLLER_ATTACK_BLOCKED_UPGRADE;
+    } else if (ctrl.reservation) {
+      ctrl.reservation.ticksToEnd -= calcActiveBodyparts(c, C.CLAIM);
+      if (ctrl.reservation.ticksToEnd <= 0) ctrl.reservation = null;
+    }
+    logEvent(world, c.pos.roomName, C.EVENT_ATTACK_CONTROLLER, c.id, {});
+  } else if (it.kind === "generate_safe_mode") {
+    const ctrl = world.structures[it.args.targetId];
+    if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== c.ownerId) return;
+    if ((c.store.G ?? 0) >= 1000) {
+      removeStore(c.store, "G", 1000);
+      ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 0) + 1;
+    }
+  } else if (it.kind === "sign_controller") {
+    const ctrl = world.structures[it.args.targetId];
+    if (!ctrl || ctrl.structureType !== "controller") return;
+    ctrl.sign = {
+      username: world.factions[c.ownerId].username,
+      text: it.args.text,
+      time: world.time,
+      datetime: new Date(),
+    };
   }
 }
 
-function resolveLogistics(world: WorldState, idx: SpatialIndex, intents: IntentRecord[]): void {
+function resolveLogisticsIntent(world: WorldState, idx: SpatialIndex, it: IntentRecord): void {
   const findStoreTarget = (id: string) => {
     const c = world.creeps[id];
-    if (c) return { pos: c.pos, store: c.store, cap: c.storeCapacity as number | null };
+    if (c) return { kind: "creep" as const, ownerId: c.ownerId, spawning: c.spawning, pos: c.pos, store: c.store, cap: c.storeCapacity as number | null };
     const pc = world.powerCreeps[id];
-    if (pc && pc.pos) return { pos: pc.pos, store: pc.store, cap: pc.storeCapacity as number | null };
+    if (pc && pc.pos) return { kind: "pc" as const, ownerId: pc.ownerId, spawning: false, pos: pc.pos, store: pc.store, cap: pc.storeCapacity as number | null };
     const s = world.structures[id];
-    if (s) return { pos: s.pos, store: s.store, cap: s.storeCapacity as number | null };
+    if (s) return { kind: s.structureType, ownerId: s.ownerId, spawning: false, pos: s.pos, store: s.store, cap: s.storeCapacity as number | null };
     const t = world.tombstones[id];
-    if (t) return { pos: t.pos, store: t.store, cap: null };
+    if (t) return { kind: "tombstone" as const, ownerId: t.ownerId, spawning: false, pos: t.pos, store: t.store, cap: null };
     const ru = world.ruins[id];
-    if (ru) return { pos: ru.pos, store: ru.store, cap: null };
+    if (ru) return { kind: "ruin" as const, ownerId: ru.ownerId, spawning: false, pos: ru.pos, store: ru.store, cap: null };
     return null;
   };
 
-  for (let i = 0; i < intents.length; i++) {
-    const it = intents[i];
-    if (it.kind === "transfer" || it.kind === "pc_transfer") {
-      const src = findStoreTarget(it.actorId);
-      const dst = findStoreTarget(it.args.targetId);
-      if (!src || !dst || src.pos.roomName !== dst.pos.roomName || posRange(src.pos.x, src.pos.y, dst.pos.x, dst.pos.y) > 1) continue;
-      const res = it.args.resourceType;
-      const avail = src.store[res] ?? 0;
-      const free = dst.cap === null ? avail : Math.max(0, dst.cap - sumStore(dst.store));
-      const amt = Math.min(avail, free, it.args.amount ?? avail);
-      if (amt <= 0) continue;
-      removeStore(src.store, res, amt);
-      addStore(dst.store, res, amt);
-      logEvent(world, src.pos.roomName, C.EVENT_TRANSFER, it.actorId, { targetId: it.args.targetId, resourceType: res, amount: amt });
-    } else if (it.kind === "withdraw" || it.kind === "pc_withdraw") {
-      const dst = findStoreTarget(it.actorId);
-      const src = findStoreTarget(it.args.targetId);
-      if (!src || !dst || src.pos.roomName !== dst.pos.roomName || posRange(src.pos.x, src.pos.y, dst.pos.x, dst.pos.y) > 1) continue;
-      const res = it.args.resourceType;
-      const avail = src.store[res] ?? 0;
-      const free = dst.cap === null ? avail : Math.max(0, dst.cap - sumStore(dst.store));
-      const amt = Math.min(avail, free, it.args.amount ?? avail);
-      if (amt <= 0) continue;
-      removeStore(src.store, res, amt);
-      addStore(dst.store, res, amt);
-      logEvent(world, dst.pos.roomName, C.EVENT_TRANSFER, it.args.targetId, { targetId: it.actorId, resourceType: res, amount: amt });
-    } else if (it.kind === "pickup" || it.kind === "pc_pickup") {
-      const dst = findStoreTarget(it.actorId);
-      const r = world.resources[it.args.targetId];
-      if (!dst || !r || dst.pos.roomName !== r.pos.roomName || posRange(dst.pos.x, dst.pos.y, r.pos.x, r.pos.y) > 1) continue;
-      const free = dst.cap === null ? r.amount : Math.max(0, dst.cap - sumStore(dst.store));
-      const amt = Math.min(r.amount, free);
-      if (amt <= 0) continue;
-      r.amount -= amt;
-      addStore(dst.store, r.resourceType, amt);
-      if (r.amount <= 0) {
-        idx.removeResource(r);
-        delete world.resources[r.id];
-      }
-    } else if (it.kind === "drop" || it.kind === "pc_drop") {
-      const src = findStoreTarget(it.actorId);
-      if (!src) continue;
-      const taken = removeStore(src.store, it.args.resourceType, it.args.amount ?? (src.store[it.args.resourceType] ?? 0));
-      if (taken > 0) dropResource(world, idx, src.pos, it.args.resourceType, taken);
+  if (it.kind === "transfer" || it.kind === "pc_transfer") {
+    const src = findStoreTarget(it.actorId);
+    const dst = findStoreTarget(it.args.targetId);
+    if (!src || !dst || src.spawning || dst.spawning || src.ownerId !== it.factionId) return;
+    if (src.pos.roomName !== dst.pos.roomName || posRange(src.pos.x, src.pos.y, dst.pos.x, dst.pos.y) > 1) return;
+    const res = it.args.resourceType;
+    const avail = src.store[res] ?? 0;
+    const reqAmt = it.args.amount ?? avail;
+    if (reqAmt < 0 || avail < reqAmt) return;
+    const free = dst.cap === null ? avail : Math.max(0, dst.cap - sumStore(dst.store));
+    const amt = Math.min(avail, free, reqAmt);
+    if (amt <= 0) return;
+    removeStore(src.store, res, amt);
+    addStore(dst.store, res, amt);
+    logEvent(world, src.pos.roomName, C.EVENT_TRANSFER, it.actorId, { targetId: it.args.targetId, resourceType: res, amount: amt });
+  } else if (it.kind === "withdraw" || it.kind === "pc_withdraw") {
+    const dst = findStoreTarget(it.actorId);
+    const src = findStoreTarget(it.args.targetId);
+    if (!src || !dst || dst.spawning || dst.ownerId !== it.factionId) return;
+    if (src.pos.roomName !== dst.pos.roomName || posRange(src.pos.x, src.pos.y, dst.pos.x, dst.pos.y) > 1) return;
+    // Match @screeps/engine withdraw.js:18, 25, 32
+    const safeOwner = getRoomSafeModeOwner(idx, dst.pos.roomName);
+    if (safeOwner && safeOwner !== it.factionId) return;
+    if (src.kind === "nuker" || src.kind === "powerBank") return;
+    if (src.ownerId !== it.factionId) {
+      const ramp = idx.getRampartAt(src.pos.roomName, src.pos.x, src.pos.y);
+      if (ramp && ramp.ownerId !== it.factionId && !ramp.isPublic) return;
     }
+    const res = it.args.resourceType;
+    const avail = src.store[res] ?? 0;
+    const free = dst.cap === null ? avail : Math.max(0, dst.cap - sumStore(dst.store));
+    const amt = Math.min(avail, free, it.args.amount ?? avail);
+    if (amt <= 0) return;
+    removeStore(src.store, res, amt);
+    addStore(dst.store, res, amt);
+    logEvent(world, dst.pos.roomName, C.EVENT_TRANSFER, it.args.targetId, { targetId: it.actorId, resourceType: res, amount: amt });
+  } else if (it.kind === "pickup" || it.kind === "pc_pickup") {
+    const dst = findStoreTarget(it.actorId);
+    const r = world.resources[it.args.targetId];
+    if (!dst || dst.spawning || dst.ownerId !== it.factionId || !r) return;
+    if (dst.pos.roomName !== r.pos.roomName || posRange(dst.pos.x, dst.pos.y, r.pos.x, r.pos.y) > 1) return;
+    const free = dst.cap === null ? r.amount : Math.max(0, dst.cap - sumStore(dst.store));
+    const amt = Math.min(r.amount, free);
+    if (amt <= 0) return;
+    r.amount -= amt;
+    addStore(dst.store, r.resourceType, amt);
+    if (r.amount <= 0) {
+      idx.removeResource(r);
+      delete world.resources[r.id];
+    }
+  } else if (it.kind === "drop" || it.kind === "pc_drop") {
+    const src = findStoreTarget(it.actorId);
+    if (!src || src.spawning || src.ownerId !== it.factionId) return;
+    const res = it.args.resourceType;
+    const have = src.store[res] ?? 0;
+    const reqAmt = it.args.amount ?? have;
+    // Match @screeps/engine creeps/drop.js:13
+    if (reqAmt <= 0 || have < reqAmt) return;
+    const taken = removeStore(src.store, res, reqAmt);
+    if (taken > 0) dropResource(world, idx, src.pos, res, taken);
   }
 }
 
@@ -1559,7 +1811,6 @@ function findSpawnDropTile(
     const x = spawn.pos.x + delta[0];
     const y = spawn.pos.y + delta[1];
     if (x < 0 || x >= 50 || y < 0 || y >= 50) continue;
-    // M9: match @screeps/engine _born-creep.js:32 (movement.isTileBusy)
     if (busyDestKeys && busyDestKeys.has(`${spawn.pos.roomName}:${x}:${y}`)) continue;
     if (idx.hasNaturalObstacleAt(spawn.pos.roomName, x, y)) continue;
     const structs = idx.getStructuresAt(spawn.pos.roomName, x, y);
@@ -1567,285 +1818,278 @@ function findSpawnDropTile(
     let blocked = false;
     for (let i = 0; i < structs.length; i++) {
       const s = structs[i];
+      if (!world.structures[s.id]) continue;
       if (s.structureType === "road") hasRoad = true;
       else if (OBSTACLE_SET.has(s.structureType)) { blocked = true; break; }
     }
     if (blocked) continue;
-    // Match @screeps/engine _born-creep.js:18: ANY unwalkable construction site (own OR hostile) blocks spawn birth.
     const sites = idx.getSitesAt(spawn.pos.roomName, x, y);
-    if (sites.some((cs) => OBSTACLE_SET.has(cs.structureType))) continue;
-    const occ = idx.getOccupantAt(spawn.pos.roomName, x, y);
-    if (occ && !(safeModeOwner && occ.ownerId !== spawn.ownerId)) continue;
+    if (sites.some((cs) => world.constructionSites[cs.id] && OBSTACLE_SET.has(cs.structureType))) continue;
+    const creepsAt = idx.getCreepsAt(spawn.pos.roomName, x, y);
+    let occBlocked = false;
+    for (let i = 0; i < creepsAt.length; i++) {
+      const occ = creepsAt[i];
+      if (world.creeps[occ.id] && !(safeModeOwner && occ.ownerId !== spawn.ownerId)) {
+        occBlocked = true;
+        break;
+      }
+    }
+    if (!occBlocked) {
+      const pcsAt = idx.getPowerCreepsAt(spawn.pos.roomName, x, y);
+      for (let i = 0; i < pcsAt.length; i++) {
+        const occ = pcsAt[i];
+        if (world.powerCreeps[occ.id] && !(safeModeOwner && occ.ownerId !== spawn.ownerId)) {
+          occBlocked = true;
+          break;
+        }
+      }
+    }
+    if (occBlocked) continue;
     if ((room.terrain[y * 50 + x] & 1) !== 0 && !hasRoad) continue;
     return { x, y };
   }
   return null;
 }
 
-function resolveStructuresAndPowers(
+function resolveStructureOrPowerIntent(
   world: WorldState,
   idx: SpatialIndex,
-  intents: IntentRecord[],
-  busyDestKeys?: Set<string>,
+  it: IntentRecord,
+  newlySpawnedBySpawnIds: Set<string>,
 ): void {
-  for (let i = 0; i < intents.length; i++) {
-    const it = intents[i];
-    if (it.kind === "spawn_cancel") {
-      const sp = world.structures[it.actorId];
-      if (sp?.spawning && sp.ownerId === it.factionId) {
-        const name = sp.spawning.name;
-        const c = (idx.creepsByRoom.get(sp.pos.roomName) ?? []).find((cr) => cr.name === name && cr.ownerId === it.factionId && cr.spawning);
-        if (c) delete world.creeps[c.id];
-        sp.spawning = null;
-      }
-    } else if (it.kind === "spawn_set_directions") {
-      const sp = world.structures[it.actorId];
-      if (sp?.spawning && sp.ownerId === it.factionId) sp.spawning.directions = it.args.directions;
-    } else if (it.kind === "renew_creep") {
-      const sp = world.structures[it.actorId];
-      const c = world.creeps[it.args.targetId];
-      if (!sp || !c || sp.spawning || sp.ownerId !== it.factionId) continue;
-      if (c.body.some((p) => p.type === C.CLAIM)) continue;
-      const cost = Math.ceil(calcBodyCost(c.body.map((p) => p.type)) / 2.5 / c.body.length);
-      if ((sp.store.energy ?? 0) >= cost) {
-        removeStore(sp.store, "energy", cost);
-        c.ticksToLive = Math.min(C.CREEP_LIFE_TIME, c.ticksToLive + Math.floor(600 / c.body.length));
-      }
-    } else if (it.kind === "recycle_creep") {
-      const sp = world.structures[it.actorId];
-      const c = world.creeps[it.args.targetId];
-      if (!sp || !c || sp.ownerId !== it.factionId) continue;
-      const refund = Math.min(125, Math.floor(calcBodyCost(c.body.map((p) => p.type)) * (c.ticksToLive / C.CREEP_LIFE_TIME)));
-      dropResource(world, idx, sp.pos, "energy", refund);
-      for (const [res, amt] of Object.entries(c.store)) if (amt > 0) dropResource(world, idx, c.pos, res, amt);
-      delete world.creeps[c.id];
-    } else if (it.kind === "activate_safe_mode") {
-      // C7: Match @screeps/engine controllers/activateSafeMode.js + global single-room safe mode guard
-      const ctrl = world.structures[it.actorId];
-      if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== it.factionId) continue;
-      const lvl = ctrl.level ?? 0;
-      if (lvl <= 0 || (ctrl.safeModeAvailable ?? 0) <= 0) continue;
-      if ((ctrl.safeMode ?? 0) > 0 || (ctrl.safeModeCooldown ?? 0) > 0 || (ctrl.upgradeBlocked ?? 0) > 0) continue;
-      const threshold = (C.CONTROLLER_DOWNGRADE[lvl] ?? 0) / 2 - C.CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD;
-      if (ctrl.ticksToDowngrade !== undefined && ctrl.ticksToDowngrade < threshold) continue;
-      const factionHasActiveSafeMode = Object.values(world.structures).some(
-        (s) => s.structureType === "controller" && s.ownerId === it.factionId && (s.safeMode ?? 0) > 0,
-      );
-      if (factionHasActiveSafeMode) continue;
-      ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 1) - 1;
-      ctrl.safeMode = C.SAFE_MODE_DURATION;
-      ctrl.safeModeCooldown = C.SAFE_MODE_COOLDOWN;
-    } else if (it.kind === "unclaim_controller") {
-      const ctrl = world.structures[it.actorId];
-      if (ctrl && ctrl.structureType === "controller" && ctrl.ownerId === it.factionId) {
-        ctrl.ownerId = undefined; ctrl.level = 0; ctrl.progress = 0;
-      }
-    } else if (it.kind === "link_transfer") {
-      const src = world.structures[it.actorId];
-      const dst = world.structures[it.args.targetId];
-      if (!src || !dst || src.structureType !== "link" || dst.structureType !== "link" || src.ownerId !== it.factionId) continue;
-      if ((src.cooldown ?? 0) > 0) continue;
-      const free = Math.max(0, C.LINK_CAPACITY - (dst.store.energy ?? 0));
-      const sendAmt = Math.min(src.store.energy ?? 0, it.args.amount ?? 0, free);
-      if (sendAmt <= 0) continue;
-      removeStore(src.store, "energy", sendAmt);
-      addStore(dst.store, "energy", sendAmt - Math.ceil(sendAmt * C.LINK_LOSS_RATIO));
-      src.cooldown = C.LINK_COOLDOWN * posRange(src.pos.x, src.pos.y, dst.pos.x, dst.pos.y);
-    } else if (it.kind === "lab_reaction") {
-      const outLab = world.structures[it.actorId];
-      const lab1 = world.structures[it.args.lab1Id];
-      const lab2 = world.structures[it.args.lab2Id];
-      if (!outLab || !lab1 || !lab2 || outLab.ownerId !== it.factionId || (outLab.cooldown ?? 0) > 0) continue;
-      const m1 = Object.keys(lab1.store).find((k) => k !== "energy" && lab1.store[k] > 0);
-      const m2 = Object.keys(lab2.store).find((k) => k !== "energy" && lab2.store[k] > 0);
-      if (!m1 || !m2) continue;
-      const prod = C.REACTIONS[m1]?.[m2];
-      if (!prod) continue;
-      const amt = Math.min(5, lab1.store[m1], lab2.store[m2], C.LAB_MINERAL_CAPACITY - (outLab.store[prod] ?? 0));
-      if (amt <= 0) continue;
-      removeStore(lab1.store, m1, amt); removeStore(lab2.store, m2, amt);
-      addStore(outLab.store, prod, amt);
-      outLab.mineralType = prod;
-      outLab.cooldown = C.REACTION_TIME[prod] ?? 5;
-    } else if (it.kind === "lab_boost") {
-      const lab = world.structures[it.actorId];
-      const creep = world.creeps[it.args.creepId];
-      if (!lab || !creep || lab.ownerId !== it.factionId || !lab.mineralType) continue;
-      const comp = lab.mineralType;
-      let boosted = 0;
-      for (const part of creep.body) {
-        if (it.args.bodyPartsCount && boosted >= it.args.bodyPartsCount) break;
-        if (part.boost || !C.BOOSTS[part.type]?.[comp]) continue;
-        if ((lab.store[comp] ?? 0) < C.LAB_BOOST_MINERAL || (lab.store.energy ?? 0) < C.LAB_BOOST_ENERGY) break;
-        removeStore(lab.store, comp, C.LAB_BOOST_MINERAL);
-        removeStore(lab.store, "energy", C.LAB_BOOST_ENERGY);
-        part.boost = comp;
-        boosted++;
-        const f = world.factions[it.factionId];
-        if (f) { f.ledger.boostMineralCost += C.LAB_BOOST_MINERAL; f.ledger.boostEnergyCost += C.LAB_BOOST_ENERGY; }
-      }
-      creep.storeCapacity = calcCreepCarryCapacity(creep.body);
-    } else if (it.kind === "factory_produce") {
-      const fac = world.structures[it.actorId];
-      if (!fac || fac.structureType !== "factory" || fac.ownerId !== it.factionId || (fac.cooldown ?? 0) > 0) continue;
-      const recipe = C.COMMODITIES[it.args.resourceType];
-      if (!recipe) continue;
-      if (recipe.level && recipe.level > 0 && (fac.level ?? 0) !== recipe.level) continue;
-      let ok = true;
-      for (const [comp, amt] of Object.entries(recipe.components)) {
-        if ((fac.store[comp] ?? 0) < (amt as number)) { ok = false; break; }
-      }
-      if (!ok) continue;
-      for (const [comp, amt] of Object.entries(recipe.components)) removeStore(fac.store, comp, amt as number);
-      addStore(fac.store, it.args.resourceType, recipe.amount);
-      fac.cooldown = recipe.cooldown;
-    } else if (it.kind === "terminal_send") {
-      const term = world.structures[it.actorId];
-      if (!term || term.structureType !== "terminal" || term.ownerId !== it.factionId || (term.cooldown ?? 0) > 0) continue;
-      const dstTerm = (idx.structuresByRoom.get(it.args.destination) ?? []).find((s) => s.structureType === "terminal");
-      if (!dstTerm) continue;
-      const dist = getRoomLinearDistance(term.pos.roomName, it.args.destination);
-      const fee = Math.ceil(it.args.amount * (1 - Math.exp(-dist / 30)));
-      const needEnergy = it.args.resourceType === "energy" ? it.args.amount + fee : fee;
-      if ((term.store.energy ?? 0) < needEnergy || (term.store[it.args.resourceType] ?? 0) < it.args.amount) continue;
-      removeStore(term.store, "energy", fee);
-      removeStore(term.store, it.args.resourceType, it.args.amount);
-      addStore(dstTerm.store, it.args.resourceType, it.args.amount);
-      term.cooldown = C.TERMINAL_COOLDOWN;
-      world.factions[it.factionId].ledger.terminalFeeSpent += fee;
-    } else if (it.kind === "observe_room") {
+  if (it.kind === "spawn_creep") {
+    const sp = world.structures[it.actorId];
+    if (!sp || sp.structureType !== "spawn" || sp.ownerId !== it.factionId || sp.spawning) return;
+    const body: string[] = it.args.body;
+    const cost = calcBodyCost(body);
+    const roomStructs = idx.structuresByRoom.get(sp.pos.roomName) ?? [];
+    const pool = roomStructs.filter(
+      (s) => world.structures[s.id] && s.ownerId === it.factionId && (s.structureType === "spawn" || s.structureType === "extension"),
+    );
+    let avail = 0;
+    for (const s of pool) avail += s.store.energy ?? 0;
+    if (avail < cost) return;
+    let rem = cost;
+    for (const s of pool) {
+      if (rem <= 0) break;
+      rem -= removeStore(s.store, "energy", rem);
+    }
+    const opLvl = getEffectLevel(sp.effects, C.PWR_OPERATE_SPAWN);
+    const speedMult = opLvl > 0 ? C.POWER_INFO[C.PWR_OPERATE_SPAWN].effect?.[opLvl - 1] ?? 1 : 1;
+    const needTime = Math.max(1, Math.round(body.length * C.CREEP_SPAWN_TIME * speedMult));
+    sp.spawning = { name: it.args.name, needTime, remainingTime: needTime, directions: it.args.directions, body, ownerId: it.factionId, cost };
+    const f = world.factions[it.factionId];
+    if (f) { f.ledger.bodyEnergyCost += cost; f.ledger.creepsSpawned++; }
+    const newborn = spawnCreepRecord(world, { name: it.args.name, ownerId: it.factionId, pos: { ...sp.pos }, body, spawning: true });
+    newlySpawnedBySpawnIds.add(newborn.id);
+  } else if (it.kind === "spawn_cancel") {
+    const sp = world.structures[it.actorId];
+    if (sp?.spawning && sp.ownerId === it.factionId) {
+      const name = sp.spawning.name;
+      const c = (idx.creepsByRoom.get(sp.pos.roomName) ?? []).find((cr) => cr.name === name && cr.ownerId === it.factionId && cr.spawning);
+      if (c) { idx.removeCreep(c); delete world.creeps[c.id]; }
+      sp.spawning = null;
+    }
+  } else if (it.kind === "spawn_set_directions") {
+    const sp = world.structures[it.actorId];
+    if (sp?.spawning && sp.ownerId === it.factionId) sp.spawning.directions = it.args.directions;
+  } else if (it.kind === "renew_creep") {
+    const sp = world.structures[it.actorId];
+    const c = world.creeps[it.args.targetId];
+    if (!sp || !c || sp.spawning || sp.ownerId !== it.factionId) return;
+    if (c.body.some((p) => p.type === C.CLAIM)) return;
+    const cost = Math.ceil(calcBodyCost(c.body.map((p) => p.type)) / 2.5 / c.body.length);
+    if ((sp.store.energy ?? 0) >= cost) {
+      removeStore(sp.store, "energy", cost);
+      c.ticksToLive = Math.min(C.CREEP_LIFE_TIME, c.ticksToLive + Math.floor(600 / c.body.length));
+    }
+  } else if (it.kind === "recycle_creep") {
+    const sp = world.structures[it.actorId];
+    const c = world.creeps[it.args.targetId];
+    if (!sp || !c || sp.ownerId !== it.factionId) return;
+    const refund = Math.min(125, Math.floor(calcBodyCost(c.body.map((p) => p.type)) * (c.ticksToLive / C.CREEP_LIFE_TIME)));
+    dropResource(world, idx, sp.pos, "energy", refund);
+    for (const [res, amt] of Object.entries(c.store)) if (amt > 0) dropResource(world, idx, c.pos, res, amt);
+    idx.removeCreep(c);
+    delete world.creeps[c.id];
+  } else if (it.kind === "activate_safe_mode") {
+    const ctrl = world.structures[it.actorId];
+    if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== it.factionId) return;
+    const lvl = ctrl.level ?? 0;
+    if (lvl <= 0 || (ctrl.safeModeAvailable ?? 0) <= 0) return;
+    if ((ctrl.safeMode ?? 0) > 0 || (ctrl.safeModeCooldown ?? 0) > 0 || (ctrl.upgradeBlocked ?? 0) > 0) return;
+    const threshold = (C.CONTROLLER_DOWNGRADE[lvl] ?? 0) / 2 - C.CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD;
+    if (ctrl.ticksToDowngrade !== undefined && ctrl.ticksToDowngrade < threshold) return;
+    const factionHasActiveSafeMode = Object.values(world.structures).some(
+      (s) => s.structureType === "controller" && s.ownerId === it.factionId && (s.safeMode ?? 0) > 0,
+    );
+    if (factionHasActiveSafeMode) return;
+    ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 1) - 1;
+    ctrl.safeMode = C.SAFE_MODE_DURATION;
+    ctrl.safeModeCooldown = C.SAFE_MODE_COOLDOWN;
+  } else if (it.kind === "unclaim_controller") {
+    const ctrl = world.structures[it.actorId];
+    if (ctrl && ctrl.structureType === "controller" && ctrl.ownerId === it.factionId) {
+      ctrl.ownerId = undefined; ctrl.level = 0; ctrl.progress = 0;
+    }
+  } else if (it.kind === "link_transfer") {
+    const src = world.structures[it.actorId];
+    const dst = world.structures[it.args.targetId];
+    if (!src || !dst || src.structureType !== "link" || dst.structureType !== "link" || src.ownerId !== it.factionId) return;
+    if ((src.cooldown ?? 0) > 0) return;
+    const free = Math.max(0, C.LINK_CAPACITY - (dst.store.energy ?? 0));
+    const sendAmt = Math.min(src.store.energy ?? 0, it.args.amount ?? 0, free);
+    if (sendAmt <= 0) return;
+    removeStore(src.store, "energy", sendAmt);
+    addStore(dst.store, "energy", sendAmt - Math.ceil(sendAmt * C.LINK_LOSS_RATIO));
+    src.cooldown = C.LINK_COOLDOWN * posRange(src.pos.x, src.pos.y, dst.pos.x, dst.pos.y);
+  } else if (it.kind === "lab_reaction") {
+    const outLab = world.structures[it.actorId];
+    const lab1 = world.structures[it.args.lab1Id];
+    const lab2 = world.structures[it.args.lab2Id];
+    if (!outLab || !lab1 || !lab2 || outLab.ownerId !== it.factionId || (outLab.cooldown ?? 0) > 0) return;
+    const m1 = Object.keys(lab1.store).find((k) => k !== "energy" && lab1.store[k] > 0);
+    const m2 = Object.keys(lab2.store).find((k) => k !== "energy" && lab2.store[k] > 0);
+    if (!m1 || !m2) return;
+    const prod = C.REACTIONS[m1]?.[m2];
+    if (!prod) return;
+    const amt = Math.min(5, lab1.store[m1], lab2.store[m2], C.LAB_MINERAL_CAPACITY - (outLab.store[prod] ?? 0));
+    if (amt <= 0) return;
+    removeStore(lab1.store, m1, amt); removeStore(lab2.store, m2, amt);
+    addStore(outLab.store, prod, amt);
+    outLab.mineralType = prod;
+    outLab.cooldown = C.REACTION_TIME[prod] ?? 5;
+  } else if (it.kind === "lab_boost") {
+    const lab = world.structures[it.actorId];
+    const creep = world.creeps[it.args.creepId];
+    if (!lab || !creep || lab.ownerId !== it.factionId || !lab.mineralType) return;
+    const comp = lab.mineralType;
+    let boosted = 0;
+    for (const part of creep.body) {
+      if (it.args.bodyPartsCount && boosted >= it.args.bodyPartsCount) break;
+      if (part.boost || !C.BOOSTS[part.type]?.[comp]) continue;
+      if ((lab.store[comp] ?? 0) < C.LAB_BOOST_MINERAL || (lab.store.energy ?? 0) < C.LAB_BOOST_ENERGY) break;
+      removeStore(lab.store, comp, C.LAB_BOOST_MINERAL);
+      removeStore(lab.store, "energy", C.LAB_BOOST_ENERGY);
+      part.boost = comp;
+      boosted++;
       const f = world.factions[it.factionId];
-      if (f && world.rooms[it.args.roomName]) f.observedRoomsNextTick.add(it.args.roomName);
-    } else if (it.kind === "process_power") {
-      const ps = world.structures[it.actorId];
-      if (!ps || ps.structureType !== "powerSpawn" || ps.ownerId !== it.factionId) continue;
-      if ((ps.store.power ?? 0) >= 1 && (ps.store.energy ?? 0) >= C.POWER_SPAWN_ENERGY_RATIO) {
-        removeStore(ps.store, "power", 1);
-        removeStore(ps.store, "energy", C.POWER_SPAWN_ENERGY_RATIO);
-        const f = world.factions[it.factionId];
-        f.ledger.powerProcessed += 1;
-        f.gpl.progress += 1;
-      }
-    } else if (it.kind === "market_deal") {
-      const order = world.marketOrders[it.args.orderId];
-      if (!order || !order.active) continue;
-      const amt = Math.min(it.args.amount ?? 0, order.remainingAmount);
-      if (amt <= 0) continue;
-      const faction = world.factions[it.factionId];
-      const term = (idx.structuresByRoom.get(it.args.yourRoomName) ?? []).find(
-        (s) => s.structureType === "terminal" && s.ownerId === it.factionId,
-      );
-      if (!term || !faction) continue;
-      const costCredits = amt * order.price;
-      if (order.type === "sell") {
-        if (faction.credits < costCredits) continue;
-        faction.credits -= costCredits;
-        addStore(term.store, order.resourceType, amt);
-        order.remainingAmount -= amt;
-      } else {
-        if ((term.store[order.resourceType] ?? 0) < amt) continue;
-        removeStore(term.store, order.resourceType, amt);
-        faction.credits += costCredits;
-        order.remainingAmount -= amt;
-      }
-      if (order.remainingAmount <= 0) order.active = false;
-    } else if (it.kind === "pc_use_power") {
-      const pc = world.powerCreeps[it.actorId];
-      if (!pc || !pc.pos || pc.ownerId !== it.factionId) continue;
-      const pState = pc.powers[it.args.power];
-      if (!pState || pState.cooldown > 0) continue;
-      const info = C.POWER_INFO[it.args.power];
-      if (!info) continue;
-      const opsNeed = Array.isArray(info.ops) ? info.ops[pState.level - 1] ?? info.ops[0] : (info.ops ?? 0);
-      if ((pc.store.ops ?? 0) < opsNeed) continue;
-      removeStore(pc.store, "ops", opsNeed);
-      pState.cooldown = info.cooldown ?? 0;
-      const target = it.args.targetId ? world.structures[it.args.targetId] : undefined;
-      if (target) {
-        target.effects.push({
-          effect: it.args.power,
-          level: pState.level,
-          ticksRemaining: info.duration ?? 1000,
-        });
-      }
-    } else if (it.kind === "invader_core_reserve") {
-      // N4: Match @screeps/engine invader-core/reserveController.js
-      const core = world.structures[it.actorId];
-      const ctrl = world.structures[it.args.targetId];
-      if (!core || core.structureType !== "invaderCore" || !ctrl || ctrl.structureType !== "controller") continue;
-      if (ctrl.ownerId || (ctrl.reservation && ctrl.reservation.ownerId !== "Invader")) continue;
-      const effect = C.INVADER_CORE_CONTROLLER_POWER * C.CONTROLLER_RESERVE;
-      const baseEnd = ctrl.reservation ? ctrl.reservation.ticksToEnd : 1;
-      if (baseEnd + effect > C.CONTROLLER_RESERVE_MAX + 1) continue;
-      ctrl.reservation = {
-        ownerId: "Invader",
-        username: "Invader",
-        ticksToEnd: baseEnd + effect,
-      };
-      logEvent(world, ctrl.pos.roomName, C.EVENT_RESERVE_CONTROLLER, core.id, { amount: effect });
-    } else if (it.kind === "invader_core_attack_controller") {
-      const core = world.structures[it.actorId];
-      const ctrl = world.structures[it.args.targetId];
-      if (!core || core.structureType !== "invaderCore" || !ctrl || ctrl.structureType !== "controller") continue;
-      if (ctrl.reservation) {
-        ctrl.reservation.ticksToEnd -= C.INVADER_CORE_CONTROLLER_POWER;
-        if (ctrl.reservation.ticksToEnd <= 0) ctrl.reservation = null;
-      }
-      logEvent(world, ctrl.pos.roomName, C.EVENT_ATTACK_CONTROLLER, core.id, {});
-    } else if (it.kind === "launch_nuke") {
-      const nuker = world.structures[it.actorId];
-      if (!nuker || nuker.structureType !== "nuker" || nuker.ownerId !== it.factionId || (nuker.cooldown ?? 0) > 0) continue;
-      if ((nuker.store.energy ?? 0) < C.NUKER_ENERGY_CAPACITY || (nuker.store.G ?? 0) < C.NUKER_GHODIUM_CAPACITY) continue;
-      removeStore(nuker.store, "energy", C.NUKER_ENERGY_CAPACITY);
-      removeStore(nuker.store, "G", C.NUKER_GHODIUM_CAPACITY);
-      nuker.cooldown = C.NUKER_COOLDOWN;
-      const id = world.ids.nextId();
-      world.nukes[id] = { id, pos: { ...it.args.pos }, launchRoomName: nuker.pos.roomName, ownerId: it.factionId, timeToLand: world.config.nukeLandTime ?? C.NUKE_LAND_TIME };
+      if (f) { f.ledger.boostMineralCost += C.LAB_BOOST_MINERAL; f.ledger.boostEnergyCost += C.LAB_BOOST_ENERGY; }
     }
-  }
-
-  // Spawn countdowns, busy tick counter & passive <300 energy regen
-  for (const sp of Object.values(world.structures)) {
-    if (sp.structureType !== "spawn") continue;
-    if (sp.spawning) {
-      const f = sp.ownerId ? world.factions[sp.ownerId] : undefined;
-      if (f) f.ledger.spawnBusyTicks++;
-      if (sp.spawning.remainingTime > 0) sp.spawning.remainingTime -= 1;
-      if (sp.spawning.remainingTime <= 0) {
-        const drop = findSpawnDropTile(world, idx, sp, sp.spawning.directions, busyDestKeys);
-        if (drop) {
-          const c = (idx.creepsByRoom.get(sp.pos.roomName) ?? []).find(
-            (cr) => cr.name === sp.spawning!.name && cr.ownerId === sp.spawning!.ownerId && cr.spawning,
-          );
-          if (c) { c.spawning = false; c.pos = { x: drop.x, y: drop.y, roomName: sp.pos.roomName }; }
-          sp.spawning = null;
-        } else {
-          // M9: keep remainingTime = 1 so spawn retries next tick (spawns/tick.js:24)
-          sp.spawning.remainingTime = 1;
-        }
-      }
+    creep.storeCapacity = calcCreepCarryCapacity(creep.body);
+  } else if (it.kind === "factory_produce") {
+    const fac = world.structures[it.actorId];
+    if (!fac || fac.structureType !== "factory" || fac.ownerId !== it.factionId || (fac.cooldown ?? 0) > 0) return;
+    const recipe = C.COMMODITIES[it.args.resourceType];
+    if (!recipe) return;
+    if (recipe.level && recipe.level > 0 && (fac.level ?? 0) !== recipe.level) return;
+    for (const [comp, amt] of Object.entries(recipe.components)) {
+      if ((fac.store[comp] ?? 0) < (amt as number)) return;
     }
-    if (sp.ownerId) {
-      let roomAvail = 0;
-      const roomStructs = idx.structuresByRoom.get(sp.pos.roomName) ?? [];
-      for (const s of roomStructs) {
-        if (s.ownerId === sp.ownerId && (s.structureType === "spawn" || s.structureType === "extension")) {
-          roomAvail += s.store.energy ?? 0;
-        }
-      }
-      if (roomAvail < C.SPAWN_ENERGY_CAPACITY && (sp.store.energy ?? 0) < C.SPAWN_ENERGY_CAPACITY) {
-        addStore(sp.store, "energy", 1);
-      }
+    for (const [comp, amt] of Object.entries(recipe.components)) removeStore(fac.store, comp, amt as number);
+    addStore(fac.store, it.args.resourceType, recipe.amount);
+    fac.cooldown = recipe.cooldown;
+  } else if (it.kind === "terminal_send") {
+    const term = world.structures[it.actorId];
+    if (!term || term.structureType !== "terminal" || term.ownerId !== it.factionId || (term.cooldown ?? 0) > 0) return;
+    const dstTerm = (idx.structuresByRoom.get(it.args.destination) ?? []).find((s) => s.structureType === "terminal");
+    if (!dstTerm) return;
+    const dist = getRoomLinearDistance(term.pos.roomName, it.args.destination);
+    const fee = Math.ceil(it.args.amount * (1 - Math.exp(-dist / 30)));
+    const needEnergy = it.args.resourceType === "energy" ? it.args.amount + fee : fee;
+    if ((term.store.energy ?? 0) < needEnergy || (term.store[it.args.resourceType] ?? 0) < it.args.amount) return;
+    removeStore(term.store, "energy", fee);
+    removeStore(term.store, it.args.resourceType, it.args.amount);
+    addStore(dstTerm.store, it.args.resourceType, it.args.amount);
+    term.cooldown = C.TERMINAL_COOLDOWN;
+    world.factions[it.factionId].ledger.terminalFeeSpent += fee;
+  } else if (it.kind === "observe_room") {
+    const f = world.factions[it.factionId];
+    if (f && world.rooms[it.args.roomName]) f.observedRoomsNextTick.add(it.args.roomName);
+  } else if (it.kind === "process_power") {
+    const ps = world.structures[it.actorId];
+    if (!ps || ps.structureType !== "powerSpawn" || ps.ownerId !== it.factionId) return;
+    if ((ps.store.power ?? 0) >= 1 && (ps.store.energy ?? 0) >= C.POWER_SPAWN_ENERGY_RATIO) {
+      removeStore(ps.store, "power", 1);
+      removeStore(ps.store, "energy", C.POWER_SPAWN_ENERGY_RATIO);
+      const f = world.factions[it.factionId];
+      f.ledger.powerProcessed += 1;
+      f.gpl.progress += 1;
     }
-  }
-
-  // Nuke countdowns
-  for (const [id, nuke] of Object.entries(world.nukes)) {
-    nuke.timeToLand -= 1;
-    if (nuke.timeToLand <= 0) {
-      resolveNukeImpact(world, idx, nuke.pos);
-      delete world.nukes[id];
+  } else if (it.kind === "market_deal") {
+    const order = world.marketOrders[it.args.orderId];
+    if (!order || !order.active) return;
+    const amt = Math.min(it.args.amount ?? 0, order.remainingAmount);
+    if (amt <= 0) return;
+    const faction = world.factions[it.factionId];
+    const term = (idx.structuresByRoom.get(it.args.yourRoomName) ?? []).find(
+      (s) => s.structureType === "terminal" && s.ownerId === it.factionId,
+    );
+    if (!term || !faction) return;
+    const costCredits = amt * order.price;
+    if (order.type === "sell") {
+      if (faction.credits < costCredits) return;
+      faction.credits -= costCredits;
+      addStore(term.store, order.resourceType, amt);
+      order.remainingAmount -= amt;
+    } else {
+      if ((term.store[order.resourceType] ?? 0) < amt) return;
+      removeStore(term.store, order.resourceType, amt);
+      faction.credits += costCredits;
+      order.remainingAmount -= amt;
     }
+    if (order.remainingAmount <= 0) order.active = false;
+  } else if (it.kind === "pc_use_power") {
+    const pc = world.powerCreeps[it.actorId];
+    if (!pc || !pc.pos || pc.ownerId !== it.factionId) return;
+    const pState = pc.powers[it.args.power];
+    if (!pState || pState.cooldown > 0) return;
+    const info = C.POWER_INFO[it.args.power];
+    if (!info) return;
+    const opsNeed = Array.isArray(info.ops) ? info.ops[pState.level - 1] ?? info.ops[0] : (info.ops ?? 0);
+    if ((pc.store.ops ?? 0) < opsNeed) return;
+    removeStore(pc.store, "ops", opsNeed);
+    pState.cooldown = info.cooldown ?? 0;
+    const target = it.args.targetId ? world.structures[it.args.targetId] : undefined;
+    if (target) {
+      target.effects.push({
+        effect: it.args.power,
+        level: pState.level,
+        ticksRemaining: info.duration ?? 1000,
+      });
+    }
+  } else if (it.kind === "invader_core_reserve") {
+    const core = world.structures[it.actorId];
+    const ctrl = world.structures[it.args.targetId];
+    if (!core || core.structureType !== "invaderCore" || !ctrl || ctrl.structureType !== "controller") return;
+    if (ctrl.ownerId || (ctrl.reservation && ctrl.reservation.ownerId !== "Invader")) return;
+    const effect = C.INVADER_CORE_CONTROLLER_POWER * C.CONTROLLER_RESERVE;
+    const baseEnd = ctrl.reservation ? ctrl.reservation.ticksToEnd : 1;
+    if (baseEnd + effect > C.CONTROLLER_RESERVE_MAX + 1) return;
+    ctrl.reservation = {
+      ownerId: "Invader",
+      username: "Invader",
+      ticksToEnd: baseEnd + effect,
+    };
+    logEvent(world, ctrl.pos.roomName, C.EVENT_RESERVE_CONTROLLER, core.id, { amount: effect });
+  } else if (it.kind === "invader_core_attack_controller") {
+    const core = world.structures[it.actorId];
+    const ctrl = world.structures[it.args.targetId];
+    if (!core || core.structureType !== "invaderCore" || !ctrl || ctrl.structureType !== "controller") return;
+    if (ctrl.reservation) {
+      ctrl.reservation.ticksToEnd -= C.INVADER_CORE_CONTROLLER_POWER;
+      if (ctrl.reservation.ticksToEnd <= 0) ctrl.reservation = null;
+    }
+    logEvent(world, ctrl.pos.roomName, C.EVENT_ATTACK_CONTROLLER, core.id, {});
+  } else if (it.kind === "launch_nuke") {
+    const nuker = world.structures[it.actorId];
+    if (!nuker || nuker.structureType !== "nuker" || nuker.ownerId !== it.factionId || (nuker.cooldown ?? 0) > 0) return;
+    if ((nuker.store.energy ?? 0) < C.NUKER_ENERGY_CAPACITY || (nuker.store.G ?? 0) < C.NUKER_GHODIUM_CAPACITY) return;
+    removeStore(nuker.store, "energy", C.NUKER_ENERGY_CAPACITY);
+    removeStore(nuker.store, "G", C.NUKER_GHODIUM_CAPACITY);
+    nuker.cooldown = C.NUKER_COOLDOWN;
+    const id = world.ids.nextId();
+    world.nukes[id] = { id, pos: { ...it.args.pos }, launchRoomName: nuker.pos.roomName, ownerId: it.factionId, timeToLand: world.config.nukeLandTime ?? C.NUKE_LAND_TIME };
   }
 }
 
@@ -1868,5 +2112,7 @@ function resolveNukeImpact(world: WorldState, idx: SpatialIndex, pos: { x: numbe
       if (s.hits <= 0) destroyStructure(world, idx, s);
     }
   }
-  for (const c of idx.creepsByRoom.get(pos.roomName) ?? []) killCreep(world, c);
+  for (const c of (idx.creepsByRoom.get(pos.roomName) ?? []).slice()) {
+    if (world.creeps[c.id]) killCreep(world, idx, c, 0);
+  }
 }
