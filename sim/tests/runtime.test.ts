@@ -80,6 +80,7 @@ describe("dual-mode bot runtime", () => {
               assert.equal(r.error, undefined, r.error);
               resolveTick(world);
             }
+            drv.flushMemory(world);
             return JSON.parse(world.factions["blue"].rawMemory);
           } finally {
             drv.dispose?.();
@@ -119,6 +120,8 @@ describe("dual-mode bot runtime", () => {
           assert.equal(red.runTick(world).error, undefined);
           resolveTick(world);
         }
+        blue.flushMemory(world);
+        red.flushMemory(world);
         assert.equal(JSON.parse(world.factions["blue"].rawMemory).ticks, 20);
         assert.equal(JSON.parse(world.factions["red"].rawMemory).stats.ticks, 20);
       },

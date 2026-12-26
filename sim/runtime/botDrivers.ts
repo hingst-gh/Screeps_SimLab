@@ -55,6 +55,7 @@ export interface BotDriver {
   readonly kind: "fast" | "vm" | "scripted";
   runTick(world: WorldState): TickRunResult;
   resetGlobal?(world: WorldState): void;
+  flushMemory?(world?: WorldState): string;
   inspectGlobal?(expr: string): any;
   dispose?(): void;
 }
@@ -298,6 +299,7 @@ export class FastRealmDriver implements BotDriver {
   private globalResetTicks: Set<number>;
   private cachedMemory: Record<string, any> | null = null;
   private cachedMemoryRaw = "";
+  private memoryDirty = false;
 
   constructor(opts: {
     factionId: string;
@@ -404,7 +406,20 @@ export class FastRealmDriver implements BotDriver {
     this.loopFn = mod.exports.loop;
   }
 
+  flushMemory(world: WorldState = this.worldRef): string {
+    const faction = world.factions[this.factionId];
+    if (!faction) return "";
+    if (!this.memoryDirty || this.cachedMemory === null) return faction.rawMemory ?? "";
+    const saved = saveMemoryEndOfTick(world, this.factionId, true, () => this.cachedMemory ?? {});
+    if (saved !== null) {
+      this.cachedMemoryRaw = saved;
+      this.memoryDirty = false;
+    }
+    return faction.rawMemory ?? "";
+  }
+
   resetGlobal(world: WorldState): void {
+    this.flushMemory(world);
     this.worldRef = world;
     this.evaluateBundle();
   }
@@ -419,12 +434,13 @@ export class FastRealmDriver implements BotDriver {
     const visibleRooms = computeFactionVision(world, this.factionId);
     const start = performance.now();
     const rawMem = faction.rawMemory ?? "";
-    if (this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
+    if (!this.memoryDirty && this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
       this.cachedMemory = null;
     }
     const ctx = this.realm.buildTickContext({
       cachedMemory: this.cachedMemory,
-      rawMemoryBytes: rawMem.length,
+      rawMemoryBytes: this.memoryDirty ? faction.ledger.memoryBytesLast : rawMem.length,
+      onRawMemoryGet: () => this.flushMemory(world),
       visibleRooms,
       tickStartMs: start,
       getNowMs: () => performance.now(),
@@ -466,14 +482,20 @@ export class FastRealmDriver implements BotDriver {
     }
     const jsCpuMs = Math.max(0, performance.now() - start);
     const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
-    const finalMemObj = overrideMem !== undefined ? overrideMem : (memAccessed ? ctx.getMemory() : null);
-    const saved = saveMemoryEndOfTick(world, this.factionId, memAccessed, () => finalMemObj ?? {});
-    if (saved !== null && finalMemObj !== null) {
-      this.cachedMemory = finalMemObj;
-      this.cachedMemoryRaw = saved;
-    } else if (faction.rawMemorySetThisTick) {
+    if (faction.rawMemorySetThisTick) {
       this.cachedMemory = null;
       this.cachedMemoryRaw = "";
+      this.memoryDirty = false;
+      faction.ledger.memoryBytesLast = faction.rawMemory.length;
+    } else if (memAccessed) {
+      const finalMemObj = overrideMem !== undefined ? overrideMem : ctx.getMemory();
+      this.cachedMemory = finalMemObj;
+      this.memoryDirty = true;
+      // Lazy serialization: only stringify periodically (for timeseries/byte accounting),
+      // on RawMemory.get(), on global reset, or on dispose().
+      if (world.time % 25 === 0) {
+        this.flushMemory(world);
+      }
     }
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
     const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
@@ -486,6 +508,7 @@ export class FastRealmDriver implements BotDriver {
   }
 
   dispose(): void {
+    this.flushMemory(this.worldRef);
     Math.random = this.origMathRandom;
     const g = globalThis as Record<string, any>;
     for (const [key, prev] of this.savedGlobals.entries()) {
@@ -517,6 +540,7 @@ export class VmSandboxDriver implements BotDriver {
   private globalResetTicks: Set<number>;
   private cachedMemory: Record<string, any> | null = null;
   private cachedMemoryRaw = "";
+  private memoryDirty = false;
 
   constructor(opts: {
     factionId: string;
@@ -613,7 +637,20 @@ export class VmSandboxDriver implements BotDriver {
     this.sandbox.__sim_loop = mainMod.exports.loop;
   }
 
+  flushMemory(world: WorldState = this.worldRef): string {
+    const faction = world.factions[this.factionId];
+    if (!faction) return "";
+    if (!this.memoryDirty || this.cachedMemory === null) return faction.rawMemory ?? "";
+    const saved = saveMemoryEndOfTick(world, this.factionId, true, () => this.cachedMemory ?? {});
+    if (saved !== null) {
+      this.cachedMemoryRaw = saved;
+      this.memoryDirty = false;
+    }
+    return faction.rawMemory ?? "";
+  }
+
   resetGlobal(world: WorldState): void {
+    this.flushMemory(world);
     this.worldRef = world;
     this.evaluateBundle();
   }
@@ -627,12 +664,13 @@ export class VmSandboxDriver implements BotDriver {
     const visibleRooms = computeFactionVision(world, this.factionId);
     const start = performance.now();
     const rawMem = faction.rawMemory ?? "";
-    if (this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
+    if (!this.memoryDirty && this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
       this.cachedMemory = null;
     }
     const ctx = this.realm.buildTickContext({
       cachedMemory: this.cachedMemory,
-      rawMemoryBytes: rawMem.length,
+      rawMemoryBytes: this.memoryDirty ? faction.ledger.memoryBytesLast : rawMem.length,
+      onRawMemoryGet: () => this.flushMemory(world),
       visibleRooms,
       tickStartMs: start,
       getNowMs: () => performance.now(),
@@ -672,14 +710,18 @@ export class VmSandboxDriver implements BotDriver {
     }
     const jsCpuMs = Math.max(0, performance.now() - start);
     const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
-    const finalMemObj = overrideMem !== undefined ? overrideMem : (memAccessed ? ctx.getMemory() : null);
-    const saved = saveMemoryEndOfTick(world, this.factionId, memAccessed, () => finalMemObj ?? {});
-    if (saved !== null && finalMemObj !== null) {
-      this.cachedMemory = finalMemObj;
-      this.cachedMemoryRaw = saved;
-    } else if (faction.rawMemorySetThisTick) {
+    if (faction.rawMemorySetThisTick) {
       this.cachedMemory = null;
       this.cachedMemoryRaw = "";
+      this.memoryDirty = false;
+      faction.ledger.memoryBytesLast = faction.rawMemory.length;
+    } else if (memAccessed) {
+      const finalMemObj = overrideMem !== undefined ? overrideMem : ctx.getMemory();
+      this.cachedMemory = finalMemObj;
+      this.memoryDirty = true;
+      if (world.time % 25 === 0) {
+        this.flushMemory(world);
+      }
     }
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
     const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
@@ -688,6 +730,10 @@ export class VmSandboxDriver implements BotDriver {
 
   inspectGlobal(expr: string): any {
     return vm.runInContext(expr, this.sandbox, { timeout: 500 });
+  }
+
+  dispose(): void {
+    this.flushMemory(this.worldRef);
   }
 }
 

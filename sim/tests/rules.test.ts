@@ -129,9 +129,105 @@ describe("rules matrix — 3.1 Combat", () => {
     assert.equal(world.creeps[r.id], undefined, "Overkill 600 vs 200+12 must kill creep");
   });
 
-  it("C5: rangedMassAttack structure splash parity", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("C6: full boost multiplier audit across all part/action types", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("C7: safe mode upgradeBlocked & global guards", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("C5: rangedMassAttack structure splash hits hostile owned structures and skips rampart-covered ones", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1"]);
+    const ra = spawnCreepRecord(world, { name: "ra", ownerId: "blue", pos: { x: 10, y: 10, roomName: "W1N1" }, body: ["ranged_attack", "move"] });
+    world.structures["ext_exposed"] = {
+      id: "ext_exposed", structureType: "extension", ownerId: "red",
+      pos: { x: 12, y: 10, roomName: "W1N1" }, hits: 1000, hitsMax: 1000, store: {}, storeCapacity: 50, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["ext_covered"] = {
+      id: "ext_covered", structureType: "extension", ownerId: "red",
+      pos: { x: 11, y: 10, roomName: "W1N1" }, hits: 1000, hitsMax: 1000, store: {}, storeCapacity: 50, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["ramp_cov"] = {
+      id: "ramp_cov", structureType: "rampart", ownerId: "red", isPublic: false,
+      pos: { x: 11, y: 10, roomName: "W1N1" }, hits: 1000, hitsMax: 300000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["wall_unowned"] = {
+      id: "wall_unowned", structureType: "constructedWall",
+      pos: { x: 10, y: 11, roomName: "W1N1" }, hits: 1000, hitsMax: 300000000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    const bc = ctx(blueRealm, "blue");
+    assert.equal(bc.Game.creeps.ra.rangedMassAttack(), C.OK);
+    resolveTick(world);
+    assert.equal(world.structures["ext_exposed"].hits, 996); // range 2 = 10 * 0.4 = 4
+    assert.equal(world.structures["ext_covered"].hits, 1000); // shielded by rampart
+    assert.equal(world.structures["ramp_cov"].hits, 990); // range 1 = 10
+    assert.equal(world.structures["wall_unowned"].hits, 1000); // unowned wall untouched
+    void ra;
+  });
+
+  it("C6: boosts apply exact Screeps multipliers across build, repair, upgrade, combat, and tough", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1"]);
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 2,
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    world.constructionSites["site1"] = {
+      id: "site1", ownerId: "blue", pos: { x: 15, y: 10, roomName: "W1N1" }, structureType: "road", progress: 0, progressTotal: 300,
+    };
+    world.structures["rd1"] = {
+      id: "rd1", structureType: "road", pos: { x: 20, y: 10, roomName: "W1N1" }, hits: 100, hitsMax: 5000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    const upg = spawnCreepRecord(world, { name: "upg", ownerId: "blue", pos: { x: 11, y: 10, roomName: "W1N1" }, body: ["work", "carry"], boosts: { work: "XGH2O" } });
+    upg.store.energy = 10;
+    const bld = spawnCreepRecord(world, { name: "bld", ownerId: "blue", pos: { x: 14, y: 10, roomName: "W1N1" }, body: ["work", "carry"], boosts: { work: "XLH2O" } });
+    bld.store.energy = 10;
+    const rep = spawnCreepRecord(world, { name: "rep", ownerId: "blue", pos: { x: 19, y: 10, roomName: "W1N1" }, body: ["work", "carry"], boosts: { work: "XLH2O" } });
+    rep.store.energy = 10;
+    const tank = spawnCreepRecord(world, { name: "tank", ownerId: "red", pos: { x: 25, y: 10, roomName: "W1N1" }, body: ["tough", "move"], boosts: { tough: "XGHO2" } });
+    const atk = spawnCreepRecord(world, { name: "atk", ownerId: "blue", pos: { x: 24, y: 10, roomName: "W1N1" }, body: ["attack", "move"], boosts: { attack: "XUH2O" } });
+    const bc = ctx(blueRealm, "blue");
+    bc.Game.creeps.upg.upgradeController(bc.Game.getObjectById("ctrl"));
+    bc.Game.creeps.bld.build(bc.Game.getObjectById("site1"));
+    bc.Game.creeps.rep.repair(bc.Game.getObjectById("rd1"));
+    bc.Game.creeps.atk.attack(bc.Game.getObjectById(tank.id));
+    resolveTick(world);
+    assert.equal(upg.store.energy, 9); // spent 1 energy
+    assert.equal(world.structures["ctrl"].progress, 2); // XGH2O = 2x
+    assert.equal(bld.store.energy, 5); // spent 5 energy
+    assert.equal(world.constructionSites["site1"].progress, 10); // XLH2O = 2x -> 10 progress
+    assert.equal(rep.store.energy, 9); // spent 1 energy
+    assert.equal(world.structures["rd1"].hits, 300); // XLH2O = 2x -> +200 hits
+    // XUH2O: 4 * 30 = 120 raw; XGHO2 (0.3x): damageReduce = 120 * 0.7 = 84 -> 36 hits lost
+    assert.equal(tank.hits, 164);
+    void atk;
+  });
+
+  it("C7: safe mode enforces upgradeBlocked, global single-room guard, and blocks hostile heal", () => {
+    const { world, blueRealm, redRealm, ctx } = setup(["W1N1", "W0N1"]);
+    world.structures["c1"] = {
+      id: "c1", structureType: "controller", ownerId: "blue", level: 2,
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      safeModeAvailable: 1, upgradeBlocked: 50, ticksToDowngrade: 10000,
+    };
+    world.structures["c2"] = {
+      id: "c2", structureType: "controller", ownerId: "blue", level: 2,
+      pos: { x: 10, y: 10, roomName: "W0N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      safeModeAvailable: 1, ticksToDowngrade: 10000,
+    };
+    const bc1 = ctx(blueRealm, "blue");
+    bc1.Game.getObjectById("c1").activateSafeMode();
+    resolveTick(world);
+    assert.equal(world.structures["c1"].safeMode ?? 0, 0, "upgradeBlocked must prevent safe mode");
+
+    // Clear upgradeBlocked on c1; activate both c1 & c2 -> only c1 succeeds (global single-room guard)
+    world.structures["c1"].upgradeBlocked = 0;
+    const bc2 = ctx(blueRealm, "blue");
+    bc2.Game.getObjectById("c1").activateSafeMode();
+    bc2.Game.getObjectById("c2").activateSafeMode();
+    resolveTick(world);
+    assert.ok((world.structures["c1"].safeMode ?? 0) > 0);
+    assert.equal(world.structures["c2"].safeMode ?? 0, 0);
+
+    // Hostile heal blocked inside active safeMode room
+    const injured = spawnCreepRecord(world, { name: "inj", ownerId: "red", pos: { x: 15, y: 15, roomName: "W1N1" }, body: ["heal", "move"] });
+    injured.hits = 100;
+    ctx(redRealm, "red").Game.creeps.inj.heal(ctx(redRealm, "red").Game.creeps.inj);
+    resolveTick(world);
+    assert.equal(injured.hits, 100);
+  });
   it("C8: nuke splash/rampart overflow/safe mode cancel", { todo: "Phase 2 (Should/Later)" }, () => {});
 });
 
@@ -239,8 +335,47 @@ describe("rules matrix — 3.2 Movement and room borders", () => {
     assert.equal(c3.pos.x, 11);
   });
 
-  it("M8: cross-border pull chain parity", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("M9: spawn stomp / blocked birth ring", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("M8: pull transfers fatigue to puller and pulls 0-MOVE creep across a room border", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1", "W0N1"]);
+    const puller = spawnCreepRecord(world, { name: "puller", ownerId: "blue", pos: { x: 48, y: 25, roomName: "W1N1" }, body: ["move", "move"] });
+    const sled = spawnCreepRecord(world, { name: "sled", ownerId: "blue", pos: { x: 47, y: 25, roomName: "W1N1" }, body: ["work", "work"] });
+    const bc1 = ctx(blueRealm, "blue");
+    assert.equal(bc1.Game.creeps.puller.pull(bc1.Game.creeps.sled), C.OK);
+    assert.equal(bc1.Game.creeps.puller.move(C.RIGHT), C.OK);
+    assert.equal(bc1.Game.creeps.sled.move(bc1.Game.creeps.puller), C.OK);
+    resolveTick(world);
+    // Puller stepped 48 -> 49 -> W0N1:0,25; sled pulled 47 -> 48; sled's fatigue (4) transferred to puller and decayed by 4 MOVE = 0
+    assert.deepEqual(puller.pos, { x: 0, y: 25, roomName: "W0N1" });
+    assert.deepEqual(sled.pos, { x: 48, y: 25, roomName: "W1N1" });
+    assert.equal(sled.fatigue, 0);
+  });
+
+  it("M9: spawn waits when birth ring is completely blocked and retries next tick", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1"]);
+    world.structures["sp1"] = {
+      id: "sp1", structureType: "spawn", ownerId: "blue", name: "Spawn1",
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 5000, hitsMax: 5000, store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+    };
+    // Block all 8 surrounding tiles with walls
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        if (dx === 0 && dy === 0) continue;
+        world.rooms["W1N1"].terrain[(10 + dy) * 50 + (10 + dx)] = 1;
+      }
+    }
+    const bc = ctx(blueRealm, "blue");
+    assert.equal(bc.Game.spawns.Spawn1.spawnCreep(["move"], "blocked1"), C.OK);
+    for (let i = 0; i < 4; i++) resolveTick(world);
+    assert.ok(world.structures["sp1"].spawning, "Spawn must stay spawning while ring is blocked");
+    assert.equal(world.structures["sp1"].spawning!.remainingTime, 1);
+    // Unblock (11,10) -> creep born next tick
+    world.rooms["W1N1"].terrain[10 * 50 + 11] = 0;
+    resolveTick(world);
+    assert.equal(world.structures["sp1"].spawning, null);
+    const newborn = Object.values(world.creeps).find((c) => c.name === "blocked1");
+    assert.equal(newborn?.spawning, false);
+    assert.deepEqual(newborn?.pos, { x: 11, y: 10, roomName: "W1N1" });
+  });
 });
 
 describe("rules matrix — 3.3 PathFinder", () => {
@@ -330,7 +465,24 @@ describe("rules matrix — 3.5 Spawning, controllers, creeps' lives", () => {
 
   it("L4: controller downgrade 90% progress retention & attackController", { todo: "Phase 2 (Should/Later)" }, () => {});
   it("L5: hostile reservation reduction & GCL claim check", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("L6: full mutually exclusive action priority matrix", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("L6: mutually exclusive action priority matrix matches creeps/intents.js", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1"]);
+    const c = spawnCreepRecord(world, { name: "multi", ownerId: "blue", pos: { x: 10, y: 10, roomName: "W1N1" }, body: ["work", "attack", "ranged_attack", "heal", "carry"] });
+    c.store.energy = 10;
+    const foe = spawnCreepRecord(world, { name: "foe", ownerId: "red", pos: { x: 11, y: 10, roomName: "W1N1" }, body: ["move"] });
+    world.structures["rd"] = {
+      id: "rd", structureType: "road", pos: { x: 11, y: 11, roomName: "W1N1" }, hits: 1000, hitsMax: 5000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    const bc = ctx(blueRealm, "blue");
+    const mc = bc.Game.creeps.multi;
+    // repair overrides build, attack, harvest, rangedAttack, rangedMassAttack; heal overrides rangedHeal
+    mc.attack(bc.Game.getObjectById(foe.id));
+    mc.rangedAttack(bc.Game.getObjectById(foe.id));
+    mc.repair(bc.Game.getObjectById("rd"));
+    resolveTick(world);
+    assert.equal(foe.hits, 100, "repair must override attack and rangedAttack");
+    assert.equal(world.structures["rd"].hits, 1100);
+  });
 });
 
 describe("rules matrix — 3.6 Invaders, Source Keepers, strongholds", () => {
@@ -411,6 +563,7 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
             assert.equal(r.error, undefined, r.error);
             resolveTick(world);
           }
+          drv.flushMemory(world);
           const mem = JSON.parse(world.factions["blue"].rawMemory);
           assert.equal(mem.totalTicks, 5);
           assert.equal(mem.lastCounter, 2); // reset at tick 4 -> ticked 4, 5

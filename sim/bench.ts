@@ -16,7 +16,7 @@ const DEFAULT_BOT_CANDIDATE = "C:\\dev\\screeps-colony-ref\\dist\\main.js";
 
 function parseArgs(argv: string[]) {
   let botPath = existsSync(DEFAULT_BOT_CANDIDATE) ? DEFAULT_BOT_CANDIDATE : "";
-  let botTicks = 1000;
+  let botTicks = 4000;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--bot" && argv[i + 1]) botPath = resolve(argv[++i]);
     if (argv[i] === "--ticks" && argv[i + 1]) botTicks = Number(argv[++i]);

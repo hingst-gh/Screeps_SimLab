@@ -9,12 +9,7 @@ export interface ExcludedRule {
 }
 
 export const EXCLUDED_RULES: readonly ExcludedRule[] = [
-  { id: "C5", phase: "Should", reason: "rangedMassAttack structure splash parity deferred to Phase 2" },
-  { id: "C6", phase: "Should", reason: "full boost multiplier audit across all part/action types deferred to Phase 2" },
-  { id: "C7", phase: "Should", reason: "safe mode upgradeBlocked/global-account guards deferred to Phase 2" },
   { id: "C8", phase: "Should", reason: "nuke splash/rampart overflow/safe mode cancel deferred to Phase 2" },
-  { id: "M8", phase: "Should", reason: "cross-border pull chain parity deferred to Phase 2" },
-  { id: "M9", phase: "Should", reason: "spawn stomp / blocked birth ring deferred to Phase 2" },
   { id: "S1", phase: "Should", reason: "rampart initial decay tick timing deferred to Phase 2" },
   { id: "S2", phase: "Should", reason: "shutting a rampart (setPublic(false)) always protects that tick (movement.js checkObstacleAtXY); only opening (setPublic(true)) depends on intents.users key order (creeps/move.js:40)" },
   { id: "S3", phase: "Should", reason: "road/container decay timers deferred to Phase 2" },
@@ -27,7 +22,6 @@ export const EXCLUDED_RULES: readonly ExcludedRule[] = [
   { id: "L2", phase: "Should", reason: "claimer 600t TTL & non-renewable check deferred to Phase 2" },
   { id: "L4", phase: "Should", reason: "controller downgrade 90% progress retention & attackController deferred" },
   { id: "L5", phase: "Should", reason: "hostile reservation reduction & GCL claim check deferred to Phase 2" },
-  { id: "L6", phase: "Should", reason: "full mutually exclusive action priority matrix deferred to Phase 2" },
   { id: "N1", phase: "Should", reason: "Source Keeper exact pretick AI parity deferred to Phase 2" },
   { id: "N2", phase: "Should", reason: "Keeper lair timer starting on first damage deferred to Phase 2" },
   { id: "N3", phase: "Should", reason: "Invader raid generation (backend-local cronjobs.js) deferred to Phase 2" },

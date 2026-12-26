@@ -177,6 +177,20 @@ export class SpatialIndex {
     tl.push(r);
   }
 
+  removeResource(r: ResourceState): void {
+    const tk = tileKey(r.pos.roomName, r.pos.x, r.pos.y);
+    const tl = this.resourcesByTile.get(tk);
+    if (tl) {
+      const i = tl.indexOf(r);
+      if (i >= 0) tl.splice(i, 1);
+    }
+    const rl = this.resourcesByRoom.get(r.pos.roomName);
+    if (rl) {
+      const i = rl.indexOf(r);
+      if (i >= 0) rl.splice(i, 1);
+    }
+  }
+
   getStructuresAt(roomName: string, x: number, y: number): StructureState[] {
     return this.structuresByTile.get(tileKey(roomName, x, y)) ?? [];
   }

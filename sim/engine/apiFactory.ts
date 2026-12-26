@@ -35,6 +35,7 @@ export interface ScreepsRealm {
     memory?: Record<string, any>;
     cachedMemory?: Record<string, any> | null;
     rawMemoryBytes?: number;
+    onRawMemoryGet?: () => string;
     visibleRooms: Set<string>;
     tickStartMs: number;
     getNowMs: () => number;
@@ -2144,6 +2145,7 @@ export function createScreepsRealm(params: {
     memory?: Record<string, any>;
     cachedMemory?: Record<string, any> | null;
     rawMemoryBytes?: number;
+    onRawMemoryGet?: () => string;
     visibleRooms: Set<string>;
     tickStartMs: number;
     getNowMs: () => number;
@@ -2400,6 +2402,7 @@ export function createScreepsRealm(params: {
       foreignSegment: null,
       interShardSegment: faction.interShardSegment,
       get() {
+        if (opts.onRawMemoryGet) return opts.onRawMemoryGet();
         return faction.rawMemory;
       },
       set(val: string) {

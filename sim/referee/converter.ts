@@ -529,8 +529,12 @@ export function applyRefereeObjectsToWorld(
     if (s.pos.roomName === roomName) prevSourceEnergy.set(s.id, s.energy);
   }
   const prevCreepIds = new Set<string>();
+  const prevExitedOnTick = new Map<string, number | undefined>();
   for (const c of Object.values(world.creeps)) {
-    if (c.pos.roomName === roomName) prevCreepIds.add(c.id);
+    if (c.pos.roomName === roomName) {
+      prevCreepIds.add(c.id);
+      prevExitedOnTick.set(c.id, c.exitedOnTick);
+    }
   }
   const ctrlOwner = Object.values(world.structures).find(
     (s) => s.pos.roomName === roomName && s.structureType === "controller",
@@ -574,6 +578,7 @@ export function applyRefereeObjectsToWorld(
         storeCapacity: o.storeCapacity ?? calcCreepCarryCapacity(body),
         ticksToLive: Math.max(0, ageTime - world.time),
         spawning: Boolean(o.spawning),
+        exitedOnTick: prevExitedOnTick.get(id),
         notifyWhenAttacked: true,
         effects: [],
       };
