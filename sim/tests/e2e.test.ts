@@ -105,4 +105,80 @@ describe("end-to-end Sim Lab", () => {
       await live.close();
     }
   });
+
+  it("matches fast and reference engines across 500 ticks (spawn, harvest, transfer, upgrade, build, cross border)", async () => {
+    const botCode = `
+      exports.loop = function() {
+        var sp = Game.spawns[Object.keys(Game.spawns)[0]];
+        if (!sp) return;
+        var home = sp.room;
+        if (!Memory.sitePlaced) {
+          home.createConstructionSite(sp.pos.x + 2, sp.pos.y, "road");
+          Memory.sitePlaced = true;
+        }
+        var creeps = Object.keys(Game.creeps);
+        if (!sp.spawning && creeps.length < 3) {
+          if (creeps.length === 0) sp.spawnCreep(["work", "carry", "move"], "worker1");
+          else if (creeps.length === 1) sp.spawnCreep(["work", "carry", "move"], "builder1");
+          else sp.spawnCreep(["move"], "scout1");
+        }
+        var w = Game.creeps.worker1;
+        if (w && !w.spawning) {
+          if (w.store.getUsedCapacity("energy") === 0) Memory.wMode = "harvest";
+          if (w.store.getFreeCapacity("energy") === 0) Memory.wMode = "deliver";
+          if (Memory.wMode === "harvest") {
+            var src = w.room.find(FIND_SOURCES)[0];
+            if (src && w.harvest(src) === ERR_NOT_IN_RANGE) w.moveTo(src);
+          } else {
+            if (sp.store.getFreeCapacity("energy") > 0) {
+              if (w.transfer(sp, "energy") === ERR_NOT_IN_RANGE) w.moveTo(sp);
+            } else if (w.upgradeController(home.controller) === ERR_NOT_IN_RANGE) {
+              w.moveTo(home.controller);
+            }
+          }
+        }
+        var b = Game.creeps.builder1;
+        if (b && !b.spawning) {
+          if (b.store.getUsedCapacity("energy") === 0) Memory.bMode = "harvest";
+          if (b.store.getFreeCapacity("energy") === 0) Memory.bMode = "work";
+          if (Memory.bMode === "harvest") {
+            var src2 = b.room.find(FIND_SOURCES)[0];
+            if (src2 && b.harvest(src2) === ERR_NOT_IN_RANGE) b.moveTo(src2);
+          } else {
+            var site = home.find(FIND_MY_CONSTRUCTION_SITES)[0];
+            if (site) {
+              if (b.build(site) === ERR_NOT_IN_RANGE) b.moveTo(site);
+            } else if (b.upgradeController(home.controller) === ERR_NOT_IN_RANGE) {
+              b.moveTo(home.controller);
+            }
+          }
+        }
+        var sc = Game.creeps.scout1;
+        if (sc && !sc.spawning && !Memory.crossed) {
+          if (sc.room.name !== "W6N5") {
+            sc.moveTo(new RoomPosition(25, 25, "W6N5"));
+          } else {
+            sc.moveTo(new RoomPosition(25, 25, "W6N5"));
+            if (sc.pos.x <= 40) Memory.crossed = true;
+          }
+        }
+      };
+    `;
+    await withTempBot(botCode, async (botPath) => {
+      const baseSpec = buildSuite("economy", { botPath, limit: 1, maxTicks: 500, seed: 700, mode: "fast" })[0];
+      const fastRes = await runMatch({ ...baseSpec, engineMode: "fast" });
+      const refRes = await runMatch({ ...baseSpec, engineMode: "reference" });
+
+      assert.equal(fastRes.botErrors.length, 0, JSON.stringify(fastRes.botErrors));
+      assert.equal(refRes.botErrors.length, 0, JSON.stringify(refRes.botErrors));
+      assert.equal(refRes.rclReached, fastRes.rclReached, `RCL mismatch: ref=${refRes.rclReached} vs fast=${fastRes.rclReached}`);
+      assert.ok(fastRes.blueEnergyHarvested > 200, `Expected meaningful harvest, got ${fastRes.blueEnergyHarvested}`);
+      const energyRatio = Math.abs(refRes.blueEnergyHarvested - fastRes.blueEnergyHarvested) / fastRes.blueEnergyHarvested;
+      assert.ok(
+        energyRatio <= 0.05,
+        `Harvested energy drift ${(energyRatio * 100).toFixed(2)}% > 5%: ref=${refRes.blueEnergyHarvested}, fast=${fastRes.blueEnergyHarvested}`,
+      );
+      assert.equal(refRes.rclProgress, fastRes.rclProgress, `RCL progress mismatch: ref=${refRes.rclProgress} vs fast=${fastRes.rclProgress}`);
+    });
+  });
 });

@@ -33,6 +33,8 @@ export interface ScreepsRealm {
   globals: Record<string, any>;
   buildTickContext: (opts: {
     memory?: Record<string, any>;
+    cachedMemory?: Record<string, any> | null;
+    rawMemoryBytes?: number;
     visibleRooms: Set<string>;
     tickStartMs: number;
     getNowMs: () => number;
@@ -110,6 +112,8 @@ export function createScreepsRealm(params: {
 
   let currentMemory: Record<string, any> | null = null;
   let memoryAccessedThisTick = false;
+  let cachedMemoryRef: Record<string, any> | null = null;
+  let currentRawMemoryBytes = 0;
   let currentGame: any = null;
   let currentVisibleRooms = new Set<string>();
   let currentTickStartMs = 0;
@@ -119,6 +123,8 @@ export function createScreepsRealm(params: {
   let modelCpuThisTick = 0;
   let tickLimitExceeded = false;
   const tickIdx = new SpatialIndex();
+  const describeExitsCache = new Map<string, Record<string, string> | null>();
+  const exitTilesCache = new Map<string, Array<{ x: number; y: number }>>();
 
   // Dynamic object cache rebuilt each tick so identity matches within a tick.
   let wrappedObjects = new Map<string, any>();
@@ -127,14 +133,18 @@ export function createScreepsRealm(params: {
   let intentCpuThisTick = 0;
 
   const ensureMemory = (): Record<string, any> => {
-    if (!memoryAccessedThisTick) {
-      memoryAccessedThisTick = true;
-      const world = getWorld();
-      const faction = world.factions[factionId];
-      if (currentMemory === null) {
-        const raw = faction?.rawMemory ?? "";
+    if (memoryAccessedThisTick && currentMemory !== null) return currentMemory;
+    memoryAccessedThisTick = true;
+    const bytes = currentRawMemoryBytes;
+    if (bytes > 0) {
+      chargeModelCpu(bytes * CPU_MODEL_COSTS.memoryParsePerByte);
+    }
+    if (currentMemory === null) {
+      if (cachedMemoryRef !== null) {
+        currentMemory = cachedMemoryRef;
+      } else {
+        const raw = getWorld().factions[factionId]?.rawMemory ?? "";
         if (raw.length > 0) {
-          chargeModelCpu(raw.length * CPU_MODEL_COSTS.memoryParsePerByte);
           try {
             currentMemory = JSON.parse(raw);
           } catch {
@@ -147,6 +157,15 @@ export function createScreepsRealm(params: {
     }
     if (currentMemory === null) currentMemory = {};
     return currentMemory;
+  };
+
+  const markNaturalObstacles = (rn: string, m: any): void => {
+    const srcs = tickIdx.sourcesByRoom.get(rn);
+    if (srcs) for (let i = 0; i < srcs.length; i++) m.set(srcs[i].pos.x, srcs[i].pos.y, 255);
+    const mins = tickIdx.mineralsByRoom.get(rn);
+    if (mins) for (let i = 0; i < mins.length; i++) m.set(mins[i].pos.x, mins[i].pos.y, 255);
+    const deps = tickIdx.depositsByRoom.get(rn);
+    if (deps) for (let i = 0; i < deps.length; i++) m.set(deps[i].pos.x, deps[i].pos.y, 255);
   };
 
   const chargeModelCpu = (cost: number): void => {
@@ -1286,7 +1305,10 @@ export function createScreepsRealm(params: {
                 m.set(s.pos.x, s.pos.y, 255);
               }
             }
+            // B.4: natural obstacles (sources, minerals, deposits) are never walkable
+            markNaturalObstacles(rn, m);
             // P5: own non-walkable construction sites block movement
+            markNaturalObstacles(rn, m);
             const sites = tickIdx.sitesByRoom.get(rn) ?? [];
             for (let i = 0; i < sites.length; i++) {
               const cs = sites[i];
@@ -1749,7 +1771,13 @@ export function createScreepsRealm(params: {
         type === C.FIND_EXIT_BOTTOM ||
         type === C.FIND_EXIT_LEFT
       ) {
-        return getExitTiles(world, this.name, type).map((t) => new RoomPosition(t.x, t.y, this.name));
+        const ck = `${this.name}:${type}`;
+        let tiles = exitTilesCache.get(ck);
+        if (!tiles) {
+          tiles = getExitTiles(world, this.name, type);
+          exitTilesCache.set(ck, tiles);
+        }
+        return tiles.map((t) => new RoomPosition(t.x, t.y, this.name));
       }
       switch (type) {
         case C.FIND_CREEPS:
@@ -1935,6 +1963,7 @@ export function createScreepsRealm(params: {
                 m.set(s.pos.x, s.pos.y, 255);
               }
             }
+            markNaturalObstacles(rn, m);
             const sites = tickIdx.sitesByRoom.get(rn) ?? [];
             for (let i = 0; i < sites.length; i++) {
               const cs = sites[i];
@@ -2113,6 +2142,8 @@ export function createScreepsRealm(params: {
 
   function buildTickContext(opts: {
     memory?: Record<string, any>;
+    cachedMemory?: Record<string, any> | null;
+    rawMemoryBytes?: number;
     visibleRooms: Set<string>;
     tickStartMs: number;
     getNowMs: () => number;
@@ -2122,6 +2153,8 @@ export function createScreepsRealm(params: {
     const faction = world.factions[factionId];
     tickIdx.rebuild(world);
     currentMemory = opts.memory ?? null;
+    cachedMemoryRef = opts.cachedMemory ?? null;
+    currentRawMemoryBytes = opts.rawMemoryBytes ?? (faction?.rawMemory?.length ?? 0);
     memoryAccessedThisTick = opts.memory !== undefined;
     currentVisibleRooms = opts.visibleRooms;
     currentTickStartMs = opts.tickStartMs;
@@ -2144,31 +2177,33 @@ export function createScreepsRealm(params: {
       roomsObj[rn] = room;
     }
 
-    // 2. Wrap structures (controller first so extension capacity reads RCL cleanly)
+    // 2. Wrap structures via SpatialIndex (O(visible) instead of scanning entire world)
     const structuresObj: Record<string, Structure> = {};
     const spawnsObj: Record<string, StructureSpawn> = {};
-    const roomStructures = Object.values(world.structures).filter((s) => currentVisibleRooms.has(s.pos.roomName));
-    for (const s of roomStructures) {
-      if (s.structureType !== "controller") continue;
-      const room = wrappedRooms.get(s.pos.roomName);
-      const w = wrapStructure(s, room) as StructureController;
-      wrappedObjects.set(s.id, w);
-      structuresObj[s.id] = w;
-      if (room) room.controller = w;
-    }
-    for (const s of roomStructures) {
-      if (s.structureType === "controller") continue;
-      const room = wrappedRooms.get(s.pos.roomName);
-      const w = wrapStructure(s, room);
-      wrappedObjects.set(s.id, w);
-      if (s.ownerId === factionId) structuresObj[s.id] = w;
-      if (room && s.structureType === "storage") room.storage = w as StructureStorage;
-      if (room && s.structureType === "terminal") room.terminal = w as StructureTerminal;
-      if (s.structureType === "spawn" && s.ownerId === factionId) {
-        spawnsObj[(w as StructureSpawn).name] = w as StructureSpawn;
-      }
-    }
     for (const [rn, room] of wrappedRooms.entries()) {
+      const structs = tickIdx.structuresByRoom.get(rn);
+      if (!structs) continue;
+      // Controller first so extension capacity reads RCL cleanly
+      for (let i = 0; i < structs.length; i++) {
+        const s = structs[i];
+        if (s.structureType !== "controller") continue;
+        const w = wrapStructure(s, room) as StructureController;
+        wrappedObjects.set(s.id, w);
+        structuresObj[s.id] = w;
+        room.controller = w;
+      }
+      for (let i = 0; i < structs.length; i++) {
+        const s = structs[i];
+        if (s.structureType === "controller") continue;
+        const w = wrapStructure(s, room);
+        wrappedObjects.set(s.id, w);
+        if (s.ownerId === factionId) structuresObj[s.id] = w;
+        if (s.structureType === "storage") room.storage = w as StructureStorage;
+        if (s.structureType === "terminal") room.terminal = w as StructureTerminal;
+        if (s.structureType === "spawn" && s.ownerId === factionId) {
+          spawnsObj[(w as StructureSpawn).name] = w as StructureSpawn;
+        }
+      }
       const stats = getRoomEnergyStats(world, rn, room.controller?.my ? factionId : undefined);
       room.energyAvailable = stats.energyAvailable;
       room.energyCapacityAvailable = stats.energyCapacityAvailable;
@@ -2285,12 +2320,18 @@ export function createScreepsRealm(params: {
     // 6. Game.map
     const map = {
       describeExits(roomName: string) {
+        if (describeExitsCache.has(roomName)) {
+          const cached = describeExitsCache.get(roomName)!;
+          return cached ? { ...cached } : null;
+        }
         const exits: Record<string, string> = {};
         for (const dir of [1, 3, 5, 7]) {
           const adj = getAdjacentRoomName(roomName, dir);
           if (adj && world.rooms[adj]) exits[String(dir)] = adj;
         }
-        return Object.keys(exits).length > 0 ? exits : null;
+        const res = Object.keys(exits).length > 0 ? exits : null;
+        describeExitsCache.set(roomName, res);
+        return res ? { ...res } : null;
       },
       findExit(fromRoom: string | Room, toRoom: string | Room) {
         const a = typeof fromRoom === "string" ? fromRoom : fromRoom.name;

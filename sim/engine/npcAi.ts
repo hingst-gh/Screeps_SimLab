@@ -194,7 +194,7 @@ function runInvaderCreep(
   }
 }
 
-export function tickEnvironmentAndNpcs(world: WorldState): void {
+export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?: Set<string>): void {
   // 1. Source Keepers lair respawns
   if (world.config.enableKeepers) {
     for (const s of Object.values(world.structures)) {
@@ -289,6 +289,7 @@ export function tickEnvironmentAndNpcs(world: WorldState): void {
   // 4. Decay (resources, tombstones, ruins, roads, containers, ramparts, powerBanks, portals)
   if (world.config.enableDecay) {
     for (const [id, r] of Object.entries(world.resources)) {
+      if (skipResourceDecayIds?.has(id)) continue;
       const decay = Math.ceil(r.amount / C.ENERGY_DECAY);
       r.amount -= decay;
       if (r.amount <= 0) delete world.resources[id];

@@ -1,15 +1,28 @@
-// sim/bench.ts — Phase 1 benchmark measuring all Section 0.1 / 0.3 rows.
-// Usage: npm run sim:bench
+// sim/bench.ts — Benchmark printing all Table 0.1 rows from the Sim Lab brief.
+// Usage: npm run sim:bench -- [--bot <path/to/dist/main.js>] [--ticks 1000]
 
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { createFactionState, createWorldState, ensureRoom, spawnCreepRecord } from "./engine/worldState.ts";
 import { resolveTick } from "./engine/tickResolver.ts";
-import { createScreepsRealm } from "./engine/apiFactory.ts";
 import { runRefereeTickForRoom, applyRefereeObjectsToWorld } from "./referee/converter.ts";
 import { isUsingPathfinderFallback } from "./engine/pathfinder.ts";
 import { formatExclusionsNotice } from "./referee/exclusions.ts";
 import { runMatch } from "./runner/matchRunner.ts";
 import { buildSuite } from "./scenarios/suites.ts";
+
+const DEFAULT_BOT_CANDIDATE = "C:\\dev\\screeps-colony-ref\\dist\\main.js";
+
+function parseArgs(argv: string[]) {
+  let botPath = existsSync(DEFAULT_BOT_CANDIDATE) ? DEFAULT_BOT_CANDIDATE : "";
+  let botTicks = 1000;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--bot" && argv[i + 1]) botPath = resolve(argv[++i]);
+    if (argv[i] === "--ticks" && argv[i + 1]) botTicks = Number(argv[++i]);
+  }
+  return { botPath, botTicks };
+}
 
 function buildRcl8World(seed = 1) {
   const world = createWorldState(seed, { enableInvaders: false, enableKeepers: false, enableDecay: false });
@@ -40,7 +53,7 @@ function buildRcl8World(seed = 1) {
   return world;
 }
 
-async function benchEmpty(ticks: number): Promise<number> {
+async function benchEmptyRulesOnly(ticks: number): Promise<number> {
   const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
   world.factions["blue"] = createFactionState("blue", "blue");
   ensureRoom(world, "W1N1");
@@ -50,19 +63,19 @@ async function benchEmpty(ticks: number): Promise<number> {
   return Number((ticks / dt).toFixed(0));
 }
 
-async function benchRcl8(ticks: number): Promise<number> {
+async function benchRcl8RulesOnly(ticks: number): Promise<number> {
   const world = buildRcl8World(1);
-  const realm = createScreepsRealm({
-    factionId: "blue",
-    getWorld: () => world,
-    emitIntent: (i) => world.intents.push({ ...i, seq: world.intentSeq++ }),
-  });
-  const vis = new Set(["W1N1"]);
+  const creepIds = Object.keys(world.creeps);
   const t0 = performance.now();
   for (let i = 0; i < ticks; i++) {
-    const ctx = realm.buildTickContext({ visibleRooms: vis, tickStartMs: 0, getNowMs: () => 0 });
-    for (const c of Object.values<any>(ctx.Game.creeps)) {
-      c.move(((i + c.pos.x) % 8) + 1);
+    for (let j = 0; j < creepIds.length; j++) {
+      world.intents.push({
+        factionId: "blue",
+        kind: "move",
+        actorId: creepIds[j],
+        args: { direction: ((i + j) % 8) + 1 },
+        seq: world.intentSeq++,
+      });
     }
     resolveTick(world);
   }
@@ -70,7 +83,7 @@ async function benchRcl8(ticks: number): Promise<number> {
   return Number((ticks / dt).toFixed(0));
 }
 
-async function benchReference(ticks: number): Promise<number> {
+async function benchReferenceRulesOnly(ticks: number): Promise<number> {
   const world = buildRcl8World(1);
   const t0 = performance.now();
   for (let i = 0; i < ticks; i++) {
@@ -82,53 +95,122 @@ async function benchReference(ticks: number): Promise<number> {
   return Number((ticks / dt).toFixed(0));
 }
 
-async function bench4Workers(ticksEach: number): Promise<number> {
-  const code = `
-    import { parentPort } from "node:worker_threads";
-    import { createFactionState, createWorldState, ensureRoom, spawnCreepRecord } from "./sim/engine/worldState.ts";
-    import { resolveTick } from "./sim/engine/tickResolver.ts";
-    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
-    world.factions["blue"] = createFactionState("blue", "blue");
-    ensureRoom(world, "W1N1");
-    for (let i = 0; i < 50; i++) spawnCreepRecord(world, { name: "c"+i, ownerId: "blue", pos: { x: 5+(i%10)*4, y: 32+Math.floor(i/10)*2, roomName: "W1N1" }, body: ["work","carry","move","move"] });
-    for (let t = 0; t < ${ticksEach}; t++) resolveTick(world);
-    parentPort.postMessage(${ticksEach});
+async function benchBot4Workers(botPath: string, ticksEach: number): Promise<{ totalTps: number; perWorldTps: number }> {
+  const workerCode = `
+    import { parentPort, workerData } from "node:worker_threads";
+    import { runMatch } from "./sim/runner/matchRunner.ts";
+    import { buildSuite } from "./sim/scenarios/suites.ts";
+    const spec = buildSuite("economy", {
+      botPath: workerData.botPath,
+      limit: 1,
+      maxTicks: workerData.ticks,
+      seed: 700 + workerData.idx,
+      mode: "fast",
+    })[0];
+    const res = await runMatch(spec);
+    parentPort.postMessage({ ticksRun: res.ticksRun, durationMs: res.durationMs });
   `;
   const t0 = performance.now();
-  const counts = await Promise.all(
+  const out = await Promise.all(
     [0, 1, 2, 3].map(
-      () =>
-        new Promise<number>((res, rej) => {
-          const w = new Worker(code, { eval: true, execArgv: ["--no-warnings"] });
-          w.on("message", (m) => res(Number(m)));
+      (idx) =>
+        new Promise<{ ticksRun: number; durationMs: number }>((res, rej) => {
+          const w = new Worker(workerCode, {
+            eval: true,
+            execArgv: ["--no-warnings"],
+            workerData: { botPath, ticks: ticksEach, idx },
+          });
+          w.on("message", (m) => res(m));
           w.on("error", rej);
         }),
     ),
   );
   const dt = (performance.now() - t0) / 1000;
-  const total = counts.reduce((a, b) => a + b, 0);
-  return Number((total / dt).toFixed(0));
+  const totalTicks = out.reduce((a, b) => a + b.ticksRun, 0);
+  const totalTps = Number((totalTicks / dt).toFixed(1));
+  const perWorldTps = Number((totalTps / 4).toFixed(1));
+  return { totalTps, perWorldTps };
 }
 
 async function main() {
-  console.log("=== Unified Screeps Sim Lab — Benchmark ===");
+  const { botPath, botTicks } = parseArgs(process.argv.slice(2));
+  console.log("=== Unified Screeps Sim Lab — Table 0.1 Benchmark ===");
   console.log(`Node ${process.version} | ${process.platform} ${process.arch} | pathfinderFallback=${isUsingPathfinderFallback()}`);
+  console.log(`Bot: ${botPath || "(none — pass --bot <path>)"} | botTicks=${botTicks}`);
   console.log(formatExclusionsNotice());
 
-  const emptyTps = await benchEmpty(2000);
-  const rcl8Tps = await benchRcl8(1000);
-  const refTps = await benchReference(50);
-  const parallelTps = await bench4Workers(1000);
-  const defSpec = buildSuite("defense-matrix", { useScriptedBaseline: true, limit: 1, maxTicks: 200, shadowEvery: 50 })[0];
-  const shadowRes = await runMatch(defSpec);
+  const rows: Array<Record<string, any>> = [];
 
-  console.table([
-    { benchmark: "Empty room (fast, rules-only)", ticksPerSec: emptyTps },
-    { benchmark: "RCL 8: 50 creeps, 400 structures (fast + API)", ticksPerSec: rcl8Tps },
-    { benchmark: "4 workers parallel (50 creeps each)", ticksPerSec: parallelTps },
-    { benchmark: "Defense matrix w/ --shadow 50", ticksPerSec: shadowRes.ticksPerSec, ruleDiffs: shadowRes.ruleDiffsCount },
-    { benchmark: "Reference (@screeps/engine@4.4.4 processRoom)", ticksPerSec: refTps },
-  ]);
+  const emptyTps = await benchEmptyRulesOnly(2000);
+  rows.push({ benchmark: "Empty room (fast, rules-only)", ticksPerSec: emptyTps, target: "-", notes: "" });
+
+  const rcl8Tps = await benchRcl8RulesOnly(2000);
+  rows.push({ benchmark: "RCL 8: 50 creeps, 400 structs (fast, rules-only)", ticksPerSec: rcl8Tps, target: ">= 1,500", notes: rcl8Tps >= 1500 ? "PASS" : "MISS" });
+
+  const refTps = await benchReferenceRulesOnly(50);
+  rows.push({ benchmark: "Reference (@screeps/engine@4.4.4, rules-only)", ticksPerSec: refTps, target: "-", notes: "" });
+
+  if (botPath && existsSync(botPath)) {
+    const fastSpec = buildSuite("economy", { botPath, limit: 1, maxTicks: botTicks, seed: 700, mode: "fast" })[0];
+    const fastRes = await runMatch(fastSpec);
+    const fastEngineMsPerTick = Number((fastRes.engineTimeMs / Math.max(1, fastRes.ticksRun)).toFixed(3));
+    const fastWallMsPerTick = Number((fastRes.durationMs / Math.max(1, fastRes.ticksRun)).toFixed(3));
+    const fastBotMsPerTick = Number((fastRes.botTimeMs / Math.max(1, fastRes.ticksRun)).toFixed(3));
+    const fastNonBotMsPerTick = Number(((fastRes.durationMs - fastRes.botTimeMs) / Math.max(1, fastRes.ticksRun)).toFixed(3));
+    rows.push({
+      benchmark: "Real bot, fast mode, 1 worker",
+      ticksPerSec: fastRes.ticksPerSec,
+      botMsPerT: fastBotMsPerTick,
+      engineMsPerT: fastEngineMsPerTick,
+      nonBotMsPerT: fastNonBotMsPerTick,
+      totalMsPerT: fastWallMsPerTick,
+      target: "nonBot<=0.5ms",
+      notes: fastNonBotMsPerTick <= 0.5 ? "PASS" : "CHECK",
+    });
+
+    const vmSpec = buildSuite("economy", { botPath, limit: 1, maxTicks: botTicks, seed: 700, mode: "vm" })[0];
+    const vmRes = await runMatch(vmSpec);
+    rows.push({
+      benchmark: "Real bot, vm mode, 1 worker",
+      ticksPerSec: vmRes.ticksPerSec,
+      botMsPerT: Number((vmRes.botTimeMs / Math.max(1, vmRes.ticksRun)).toFixed(3)),
+      engineMsPerT: Number((vmRes.engineTimeMs / Math.max(1, vmRes.ticksRun)).toFixed(3)),
+      nonBotMsPerT: Number(((vmRes.durationMs - vmRes.botTimeMs) / Math.max(1, vmRes.ticksRun)).toFixed(3)),
+      totalMsPerT: Number((vmRes.durationMs / Math.max(1, vmRes.ticksRun)).toFixed(3)),
+      target: "-",
+      notes: `vs fast ${(vmRes.durationMs / Math.max(1, fastRes.durationMs)).toFixed(2)}x`,
+    });
+
+    const par4 = await benchBot4Workers(botPath, botTicks);
+    rows.push({
+      benchmark: "Real bot, fast mode, 4 worlds on 4 workers",
+      ticksPerSec: par4.totalTps,
+      target: "-",
+      notes: `${par4.perWorldTps} t/s per world`,
+    });
+
+    const shadowSpec = buildSuite("economy", { botPath, limit: 1, maxTicks: botTicks, seed: 700, mode: "fast", shadowEvery: 50 })[0];
+    const shadowRes = await runMatch(shadowSpec);
+    const overheadPct = Number((((shadowRes.durationMs - fastRes.durationMs) / Math.max(1, fastRes.durationMs)) * 100).toFixed(1));
+    rows.push({
+      benchmark: "Real bot, --shadow 50 (1 worker)",
+      ticksPerSec: shadowRes.ticksPerSec,
+      engineMsPerT: Number((shadowRes.engineTimeMs / Math.max(1, shadowRes.ticksRun)).toFixed(3)),
+      target: "<= 5% overhead, 0 diffs",
+      notes: `${overheadPct}% | diffs=${shadowRes.ruleDiffsCount}`,
+    });
+  } else {
+    const defSpec = buildSuite("defense-matrix", { useScriptedBaseline: true, limit: 1, maxTicks: 200, shadowEvery: 50 })[0];
+    const shadowRes = await runMatch(defSpec);
+    rows.push({
+      benchmark: "Defense matrix baseline w/ --shadow 50",
+      ticksPerSec: shadowRes.ticksPerSec,
+      target: "0 diffs",
+      notes: `diffs=${shadowRes.ruleDiffsCount}`,
+    });
+  }
+
+  console.table(rows);
   process.exit(0);
 }
 

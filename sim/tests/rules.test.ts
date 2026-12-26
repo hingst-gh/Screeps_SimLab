@@ -14,8 +14,9 @@ import {
   spawnCreepRecord,
 } from "../engine/worldState.ts";
 import { createScreepsRealm } from "../engine/apiFactory.ts";
-import { computeFactionVision, resolveTick } from "../engine/tickResolver.ts";
+import { computeFactionVision, resolveTick, setTestMutation } from "../engine/tickResolver.ts";
 import { createPathFinder } from "../engine/pathfinder.ts";
+import { runFuzzSuite } from "../referee/fuzzer.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { FastRealmDriver, runTicksWithWatchdog } from "../runtime/botDrivers.ts";
 
@@ -135,25 +136,23 @@ describe("rules matrix — 3.1 Combat", () => {
 });
 
 describe("rules matrix — 3.2 Movement and room borders", () => {
-  it("M1: border crossing takes 1 tick on exit tile of old room before transitioning", () => {
+  it("M1: stepping onto exit tile transitions immediately to adjacent room at start of next tick (creeps/tick.js:31-58)", () => {
     const { world, blueRealm, ctx } = setup();
     const c = spawnCreepRecord(world, { name: "c", ownerId: "blue", pos: { x: 48, y: 25, roomName: "W1N1" }, body: ["move"] });
     const bc = ctx(blueRealm, "blue");
     assert.equal(bc.Game.creeps.c.move(C.RIGHT), C.OK);
     resolveTick(world);
-    assert.deepEqual(c.pos, { x: 49, y: 25, roomName: "W1N1" });
-    resolveTick(world);
     assert.deepEqual(c.pos, { x: 0, y: 25, roomName: "W0N1" });
+    assert.equal(c.fatigue, 0);
   });
 
   it("M2: idle creep on exit tile bounces back next tick and increments borderBounces", () => {
     const { world, blueRealm, ctx } = setup();
     const c = spawnCreepRecord(world, { name: "c", ownerId: "blue", pos: { x: 48, y: 25, roomName: "W1N1" }, body: ["move"] });
     ctx(blueRealm, "blue").Game.creeps.c.move(C.RIGHT);
-    resolveTick(world); // W1N1:49,25
-    resolveTick(world); // W0N1:0,25
+    resolveTick(world); // lands on W0N1:0,25
     assert.deepEqual(c.pos, { x: 0, y: 25, roomName: "W0N1" });
-    resolveTick(world); // bounces back to W1N1:49,25
+    resolveTick(world); // idle on border -> bounces back to W1N1:49,25
     assert.deepEqual(c.pos, { x: 49, y: 25, roomName: "W1N1" });
     assert.equal(world.factions["blue"].ledger.borderBounces, 1);
   });
@@ -164,7 +163,7 @@ describe("rules matrix — 3.2 Movement and room borders", () => {
     const c = spawnCreepRecord(world, { name: "heavy", ownerId: "blue", pos: { x: 48, y: 25, roomName: "W1N1" }, body: ["work", "work", "work", "move"] });
     ctx(blueRealm, "blue").Game.creeps.heavy.move(C.RIGHT);
     resolveTick(world);
-    assert.equal(c.pos.x, 49);
+    assert.deepEqual(c.pos, { x: 0, y: 25, roomName: "W0N1" });
     assert.equal(c.fatigue, 0);
   });
 
@@ -452,4 +451,19 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
       },
     );
   });
+});
+
+describe("fuzzer self-test (mutation detection)", () => {
+  for (const mut of ["no_hitback", "per_creep_l3", "delayed_border"] as const) {
+    it(`detects mutation: ${mut}`, async () => {
+      setTestMutation(mut);
+      try {
+        const res = await runFuzzSuite({ cases: 250, seed: 1, quiet: true });
+        assert.equal(res.passed, false, `Expected fuzzer to catch mutation "${mut}"`);
+        assert.ok(res.failure && res.failure.diffs.length > 0);
+      } finally {
+        setTestMutation("none");
+      }
+    });
+  }
 });

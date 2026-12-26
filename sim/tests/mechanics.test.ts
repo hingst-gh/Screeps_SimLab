@@ -279,29 +279,24 @@ describe("mechanics", () => {
       body: ["move"],
     });
 
-    // Tick 1: move RIGHT onto (49,25) in W1N1 -> stays at exit tile in old room (M1)
+    // Tick 1: move RIGHT onto (49,25) in W1N1 -> transitions immediately to (0,25) in W0N1 (creeps/tick.js:31-58)
     const ctx1 = getCtx(blueRealm, "blue");
     assert.equal(ctx1.Game.creeps.border1.move(C.RIGHT), C.OK);
     resolveTick(world);
-    assert.deepEqual(walker.pos, { x: 49, y: 25, roomName: "W1N1" });
-
-    // Tick 2: idle on exit tile -> transitions to (0,25) in W0N1
-    getCtx(blueRealm, "blue");
-    resolveTick(world);
     assert.deepEqual(walker.pos, { x: 0, y: 25, roomName: "W0N1" });
 
-    // Tick 3: do NOTHING on border tile (0,25) -> automatically bounces back to (49,25) in W1N1 (M2)
+    // Tick 2: do NOTHING on border tile (0,25) -> automatically bounces back to (49,25) in W1N1 (M2)
     getCtx(blueRealm, "blue");
     resolveTick(world);
     assert.deepEqual(walker.pos, { x: 49, y: 25, roomName: "W1N1" });
 
-    // Tick 4: step LEFT off border -> moves to (48,25) and stays in W1N1
-    const ctx4 = getCtx(blueRealm, "blue");
-    assert.equal(ctx4.Game.creeps.border1.move(C.LEFT), C.OK);
+    // Tick 3: step LEFT off border -> moves to (48,25) and stays in W1N1
+    const ctx3 = getCtx(blueRealm, "blue");
+    assert.equal(ctx3.Game.creeps.border1.move(C.LEFT), C.OK);
     resolveTick(world);
     assert.deepEqual(walker.pos, { x: 48, y: 25, roomName: "W1N1" });
 
-    // Tick 5: stay idle off border -> remains at (48,25) in W1N1
+    // Tick 4: stay idle off border -> remains at (48,25) in W1N1
     getCtx(blueRealm, "blue");
     resolveTick(world);
     assert.deepEqual(walker.pos, { x: 48, y: 25, roomName: "W1N1" });

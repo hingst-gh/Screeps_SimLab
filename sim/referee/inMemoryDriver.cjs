@@ -101,7 +101,8 @@ function bulk() {
 
 function resetWorld(objects) {
   world.objects = {};
-  world.nextId = 1;
+  // Keep world.nextId monotonically increasing so newly spawned objects across ticks
+  // in --engine reference never collide on ID "n1".
   if (objects) {
     for (const k of Object.keys(objects)) {
       world.objects[k] = objects[k];

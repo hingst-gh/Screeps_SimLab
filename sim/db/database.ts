@@ -189,6 +189,7 @@ export class SimDatabase {
         field TEXT NOT NULL,
         fast_value TEXT,
         ref_value TEXT,
+        intents_json TEXT NOT NULL DEFAULT '[]',
         FOREIGN KEY (run_id) REFERENCES runs(id)
       );
 
@@ -244,6 +245,12 @@ export class SimDatabase {
       if (!existingCols.has(col)) {
         this.db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${spec};`);
       }
+    }
+    const rdCols = new Set(
+      (this.db.prepare("PRAGMA table_info(rule_diffs)").all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!rdCols.has("intents_json")) {
+      this.db.exec("ALTER TABLE rule_diffs ADD COLUMN intents_json TEXT NOT NULL DEFAULT '[]';");
     }
   }
 
@@ -322,13 +329,16 @@ export class SimDatabase {
   insertRuleDiffsBatch(runId: number, diffs: RuleDiff[]): void {
     if (diffs.length === 0) return;
     const stmt = this.db.prepare(
-      `INSERT INTO rule_diffs (run_id, tick, room_name, object_id, object_type, field, fast_value, ref_value)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO rule_diffs (run_id, tick, room_name, object_id, object_type, field, fast_value, ref_value, intents_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.db.exec("BEGIN");
     try {
       for (const d of diffs) {
-        stmt.run(runId, d.tick, d.roomName, d.objectId, d.objectType, d.field, JSON.stringify(d.fastValue), JSON.stringify(d.refValue));
+        stmt.run(
+          runId, d.tick, d.roomName, d.objectId, d.objectType, d.field,
+          JSON.stringify(d.fastValue), JSON.stringify(d.refValue), JSON.stringify(d.intents ?? []),
+        );
       }
       this.db.exec("COMMIT");
     } catch (e) {

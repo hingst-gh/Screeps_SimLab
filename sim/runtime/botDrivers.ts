@@ -170,28 +170,30 @@ function saveMemoryEndOfTick(
   factionId: string,
   isAccessed: boolean,
   getMemObj: () => Record<string, any>,
-): void {
+): string | null {
   const faction = world.factions[factionId];
-  if (!faction) return;
+  if (!faction) return null;
   if (faction.rawMemorySetThisTick) {
-    faction.ledger.memoryBytesLast = Buffer.byteLength(faction.rawMemory, "utf8");
-    return;
+    faction.ledger.memoryBytesLast = faction.rawMemory.length;
+    return null;
   }
   if (!isAccessed) {
-    faction.ledger.memoryBytesLast = Buffer.byteLength(faction.rawMemory, "utf8");
-    return;
+    return null;
   }
   try {
     const serialized = JSON.stringify(getMemObj() ?? {});
-    const bytes = Buffer.byteLength(serialized, "utf8");
+    const bytes = serialized.length > 1_000_000 ? Buffer.byteLength(serialized, "utf8") : serialized.length;
     faction.ledger.memoryBytesLast = bytes;
     if (bytes <= MEMORY_BYTE_LIMIT) {
       faction.rawMemory = serialized;
+      return serialized;
     } else {
       recordBotError(world, factionId, `Memory size ${bytes} bytes exceeds 2 MB limit; save refused.`);
+      return null;
     }
   } catch (e: any) {
     recordBotError(world, factionId, `Memory serialization failed: ${e?.message ?? e}`, e?.stack);
+    return null;
   }
 }
 
@@ -294,6 +296,8 @@ export class FastRealmDriver implements BotDriver {
   private cpuMode: CpuMode;
   private seededRandom: () => number;
   private globalResetTicks: Set<number>;
+  private cachedMemory: Record<string, any> | null = null;
+  private cachedMemoryRaw = "";
 
   constructor(opts: {
     factionId: string;
@@ -414,7 +418,13 @@ export class FastRealmDriver implements BotDriver {
     const g = globalThis as Record<string, any>;
     const visibleRooms = computeFactionVision(world, this.factionId);
     const start = performance.now();
+    const rawMem = faction.rawMemory ?? "";
+    if (this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
+      this.cachedMemory = null;
+    }
     const ctx = this.realm.buildTickContext({
+      cachedMemory: this.cachedMemory,
+      rawMemoryBytes: rawMem.length,
       visibleRooms,
       tickStartMs: start,
       getNowMs: () => performance.now(),
@@ -431,10 +441,13 @@ export class FastRealmDriver implements BotDriver {
         if (overrideMem !== undefined) return overrideMem;
         const m = ctx.getMemory();
         if (this.weights) mergeWeightsOverride(m, this.weights);
+        // Replace getter with plain data property for the rest of the tick (zero getter overhead)
+        Object.defineProperty(g, "Memory", { configurable: true, writable: true, enumerable: true, value: m });
         return m;
       },
       set: (val: any) => {
         overrideMem = val;
+        Object.defineProperty(g, "Memory", { configurable: true, writable: true, enumerable: true, value: val });
       },
     });
 
@@ -452,12 +465,16 @@ export class FastRealmDriver implements BotDriver {
       recordBotError(world, this.factionId, e?.message || String(e), e?.stack);
     }
     const jsCpuMs = Math.max(0, performance.now() - start);
-    saveMemoryEndOfTick(
-      world,
-      this.factionId,
-      overrideMem !== undefined || ctx.isMemoryAccessed(),
-      () => (overrideMem !== undefined ? overrideMem : ctx.getMemory()),
-    );
+    const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
+    const finalMemObj = overrideMem !== undefined ? overrideMem : (memAccessed ? ctx.getMemory() : null);
+    const saved = saveMemoryEndOfTick(world, this.factionId, memAccessed, () => finalMemObj ?? {});
+    if (saved !== null && finalMemObj !== null) {
+      this.cachedMemory = finalMemObj;
+      this.cachedMemoryRaw = saved;
+    } else if (faction.rawMemorySetThisTick) {
+      this.cachedMemory = null;
+      this.cachedMemoryRaw = "";
+    }
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
     const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
@@ -498,6 +515,8 @@ export class VmSandboxDriver implements BotDriver {
   private cpuMode: CpuMode;
   private seededRandom: () => number;
   private globalResetTicks: Set<number>;
+  private cachedMemory: Record<string, any> | null = null;
+  private cachedMemoryRaw = "";
 
   constructor(opts: {
     factionId: string;
@@ -607,7 +626,13 @@ export class VmSandboxDriver implements BotDriver {
     const faction = world.factions[this.factionId];
     const visibleRooms = computeFactionVision(world, this.factionId);
     const start = performance.now();
+    const rawMem = faction.rawMemory ?? "";
+    if (this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
+      this.cachedMemory = null;
+    }
     const ctx = this.realm.buildTickContext({
+      cachedMemory: this.cachedMemory,
+      rawMemoryBytes: rawMem.length,
       visibleRooms,
       tickStartMs: start,
       getNowMs: () => performance.now(),
@@ -624,10 +649,12 @@ export class VmSandboxDriver implements BotDriver {
         if (overrideMem !== undefined) return overrideMem;
         const m = ctx.getMemory();
         if (this.weights) mergeWeightsOverride(m, this.weights);
+        Object.defineProperty(this.sandboxObj, "Memory", { configurable: true, writable: true, enumerable: true, value: m });
         return m;
       },
       set: (val: any) => {
         overrideMem = val;
+        Object.defineProperty(this.sandboxObj, "Memory", { configurable: true, writable: true, enumerable: true, value: val });
       },
     });
 
@@ -644,12 +671,16 @@ export class VmSandboxDriver implements BotDriver {
       recordBotError(world, this.factionId, e?.message || String(e), e?.stack);
     }
     const jsCpuMs = Math.max(0, performance.now() - start);
-    saveMemoryEndOfTick(
-      world,
-      this.factionId,
-      overrideMem !== undefined || ctx.isMemoryAccessed(),
-      () => (overrideMem !== undefined ? overrideMem : ctx.getMemory()),
-    );
+    const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
+    const finalMemObj = overrideMem !== undefined ? overrideMem : (memAccessed ? ctx.getMemory() : null);
+    const saved = saveMemoryEndOfTick(world, this.factionId, memAccessed, () => finalMemObj ?? {});
+    if (saved !== null && finalMemObj !== null) {
+      this.cachedMemory = finalMemObj;
+      this.cachedMemoryRaw = saved;
+    } else if (faction.rawMemorySetThisTick) {
+      this.cachedMemory = null;
+      this.cachedMemoryRaw = "";
+    }
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
     const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };

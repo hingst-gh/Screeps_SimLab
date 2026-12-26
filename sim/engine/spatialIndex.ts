@@ -109,13 +109,7 @@ export class SpatialIndex {
       this.depositsByTile.add(tileKey(d.pos.roomName, d.pos.x, d.pos.y));
     }
     for (const r of Object.values(world.resources)) {
-      let rl = this.resourcesByRoom.get(r.pos.roomName);
-      if (!rl) { rl = []; this.resourcesByRoom.set(r.pos.roomName, rl); }
-      rl.push(r);
-      const tk = tileKey(r.pos.roomName, r.pos.x, r.pos.y);
-      let tl = this.resourcesByTile.get(tk);
-      if (!tl) { tl = []; this.resourcesByTile.set(tk, tl); }
-      tl.push(r);
+      this.addResource(r);
     }
     for (const t of Object.values(world.tombstones)) {
       let rl = this.tombstonesByRoom.get(t.pos.roomName);
@@ -171,6 +165,16 @@ export class SpatialIndex {
     if (!c.spawning) {
       this.creepsByTile.set(tileKey(c.pos.roomName, c.pos.x, c.pos.y), c);
     }
+  }
+
+  addResource(r: ResourceState): void {
+    let rl = this.resourcesByRoom.get(r.pos.roomName);
+    if (!rl) { rl = []; this.resourcesByRoom.set(r.pos.roomName, rl); }
+    rl.push(r);
+    const tk = tileKey(r.pos.roomName, r.pos.x, r.pos.y);
+    let tl = this.resourcesByTile.get(tk);
+    if (!tl) { tl = []; this.resourcesByTile.set(tk, tl); }
+    tl.push(r);
   }
 
   getStructuresAt(roomName: string, x: number, y: number): StructureState[] {

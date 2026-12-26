@@ -213,7 +213,7 @@ export function buildDefenseMatrix(opts: SuiteBuildOptions = {}): ScenarioSpec[]
   const baseSeed = opts.seed ?? 100;
   const maxTicks = opts.maxTicks ?? 400;
   const mode = opts.mode ?? "auto";
-  const rooms = ["W23S22", "W29S26", "W22S27"];
+  const rooms = ["W1N1", "W2N2", "W3N3"];
   const wallTiers = [
     { label: "walls 100K", hits: 100_000 },
     { label: "walls 1M", hits: 1_000_000 },
@@ -337,7 +337,7 @@ export function buildKeeperOptimizer(opts: SuiteBuildOptions = {}): ScenarioSpec
   const baseSeed = opts.seed ?? 500;
   const maxTicks = opts.maxTicks ?? 600;
   const mode = opts.mode ?? "fast";
-  const roomName = "W25S25";
+  const roomName = "W4N4";
 
   const squadConfigs = [
     {
@@ -360,7 +360,7 @@ export function buildKeeperOptimizer(opts: SuiteBuildOptions = {}): ScenarioSpec
     },
   ];
 
-  const homeRoomName = "W24S25";
+  const homeRoomName = "W5N4";
   const scenarios: ScenarioSpec[] = squadConfigs.map((cfg, idx) => {
     const seed = baseSeed + idx * 19;
     const bp = generateKeeperRoom(roomName, seed);

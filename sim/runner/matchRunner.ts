@@ -15,9 +15,11 @@ import { resolveTick } from "../engine/tickResolver.ts";
 import { CPU_MODEL_VERSION } from "../engine/cpuModel.ts";
 import { isUsingPathfinderFallback } from "../engine/pathfinder.ts";
 import {
+  applyInterRoomMoves,
   applyRefereeObjectsToWorld,
   diffRoomStates,
   runRefereeTickForRoom,
+  type InterRoomMove,
   type RuleDiff,
 } from "../referee/converter.ts";
 import { loadRoomBlueprint } from "../maps/mapGenerator.ts";
@@ -129,29 +131,58 @@ function calcBoostCountCost(body: string[], boosts?: Record<string, string>): nu
   return total;
 }
 
-function cloneWorldSnapshot(w: WorldState): WorldState {
+function cloneActiveRoomsForShadow(
+  w: WorldState,
+  roomNames: Set<string>,
+): { clone: WorldState; preCreepsByRoom: Map<string, Set<string>> } {
   const c = createWorldState(w.seed, w.config);
   c.time = w.time;
-  c.factions = JSON.parse(JSON.stringify(w.factions));
-  for (const f of Object.values(c.factions)) {
-    f.observedRoomsNextTick = new Set();
+  for (const [k, f] of Object.entries(w.factions)) {
+    c.factions[k] = { ...f, observedRoomsNextTick: new Set() };
   }
-  for (const [k, r] of Object.entries(w.rooms)) {
-    c.rooms[k] = { ...r, terrain: new Uint8Array(r.terrain), eventLog: [], visuals: {} };
+  const preCreepsByRoom = new Map<string, Set<string>>();
+  for (const rn of roomNames) {
+    const r = w.rooms[rn];
+    if (r) c.rooms[rn] = { ...r, terrain: r.terrain, eventLog: [], visuals: {} };
+    preCreepsByRoom.set(rn, new Set());
   }
-  c.creeps = JSON.parse(JSON.stringify(w.creeps));
-  c.powerCreeps = JSON.parse(JSON.stringify(w.powerCreeps));
-  c.structures = JSON.parse(JSON.stringify(w.structures));
-  c.sources = JSON.parse(JSON.stringify(w.sources));
-  c.minerals = JSON.parse(JSON.stringify(w.minerals));
-  c.deposits = JSON.parse(JSON.stringify(w.deposits));
-  c.constructionSites = JSON.parse(JSON.stringify(w.constructionSites));
-  c.resources = JSON.parse(JSON.stringify(w.resources));
-  c.tombstones = JSON.parse(JSON.stringify(w.tombstones));
-  c.ruins = JSON.parse(JSON.stringify(w.ruins));
-  c.intents = JSON.parse(JSON.stringify(w.intents));
-  c.intentSeq = w.intentSeq;
-  return c;
+  for (const [id, cr] of Object.entries(w.creeps)) {
+    if (roomNames.has(cr.pos.roomName)) {
+      c.creeps[id] = { ...cr, pos: { ...cr.pos }, body: cr.body.map((p) => ({ ...p })), store: { ...cr.store }, effects: cr.effects.map((e) => ({ ...e })) };
+      preCreepsByRoom.get(cr.pos.roomName)!.add(id);
+    }
+  }
+  for (const [id, s] of Object.entries(w.structures)) {
+    if (roomNames.has(s.pos.roomName)) {
+      c.structures[id] = {
+        ...s, pos: { ...s.pos }, store: { ...s.store }, effects: s.effects.map((e) => ({ ...e })),
+        spawning: s.spawning ? { ...s.spawning } : s.spawning,
+        reservation: s.reservation ? { ...s.reservation } : s.reservation,
+      };
+    }
+  }
+  for (const [id, s] of Object.entries(w.sources)) {
+    if (roomNames.has(s.pos.roomName)) c.sources[id] = { ...s, pos: { ...s.pos }, effects: s.effects.map((e) => ({ ...e })) };
+  }
+  for (const [id, m] of Object.entries(w.minerals)) {
+    if (roomNames.has(m.pos.roomName)) c.minerals[id] = { ...m, pos: { ...m.pos }, effects: m.effects.map((e) => ({ ...e })) };
+  }
+  for (const [id, d] of Object.entries(w.deposits)) {
+    if (roomNames.has(d.pos.roomName)) c.deposits[id] = { ...d, pos: { ...d.pos } };
+  }
+  for (const [id, cs] of Object.entries(w.constructionSites)) {
+    if (roomNames.has(cs.pos.roomName)) c.constructionSites[id] = { ...cs, pos: { ...cs.pos } };
+  }
+  for (const [id, r] of Object.entries(w.resources)) {
+    if (roomNames.has(r.pos.roomName)) c.resources[id] = { ...r, pos: { ...r.pos } };
+  }
+  for (const [id, t] of Object.entries(w.tombstones)) {
+    if (roomNames.has(t.pos.roomName)) c.tombstones[id] = { ...t, pos: { ...t.pos }, store: { ...t.store } };
+  }
+  for (const [id, ru] of Object.entries(w.ruins)) {
+    if (roomNames.has(ru.pos.roomName)) c.ruins[id] = { ...ru, pos: { ...ru.pos }, store: { ...ru.store } };
+  }
+  return { clone: c, preCreepsByRoom };
 }
 
 export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): Promise<MatchResult> {
@@ -426,29 +457,50 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         }
         const eStart = performance.now();
         if (engineMode === "reference") {
-          const intentsCopy = JSON.parse(JSON.stringify(world.intents));
+          const intentsCopy = world.intents.slice();
           world.intents = [];
-          for (const rn of Object.keys(world.rooms)) {
-            const hasActivity =
-              Object.values(world.creeps).some((c) => c.pos.roomName === rn) ||
-              Object.values(world.structures).some((s) => s.pos.roomName === rn && s.ownerId);
-            if (!hasActivity) continue;
+          const activeRooms = new Set<string>();
+          for (const c of Object.values(world.creeps)) activeRooms.add(c.pos.roomName);
+          for (const s of Object.values(world.structures)) if (s.ownerId) activeRooms.add(s.pos.roomName);
+          for (const cs of Object.values(world.constructionSites)) activeRooms.add(cs.pos.roomName);
+          for (const it of intentsCopy) if (world.rooms[it.actorId]) activeRooms.add(it.actorId);
+          const refResults: Array<{ rn: string; refObjects: Record<string, any> }> = [];
+          for (const rn of activeRooms) {
             const refObjects = await runRefereeTickForRoom(world, rn, intentsCopy);
-            applyRefereeObjectsToWorld(world, rn, refObjects);
+            refResults.push({ rn, refObjects });
           }
+          // Advance world.time BEFORE converting referee absolute timestamps (spawnTime,
+          // ageTime, downgradeTime, cooldownTime, decayTime) back to relative ticks!
           world.time += 1;
+          const allInterRoom: InterRoomMove[] = [];
+          for (const { rn, refObjects } of refResults) {
+            const moves = applyRefereeObjectsToWorld(world, rn, refObjects, intentsCopy);
+            for (const m of moves) allInterRoom.push(m);
+          }
+          if (allInterRoom.length > 0) applyInterRoomMoves(world, allInterRoom);
           for (const f of Object.values(world.factions)) f.rawMemorySetThisTick = false;
         } else {
           const doShadow = shadowEvery > 0 && world.time % shadowEvery === 0;
-          const preClone = doShadow ? cloneWorldSnapshot(world) : null;
-          const intentsCopy = doShadow ? JSON.parse(JSON.stringify(world.intents)) : [];
+          let shadowData: { clone: WorldState; preCreepsByRoom: Map<string, Set<string>> } | null = null;
+          let intentsCopy: typeof world.intents = [];
+          if (doShadow) {
+            const activeRooms = new Set<string>();
+            for (const c of Object.values(world.creeps)) activeRooms.add(c.pos.roomName);
+            shadowData = cloneActiveRoomsForShadow(world, activeRooms);
+            intentsCopy = world.intents.slice();
+          }
           resolveTick(world);
-          if (doShadow && preClone) {
-            for (const rn of Object.keys(preClone.rooms)) {
-              const hasCreeps = Object.values(preClone.creeps).some((c) => c.pos.roomName === rn);
-              if (!hasCreeps) continue;
-              const refObjects = await runRefereeTickForRoom(preClone, rn, intentsCopy);
-              const diffs = diffRoomStates(world, refObjects, rn, preClone.time);
+          if (shadowData) {
+            for (const rn of Object.keys(shadowData.clone.rooms)) {
+              const refObjects = await runRefereeTickForRoom(shadowData.clone, rn, intentsCopy);
+              const diffs = diffRoomStates(
+                world,
+                refObjects,
+                rn,
+                shadowData.clone.time,
+                shadowData.preCreepsByRoom.get(rn),
+                intentsCopy,
+              );
               for (const d of diffs) {
                 if (ruleDiffs.length < 500) ruleDiffs.push(d);
               }

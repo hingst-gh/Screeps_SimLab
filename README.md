@@ -16,7 +16,7 @@ All **Must** rules (`C1..C4`, `M1..M7`, `P1`, `P5`, `L3`, `U1..U4`) are implemen
 
 The 25 **Should / Later** rules deferred to Phase 2 are listed explicitly in `sim/referee/exclusions.ts` and printed on every `sim:fuzz` and `--shadow` run:
 - `C5..C8`, `M8..M9`, `S1..S8`, `L1..L2`, `L4..L6`, `N1..N6`.
-- Notable engine discrepancy found during fuzzing: in `@screeps/engine@4.4.4` `processor.js:242-286` + `creeps/move.js:40`, `intents.users` is iterated in key order and `move.js` checks `target.isPublic` immediately, so same-tick `rampart.setPublic` vs hostile `move` depends on user-ID order. The fast engine deterministically applies all `setPublic` intents before movement (`S2`).
+- Notable engine nuance found during fuzzing (`S2`): in `@screeps/engine@4.4.4`, `movement.js` (`checkObstacleAtXY`, called when moves are executed) blocks moves onto any rampart that is private at the end of intent processing regardless of user order, so **shutting** a gate (`setPublic(false)`) always protects that tick. Only **opening** (`setPublic(true)`) depends on whether the owner's orders are processed before the mover's (`creeps/move.js:40` drops the move immediately if the rampart is private at that moment). Fast engine applies all `setPublic` intents before movement.
 
 ## Commands
 

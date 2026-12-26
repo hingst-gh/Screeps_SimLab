@@ -16,7 +16,7 @@ export const EXCLUDED_RULES: readonly ExcludedRule[] = [
   { id: "M8", phase: "Should", reason: "cross-border pull chain parity deferred to Phase 2" },
   { id: "M9", phase: "Should", reason: "spawn stomp / blocked birth ring deferred to Phase 2" },
   { id: "S1", phase: "Should", reason: "rampart initial decay tick timing deferred to Phase 2" },
-  { id: "S2", phase: "Should", reason: "same-tick rampart.setPublic vs hostile move depends on intents.users key order in @screeps/engine processor.js:242-286 + creeps/move.js:40 (fast engine resolves all setPublic before movement)" },
+  { id: "S2", phase: "Should", reason: "shutting a rampart (setPublic(false)) always protects that tick (movement.js checkObstacleAtXY); only opening (setPublic(true)) depends on intents.users key order (creeps/move.js:40)" },
   { id: "S3", phase: "Should", reason: "road/container decay timers deferred to Phase 2" },
   { id: "S4", phase: "Should", reason: "createConstructionSite placement limits/errors deferred to Phase 2" },
   { id: "S5", phase: "Should", reason: "controller downgrade structure deactivation deferred to Phase 2" },
