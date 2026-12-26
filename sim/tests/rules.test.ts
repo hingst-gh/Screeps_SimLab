@@ -17,6 +17,7 @@ import { createScreepsRealm } from "../engine/apiFactory.ts";
 import { computeFactionVision, resolveTick, setTestMutation } from "../engine/tickResolver.ts";
 import { createPathFinder } from "../engine/pathfinder.ts";
 import { runFuzzSuite } from "../referee/fuzzer.ts";
+import { emitNpcIntents, INVADER_BODIES, spawnInvaderWave } from "../engine/npcAi.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { FastRealmDriver, runTicksWithWatchdog } from "../runtime/botDrivers.ts";
 
@@ -486,10 +487,98 @@ describe("rules matrix — 3.5 Spawning, controllers, creeps' lives", () => {
 });
 
 describe("rules matrix — 3.6 Invaders, Source Keepers, strongholds", () => {
-  it("N1: Source Keeper exact pretick AI parity", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("N2: Keeper lair timer starting on first damage", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("N3: Invader raid generation from backend-local cronjobs.js", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("N4: Level 0 Invader core controller reservation", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("N1: Source Keeper exact pretick AI picks lowest-HP melee, RMA when massDamage > 13, else ranged", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: true, enableDecay: false });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    ensureRoom(world, "W1N1");
+    world.sources["s1"] = { id: "s1", pos: { x: 10, y: 10, roomName: "W1N1" }, energy: 3000, energyCapacity: 3000, ticksToRegeneration: 300, effects: [] };
+    const sk = spawnCreepRecord(world, {
+      name: "Keeper1", ownerId: "Source Keeper", pos: { x: 12, y: 10, roomName: "W1N1" },
+      body: [...Array(17).fill("tough"), ...Array(13).fill("move"), ...Array(10).fill("attack"), ...Array(10).fill("ranged_attack")],
+    });
+    // One adjacent hostile -> massDamage = 10 <= 13 -> ranged_attack (NOT ranged_mass_attack) + attack
+    const h1 = spawnCreepRecord(world, { name: "h1", ownerId: "blue", pos: { x: 13, y: 10, roomName: "W1N1" }, body: ["move", "move"] });
+    h1.hits = 150;
+    const h2 = spawnCreepRecord(world, { name: "h2", ownerId: "blue", pos: { x: 12, y: 11, roomName: "W1N1" }, body: ["move", "move"] });
+    h2.hits = 200;
+    // Two adjacent hostiles -> massDamage = 10 + 10 = 20 > 13 -> ranged_mass_attack + melee lowest-HP (h1)
+    emitNpcIntents(world);
+    assert.equal(sk.memorySourceId, "s1");
+    assert.ok(world.intents.some((i) => i.kind === "attack" && i.args.targetId === h1.id));
+    assert.ok(world.intents.some((i) => i.kind === "ranged_mass_attack"));
+    assert.ok(world.intents.some((i) => i.kind === "move")); // move toward source s1
+
+    // Remove h2 -> single hostile at range 1 -> massDamage = 10 <= 13 -> ranged_attack
+    world.intents = [];
+    delete world.creeps[h2.id];
+    emitNpcIntents(world);
+    assert.ok(world.intents.some((i) => i.kind === "ranged_attack" && i.args.targetId === h1.id));
+    assert.ok(!world.intents.some((i) => i.kind === "ranged_mass_attack"));
+  });
+
+  it("N2: Keeper lair starts 300-tick respawn timer on first damage and replaces keeper after 300 ticks", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: true, enableDecay: false });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    ensureRoom(world, "W1N1");
+    world.structures["lair1"] = {
+      id: "lair1", structureType: "keeperLair", ownerId: "Source Keeper",
+      pos: { x: 15, y: 15, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    const k = spawnCreepRecord(world, {
+      name: "Keeperlair1", ownerId: "Source Keeper", pos: { x: 15, y: 15, roomName: "W1N1" },
+      body: [...Array(17).fill("tough"), ...Array(13).fill("move"), ...Array(10).fill("attack"), ...Array(10).fill("ranged_attack")],
+      lairId: "lair1",
+    });
+    // Full HP -> no timer
+    resolveTick(world);
+    assert.equal(world.structures["lair1"].ticksToSpawn, undefined);
+
+    // Damage keeper by 1 HP -> starts 300-tick timer
+    k.hits = 4999;
+    resolveTick(world);
+    assert.equal(world.structures["lair1"].ticksToSpawn, C.ENERGY_REGEN_TIME);
+
+    // Advance 300 ticks -> old keeper replaced with fresh 5000-HP keeper
+    for (let i = 0; i < C.ENERGY_REGEN_TIME; i++) resolveTick(world);
+    const fresh = Object.values(world.creeps).find((c) => c.ownerId === "Source Keeper" && c.name === "Keeperlair1");
+    assert.ok(fresh);
+    assert.equal(fresh!.hits, 5000);
+    assert.notEqual(fresh!.id, k.id);
+    assert.equal(world.structures["lair1"].ticksToSpawn, undefined);
+  });
+
+  it("N3: Invader raid generator matches backend-local cronjobs.js body templates and deterministic spawning", () => {
+    assert.equal(INVADER_BODIES.smallMelee.length, 10);
+    assert.equal(INVADER_BODIES.smallRanged.length, 10);
+    assert.equal(INVADER_BODIES.smallHealer.length, 10);
+    assert.equal(INVADER_BODIES.bigMelee.length, 50);
+    assert.equal(INVADER_BODIES.bigRanged.length, 50);
+    assert.equal(INVADER_BODIES.bigHealer.length, 50);
+
+    const world = createWorldState(42, { enableInvaders: true, enableKeepers: false, enableDecay: false });
+    ensureRoom(world, "W1N1");
+    const spawned = spawnInvaderWave(world, "W1N1", 6);
+    assert.ok(spawned.length >= 1);
+    assert.ok(spawned.every((c) => c.ownerId === "Invader" && c.body.length === 50));
+  });
+
+  it("N4: Level 0 Invader core reserves unowned controller each tick up to CONTROLLER_RESERVE_MAX", () => {
+    const world = createWorldState(1, { enableInvaders: true, enableKeepers: false, enableDecay: false });
+    ensureRoom(world, "W1N1");
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", level: 0,
+      pos: { x: 20, y: 20, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["core0"] = {
+      id: "core0", structureType: "invaderCore", ownerId: "Invader", level: 0,
+      pos: { x: 21, y: 20, roomName: "W1N1" }, hits: 100000, hitsMax: 100000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    resolveTick(world);
+    const res1 = world.structures["ctrl"].reservation;
+    assert.ok(res1);
+    assert.equal(res1!.ownerId, "Invader");
+    assert.equal(res1!.ticksToEnd, C.INVADER_CORE_CONTROLLER_POWER * C.CONTROLLER_RESERVE);
+  });
   it("N5: Strongholds levels 1-5", { todo: "Phase 2 (Should/Later)" }, () => {});
   it("N6: Power banks, deposits, portals fine audit", { todo: "Phase 2 (Should/Later)" }, () => {});
 });

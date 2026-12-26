@@ -874,7 +874,7 @@ function resolveCombatAndTowers(
       if (dmg <= 0) continue;
 
       const tCreep = world.creeps[it.args.targetId];
-      if (tCreep && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 1) {
+      if (tCreep && !tCreep.spawning && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 1) {
         // C2: ANY rampart on the tile shields the creep (even an enemy's public rampart!)
         const ramp = idx.getRampartAt(tCreep.pos.roomName, tCreep.pos.x, tCreep.pos.y);
         if (ramp) {
@@ -925,7 +925,7 @@ function resolveCombatAndTowers(
       if (dmg <= 0) continue;
 
       const tCreep = world.creeps[it.args.targetId];
-      if (tCreep && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 3) {
+      if (tCreep && !tCreep.spawning && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 3) {
         const ramp = idx.getRampartAt(tCreep.pos.roomName, tCreep.pos.x, tCreep.pos.y);
         if (ramp) {
           if (getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, attacker.ownerId);
@@ -1768,6 +1768,30 @@ function resolveStructuresAndPowers(
           ticksRemaining: info.duration ?? 1000,
         });
       }
+    } else if (it.kind === "invader_core_reserve") {
+      // N4: Match @screeps/engine invader-core/reserveController.js
+      const core = world.structures[it.actorId];
+      const ctrl = world.structures[it.args.targetId];
+      if (!core || core.structureType !== "invaderCore" || !ctrl || ctrl.structureType !== "controller") continue;
+      if (ctrl.ownerId || (ctrl.reservation && ctrl.reservation.ownerId !== "Invader")) continue;
+      const effect = C.INVADER_CORE_CONTROLLER_POWER * C.CONTROLLER_RESERVE;
+      const baseEnd = ctrl.reservation ? ctrl.reservation.ticksToEnd : 1;
+      if (baseEnd + effect > C.CONTROLLER_RESERVE_MAX + 1) continue;
+      ctrl.reservation = {
+        ownerId: "Invader",
+        username: "Invader",
+        ticksToEnd: baseEnd + effect,
+      };
+      logEvent(world, ctrl.pos.roomName, C.EVENT_RESERVE_CONTROLLER, core.id, { amount: effect });
+    } else if (it.kind === "invader_core_attack_controller") {
+      const core = world.structures[it.actorId];
+      const ctrl = world.structures[it.args.targetId];
+      if (!core || core.structureType !== "invaderCore" || !ctrl || ctrl.structureType !== "controller") continue;
+      if (ctrl.reservation) {
+        ctrl.reservation.ticksToEnd -= C.INVADER_CORE_CONTROLLER_POWER;
+        if (ctrl.reservation.ticksToEnd <= 0) ctrl.reservation = null;
+      }
+      logEvent(world, ctrl.pos.roomName, C.EVENT_ATTACK_CONTROLLER, core.id, {});
     } else if (it.kind === "launch_nuke") {
       const nuker = world.structures[it.actorId];
       if (!nuker || nuker.structureType !== "nuker" || nuker.ownerId !== it.factionId || (nuker.cooldown ?? 0) > 0) continue;

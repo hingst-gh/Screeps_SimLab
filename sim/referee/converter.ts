@@ -3,6 +3,7 @@
 
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { encodeTerrain } from "../maps/mapGenerator.ts";
+import { createPathFinder } from "../engine/pathfinder.ts";
 import {
   calcBodyCost,
   calcCreepCarryCapacity,
@@ -149,7 +150,17 @@ export function worldRoomToEnginePayload(
       obj.cooldownTime = (s.cooldown ?? 0) > 0 ? gameTime + (s.cooldown ?? 0) : 0;
     }
     if (s.structureType === "keeperLair") {
-      obj.nextSpawnTime = s.ticksToSpawn !== undefined ? gameTime + s.ticksToSpawn : undefined;
+      obj.nextSpawnTime = s.ticksToSpawn !== undefined ? gameTime + s.ticksToSpawn : null;
+    }
+    if (s.structureType === "invaderCore") {
+      obj.level = s.level ?? 0;
+      obj.user = uid ?? REF_INVADER_USER;
+      obj.effects = (s.effects ?? []).map((e) => ({
+        effect: e.effect,
+        power: e.effect,
+        level: e.level,
+        endTime: gameTime + e.ticksRemaining,
+      }));
     }
     roomObjects[s.id] = obj;
   }
@@ -285,6 +296,7 @@ export function worldRoomToEnginePayload(
       storeCapacity: c.storeCapacity,
       ageTime: gameTime + c.ticksToLive,
       spawning: c.spawning,
+      ...(c.memorySourceId ? { memory_sourceId: c.memorySourceId } : {}),
       actionLog: {},
     };
   }
@@ -509,6 +521,24 @@ export async function runRefereeTickForRoom(
   intents: IntentRecord[],
 ): Promise<Record<string, any>> {
   const eng = loadReferenceEngine();
+  // Wire real @xxscreeps/pathfinder into the in-memory driver so Source Keeper / Invader
+  // pretick AI (fake-runtime.js) navigates using the real pathfinder inside the referee too.
+  (eng.driver as any).pathFinder.search = (origin: any, goal: any, opts: any) => {
+    const pf = createPathFinder((rn) => world.rooms[rn]?.terrain);
+    const res = pf.search(origin, goal, opts);
+    return {
+      path: res.path.map((p) => ({
+        x: p.x,
+        y: p.y,
+        roomName: p.roomName,
+        sPackLocal: () => String.fromCharCode(32 + ((p.x << 6) | p.y)),
+        getRangeTo: (t: any) => (t.roomName === p.roomName ? Math.max(Math.abs(p.x - t.x), Math.abs(p.y - t.y)) : Infinity),
+      })),
+      ops: res.ops,
+      cost: res.cost,
+      incomplete: res.incomplete,
+    };
+  };
   const payload = worldRoomToEnginePayload(world, roomName, intents);
   eng.driver.resetWorld(payload.roomObjects);
   await eng.processRoom(roomName, payload);
@@ -579,6 +609,7 @@ export function applyRefereeObjectsToWorld(
         ticksToLive: Math.max(0, ageTime - world.time),
         spawning: Boolean(o.spawning),
         exitedOnTick: prevExitedOnTick.get(id),
+        memorySourceId: o.memory_sourceId,
         notifyWhenAttacked: true,
         effects: [],
       };
@@ -709,6 +740,9 @@ export function applyRefereeObjectsToWorld(
       }
       if (o.type === "controller" && o.sign) {
         s.sign = { ...o.sign };
+      }
+      if (o.type === "keeperLair") {
+        s.ticksToSpawn = o.nextSpawnTime != null ? Math.max(0, o.nextSpawnTime - world.time) : undefined;
       }
       if (o.type === "spawn" && o.spawning) {
         const rem = Math.max(0, (o.spawning.spawnTime ?? world.time) - world.time);

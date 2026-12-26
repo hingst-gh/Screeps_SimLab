@@ -22,10 +22,6 @@ export const EXCLUDED_RULES: readonly ExcludedRule[] = [
   { id: "L2", phase: "Should", reason: "claimer 600t TTL & non-renewable check deferred to Phase 2" },
   { id: "L4", phase: "Should", reason: "controller downgrade 90% progress retention & attackController deferred" },
   { id: "L5", phase: "Should", reason: "hostile reservation reduction & GCL claim check deferred to Phase 2" },
-  { id: "N1", phase: "Should", reason: "Source Keeper exact pretick AI parity deferred to Phase 2" },
-  { id: "N2", phase: "Should", reason: "Keeper lair timer starting on first damage deferred to Phase 2" },
-  { id: "N3", phase: "Should", reason: "Invader raid generation (backend-local cronjobs.js) deferred to Phase 2" },
-  { id: "N4", phase: "Should", reason: "Level 0 Invader core controller reservation deferred to Phase 2" },
   { id: "N5", phase: "Later", reason: "Strongholds levels 1-5 deferred to Phase 2+" },
   { id: "N6", phase: "Later", reason: "Power banks, deposits, portals fine audit deferred to Phase 2+" },
 ];

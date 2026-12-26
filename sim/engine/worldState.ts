@@ -105,6 +105,7 @@ export interface CreepState {
   effects: EffectState[];
   roleHint?: string;
   lairId?: string;
+  memorySourceId?: string;
 }
 
 export interface PowerCreepState {

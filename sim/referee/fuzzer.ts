@@ -106,6 +106,8 @@ function generateRandomIntentsForTick(
   );
 
   for (const cr of creeps) {
+    // Let fast emitNpcIntents and @screeps/engine pretick AI control NPCs head-to-head (N1, N2, N4)
+    if (cr.ownerId === "Source Keeper" || cr.ownerId === "Invader") continue;
     if (rng() < 0.65) {
       push(cr.ownerId, "move", cr.id, { direction: 1 + Math.floor(rng() * 8) });
     }
@@ -350,6 +352,41 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       if (rng() < 0.15) {
         fastWorld.structures["ctrl1"].safeMode = 50;
       }
+    } else if (archetype >= 0.72 && archetype < 0.84) {
+      // Group 2 Keeper Lair + Source Keeper archetype (N1, N2)
+      fastWorld.config.enableKeepers = true;
+      fastWorld.structures["lair1"] = {
+        id: "lair1", structureType: "keeperLair", ownerId: "Source Keeper",
+        pos: { x: 14, y: 14, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      };
+      const k = spawnCreepRecord(fastWorld, {
+        name: "Keeperlair1", ownerId: "Source Keeper", pos: { x: 14, y: 14, roomName: "W1N1" },
+        body: [...Array(17).fill("tough"), ...Array(13).fill("move"), ...Array(10).fill("attack"), ...Array(10).fill("ranged_attack")],
+        lairId: "lair1",
+      });
+      if (rng() < 0.5) k.hits = 4900;
+      spawnCreepRecord(fastWorld, {
+        name: "victim_b", ownerId: "blue", pos: { x: 15, y: 14, roomName: "W1N1" },
+        body: ["tough", "tough", "move", "attack"],
+      });
+      if (rng() < 0.6) {
+        spawnCreepRecord(fastWorld, {
+          name: "victim_b2", ownerId: "blue", pos: { x: 14, y: 15, roomName: "W1N1" },
+          body: ["tough", "move"],
+        });
+      }
+    } else if (archetype >= 0.84 && archetype < 0.90) {
+      // Group 2 Level 0 Invader Core archetype (N4)
+      fastWorld.config.enableInvaders = true;
+      delete fastWorld.structures["sp1"];
+      delete fastWorld.structures["ctrl1"].ownerId;
+      fastWorld.structures["ctrl1"].level = 0;
+      fastWorld.structures["ctrl1"].progress = 0;
+      fastWorld.structures["core0"] = {
+        id: "core0", structureType: "invaderCore", ownerId: "Invader", level: 0,
+        pos: { x: 14, y: 14, roomName: "W1N1" }, hits: 100000, hitsMax: 100000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      };
+      spawnCreepRecord(fastWorld, { name: "b_obs", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" }, body: ["move"] });
     } else {
       const creepCount = 2 + Math.floor(rng() * 6);
       for (let k = 0; k < creepCount; k++) {

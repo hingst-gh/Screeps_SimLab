@@ -4,6 +4,7 @@
 import { SCREEPS_CONSTANTS as C } from "./constants.ts";
 import { createPathFinder } from "./pathfinder.ts";
 import { deltaToDirection, posRange } from "./coords.ts";
+import { createPrng } from "./prng.ts";
 import {
   spawnCreepRecord,
   isFriendly,
@@ -12,6 +13,33 @@ import {
   type CreepState,
   type StructureState,
 } from "./worldState.ts";
+
+// Invader body templates ported from github.com/screeps/backend-local/blob/master/lib/cronjobs.js
+export const INVADER_BODIES: Record<string, string[]> = {
+  smallMelee: ["tough", "tough", "move", "move", "move", "move", "ranged_attack", "work", "attack", "move"],
+  smallRanged: ["tough", "tough", "move", "move", "move", "move", "ranged_attack", "ranged_attack", "ranged_attack", "move"],
+  smallHealer: ["move", "move", "move", "move", "heal", "heal", "heal", "heal", "heal", "move"],
+  bigMelee: [
+    ...Array(16).fill("tough"),
+    ...Array(24).fill("move"),
+    ...Array(3).fill("ranged_attack"),
+    ...Array(4).fill("work"),
+    ...Array(2).fill("attack"),
+    "move",
+  ],
+  bigRanged: [
+    ...Array(6).fill("tough"),
+    ...Array(24).fill("move"),
+    ...Array(18).fill("ranged_attack"),
+    "work",
+    "move",
+  ],
+  bigHealer: [
+    ...Array(24).fill("move"),
+    ...Array(25).fill("heal"),
+    "move",
+  ],
+};
 
 const SK_BODY: string[] = [
   ...Array(17).fill("tough"),
@@ -23,7 +51,7 @@ const SK_BODY: string[] = [
 export function emitNpcIntents(world: WorldState): void {
   const pf = createPathFinder((rn) => world.rooms[rn]?.terrain);
 
-  // 1. Source Keepers AI
+  // 1. Source Keepers AI (N1 — always active for any Source Keeper creep when keepers enabled)
   if (world.config.enableKeepers) {
     for (const creep of Object.values(world.creeps)) {
       if (creep.ownerId !== "Source Keeper" || creep.spawning) continue;
@@ -31,14 +59,30 @@ export function emitNpcIntents(world: WorldState): void {
     }
   }
 
-  // 2. NPC Invaders AI
+  // 2. NPC Invaders AI & Level 0 Invader Core reservation (N3, N4)
   if (world.config.enableInvaders) {
     for (const creep of Object.values(world.creeps)) {
       if (creep.ownerId !== "Invader" || creep.spawning) continue;
       runInvaderCreep(world, creep, pf);
     }
+    for (const s of Object.values(world.structures)) {
+      if (s.structureType !== "invaderCore") continue;
+      const lvl = s.level ?? 0;
+      if (lvl !== 0) continue;
+      const ctrl = Object.values(world.structures).find(
+        (o) => o.pos.roomName === s.pos.roomName && o.structureType === "controller",
+      );
+      if (!ctrl || ctrl.ownerId) continue;
+      if (!ctrl.reservation || ctrl.reservation.ownerId === "Invader") {
+        pushIntent(world, "Invader", "invader_core_reserve", s.id, { targetId: ctrl.id });
+      } else {
+        pushIntent(world, "Invader", "invader_core_attack_controller", s.id, { targetId: ctrl.id });
+      }
+    }
   }
 }
+
+const OBSTACLE_SET = new Set<string>(C.OBSTACLE_OBJECT_TYPES);
 
 function findNearestOpenStep(
   world: WorldState,
@@ -49,10 +93,44 @@ function findNearestOpenStep(
 ): number {
   const room = world.rooms[creep.pos.roomName];
   if (!room) return 0;
+  // Match @screeps/engine processor/common/fake-runtime.js defaultCostMatrix + findPath
   const res = pf.search(
     creep.pos,
     { pos: { x: tx, y: ty, roomName: creep.pos.roomName }, range: 1 },
-    { maxOps: 600, maxRooms: 1 },
+    {
+      maxOps: 2000,
+      maxRooms: 1,
+      plainCost: 2,
+      swampCost: 10,
+      roomCallback: (rn) => {
+        if (rn !== creep.pos.roomName) return false;
+        const bits = new Uint8Array(2500);
+        for (const s of Object.values(world.structures)) {
+          if (s.pos.roomName !== rn) continue;
+          if (s.structureType === "road") {
+            if (bits[s.pos.x * 50 + s.pos.y] < 255) bits[s.pos.x * 50 + s.pos.y] = 1;
+          } else if (
+            OBSTACLE_SET.has(s.structureType) ||
+            s.structureType === "portal" ||
+            (s.structureType === "rampart" && !s.isPublic && s.ownerId !== creep.ownerId)
+          ) {
+            bits[s.pos.x * 50 + s.pos.y] = 255;
+          }
+        }
+        for (const c of Object.values(world.creeps)) {
+          if (c.pos.roomName === rn && c.id !== creep.id && !c.spawning) {
+            bits[c.pos.x * 50 + c.pos.y] = 255;
+          }
+        }
+        for (const src of Object.values(world.sources)) {
+          if (src.pos.roomName === rn) bits[src.pos.x * 50 + src.pos.y] = 255;
+        }
+        for (const m of Object.values(world.minerals)) {
+          if (m.pos.roomName === rn) bits[m.pos.x * 50 + m.pos.y] = 255;
+        }
+        return { _bits: bits, get: (x: number, y: number) => bits[x * 50 + y] } as any;
+      },
+    },
   );
   if (res.path.length === 0) return 0;
   return deltaToDirection(res.path[0].x - creep.pos.x, res.path[0].y - creep.pos.y);
@@ -68,72 +146,76 @@ function pushIntent(
   world.intents.push({ factionId, kind, actorId, args, seq: world.intentSeq++ });
 }
 
+// N1: Exact port of @screeps/engine processor/intents/creeps/keepers/pretick.js
 function runSourceKeeper(
   world: WorldState,
   sk: CreepState,
   pf: ReturnType<typeof createPathFinder>,
 ): void {
   const rn = sk.pos.roomName;
-  const hostiles = Object.values(world.creeps).filter(
-    (c) =>
-      c.pos.roomName === rn &&
-      !c.spawning &&
-      c.ownerId !== "Source Keeper" &&
-      !isFriendly(world, "Source Keeper", c.ownerId),
-  );
-
-  // Pick nearest intruder within range 5
-  let target: CreepState | null = null;
-  let bestRange = Infinity;
-  for (const h of hostiles) {
-    const r = posRange(sk.pos.x, sk.pos.y, h.pos.x, h.pos.y);
-    if (r <= 5 && r < bestRange) {
-      bestRange = r;
-      target = h;
-    }
+  const hostilesInMelee: CreepState[] = [];
+  const hostilesInRanged: CreepState[] = [];
+  for (const obj of Object.values(world.creeps)) {
+    // Match @screeps/engine keepers/pretick.js:27 (includes spawning creeps in range check)
+    if (obj.pos.roomName !== rn) continue;
+    if (obj.ownerId === "Invader" || obj.ownerId === "Source Keeper") continue;
+    const d = posRange(sk.pos.x, sk.pos.y, obj.pos.x, obj.pos.y);
+    if (d <= 1) hostilesInMelee.push(obj);
+    if (d <= 3) hostilesInRanged.push(obj);
   }
 
-  if (target) {
-    if (bestRange <= 1) {
-      pushIntent(world, "Source Keeper", "attack", sk.id, { targetId: target.id });
-    }
-    if (bestRange <= 3) {
-      if (bestRange === 1) {
-        pushIntent(world, "Source Keeper", "ranged_mass_attack", sk.id, {});
-      } else {
-        pushIntent(world, "Source Keeper", "ranged_attack", sk.id, { targetId: target.id });
+  // Cache nearest source or mineral within range <= 5 in memorySourceId
+  let guardTarget: { id: string; pos: { x: number; y: number; roomName: string } } | undefined;
+  if (sk.memorySourceId) {
+    const s = world.sources[sk.memorySourceId] ?? world.minerals[sk.memorySourceId];
+    if (s && s.pos.roomName === rn) guardTarget = s;
+  }
+  if (!guardTarget) {
+    for (const s of Object.values(world.sources)) {
+      if (s.pos.roomName === rn && posRange(sk.pos.x, sk.pos.y, s.pos.x, s.pos.y) <= 5) {
+        guardTarget = s;
+        sk.memorySourceId = s.id;
+        break;
       }
     }
-    if (bestRange > 1 && sk.fatigue === 0) {
-      const dir = findNearestOpenStep(world, sk, target.pos.x, target.pos.y, pf);
-      if (dir > 0) pushIntent(world, "Source Keeper", "move", sk.id, { direction: dir });
+  }
+  if (!guardTarget) {
+    for (const m of Object.values(world.minerals)) {
+      if (m.pos.roomName === rn && posRange(sk.pos.x, sk.pos.y, m.pos.x, m.pos.y) <= 5) {
+        guardTarget = m;
+        sk.memorySourceId = m.id;
+        break;
+      }
     }
-    return;
   }
 
-  // Guard nearest source or mineral to home lair (or current position)
-  const anchor = (sk.lairId ? world.structures[sk.lairId]?.pos : undefined) ?? sk.pos;
-  let guardPos: { x: number; y: number } | null = null;
-  let bestAnchorDist = Infinity;
-  for (const s of Object.values(world.sources)) {
-    if (s.pos.roomName !== rn) continue;
-    const d = posRange(anchor.x, anchor.y, s.pos.x, s.pos.y);
-    if (d < bestAnchorDist) {
-      bestAnchorDist = d;
-      guardPos = s.pos;
-    }
-  }
-  for (const m of Object.values(world.minerals)) {
-    if (m.pos.roomName !== rn) continue;
-    const d = posRange(anchor.x, anchor.y, m.pos.x, m.pos.y);
-    if (d < bestAnchorDist) {
-      bestAnchorDist = d;
-      guardPos = m.pos;
-    }
-  }
-  if (guardPos && posRange(sk.pos.x, sk.pos.y, guardPos.x, guardPos.y) > 1 && sk.fatigue === 0) {
-    const dir = findNearestOpenStep(world, sk, guardPos.x, guardPos.y, pf);
+  if (guardTarget && posRange(guardTarget.pos.x, guardTarget.pos.y, sk.pos.x, sk.pos.y) > 1 && sk.fatigue === 0) {
+    const dir = findNearestOpenStep(world, sk, guardTarget.pos.x, guardTarget.pos.y, pf);
     if (dir > 0) pushIntent(world, "Source Keeper", "move", sk.id, { direction: dir });
+  }
+
+  if (hostilesInMelee.length > 0) {
+    let meleeTarget = hostilesInMelee[0];
+    for (let i = 1; i < hostilesInMelee.length; i++) {
+      if (hostilesInMelee[i].hits < meleeTarget.hits) meleeTarget = hostilesInMelee[i];
+    }
+    pushIntent(world, "Source Keeper", "attack", sk.id, { targetId: meleeTarget.id });
+  }
+
+  if (hostilesInRanged.length > 0) {
+    const damageByRange = [10, 10, 4, 1];
+    let massDamage = 0;
+    let rangedTarget = hostilesInRanged[0];
+    for (let i = 0; i < hostilesInRanged.length; i++) {
+      const c = hostilesInRanged[i];
+      massDamage += damageByRange[posRange(sk.pos.x, sk.pos.y, c.pos.x, c.pos.y)];
+      if (c.hits < rangedTarget.hits) rangedTarget = c;
+    }
+    if (massDamage > 13) {
+      pushIntent(world, "Source Keeper", "ranged_mass_attack", sk.id, {});
+    } else {
+      pushIntent(world, "Source Keeper", "ranged_attack", sk.id, { targetId: rangedTarget.id });
+    }
   }
 }
 
@@ -195,25 +277,25 @@ function runInvaderCreep(
 }
 
 export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?: Set<string>): void {
-  // 1. Source Keepers lair respawns
+  // 1. Source Keepers lair respawns (N2 — exact port of @screeps/engine keeper-lairs/tick.js)
   if (world.config.enableKeepers) {
     for (const s of Object.values(world.structures)) {
       if (s.structureType !== "keeperLair") continue;
-      const aliveKeeper = Object.values(world.creeps).find(
-        (c) => c.ownerId === "Source Keeper" && c.lairId === s.id,
+      const expectedName = `Keeper${s.id}`;
+      const keeper = Object.values(world.creeps).find(
+        (c) => c.ownerId === "Source Keeper" && (c.name === expectedName || c.lairId === s.id),
       );
-      if (aliveKeeper) {
-        s.ticksToSpawn = undefined;
+      if (s.ticksToSpawn === undefined || s.ticksToSpawn === null) {
+        if (!keeper || keeper.hits < 5000) {
+          s.ticksToSpawn = C.ENERGY_REGEN_TIME;
+        }
         continue;
       }
-      if (s.ticksToSpawn === undefined || s.ticksToSpawn === null) {
-        s.ticksToSpawn = 300;
-      } else if (s.ticksToSpawn > 0) {
-        s.ticksToSpawn -= 1;
-      }
+      if (s.ticksToSpawn > 0) s.ticksToSpawn -= 1;
       if (s.ticksToSpawn <= 0) {
+        if (keeper) delete world.creeps[keeper.id];
         spawnCreepRecord(world, {
-          name: `Keeper_${world.time}_${s.id.slice(-4)}`,
+          name: expectedName,
           ownerId: "Source Keeper",
           pos: { ...s.pos },
           body: SK_BODY,
@@ -423,29 +505,81 @@ function tickEffects(effects: Array<{ ticksRemaining: number }>): void {
   }
 }
 
-function spawnInvaderWave(world: WorldState, roomName: string): void {
+// N3: Ported from github.com/screeps/backend-local/blob/master/lib/cronjobs.js (createRaid / createCreep)
+export function spawnInvaderWave(world: WorldState, roomName: string, controllerLevel = 0): CreepState[] {
   const room = world.rooms[roomName];
-  if (!room) return;
-  let spawnPos = { x: 2, y: 25, roomName };
-  for (let y = 1; y < 49; y++) {
-    if ((room.terrain[y * 50 + 0] & 1) === 0) {
-      spawnPos = { x: 1, y, roomName };
-      break;
-    }
+  if (!room) return [];
+  const rng = createPrng((world.seed ^ (world.time * 2654435761)) >>> 0);
+  const exits: Array<[number, number]> = [];
+  for (let i = 1; i < 49; i++) {
+    if ((room.terrain[i] & 1) === 0) exits.push([i, 0]);
+    if ((room.terrain[49 * 50 + i] & 1) === 0) exits.push([i, 49]);
+    if ((room.terrain[i * 50] & 1) === 0) exits.push([0, i]);
+    if ((room.terrain[i * 50 + 49] & 1) === 0) exits.push([49, i]);
   }
-  const comps = [
-    ["tough", "tough", "ranged_attack", "ranged_attack", "move", "move"],
-    ["heal", "heal", "move", "move"],
-  ];
-  comps.forEach((body, idx) => {
-    spawnCreepRecord(world, {
-      name: `Invader_${world.time}_${idx}`,
-      ownerId: "Invader",
-      pos: { x: Math.min(48, spawnPos.x + idx), y: spawnPos.y, roomName },
-      body,
-      roleHint: idx === 0 ? "archer" : "healer",
-    });
-  });
+  if (exits.length === 0) exits.push([2, 25]);
+
+  const isCenter = room.roomType === "sk";
+  const size = controllerLevel >= 4 ? "big" : "small";
+  let max = 1;
+  let count = 1;
+  let boostChance = 0.5;
+  if (rng() > 0.9 || isCenter) {
+    max = 2;
+    boostChance = size === "big" ? 0 : 0.5;
+    if (rng() > 0.8 || isCenter) {
+      max = 5;
+      if (size === "big") {
+        if (controllerLevel < 6) max = 2;
+        else if (controllerLevel < 7) max = 3;
+        else if (controllerLevel < 8) { boostChance = 0.4; max = 3; }
+        else { boostChance = 0.4; max = 5; }
+      }
+    }
+    count = Math.min(exits.length, Math.floor(rng() * (max - 1)) + 2);
+  }
+
+  const spawned: CreepState[] = [];
+  let lastSq: [number, number] | null = null;
+  for (let i = 0; i < count; i++) {
+    const subtype =
+      i === 0 && !isCenter
+        ? "Melee"
+        : i === 0 || ((i === 1 || (i === 2 && count === 5)) && rng() > 0.5)
+          ? "Ranged"
+          : "Healer";
+    const key = `${size}${subtype}`;
+    const body = INVADER_BODIES[key];
+    let idx = 0;
+    if (lastSq) {
+      let best = Infinity;
+      for (let j = 0; j < exits.length; j++) {
+        const d = Math.max(Math.abs(exits[j][0] - lastSq[0]), Math.abs(exits[j][1] - lastSq[1]));
+        if (d < best) { best = d; idx = j; }
+      }
+    } else {
+      idx = Math.floor(rng() * exits.length);
+    }
+    const sq = exits.splice(idx, 1)[0] ?? [2, 25];
+    lastSq = sq;
+    const boosted = rng() < boostChance;
+    const boosts = boosted
+      ? isCenter
+        ? { heal: "XLHO2", ranged_attack: "XKHO2", work: "XZH2O", attack: "XUH2O", tough: "XGHO2" }
+        : { heal: "LO", ranged_attack: "KO", work: "ZH", attack: "UH", tough: "GO" }
+      : undefined;
+    spawned.push(
+      spawnCreepRecord(world, {
+        name: `invader_${roomName}_${world.time}_${i}`,
+        ownerId: "Invader",
+        pos: { x: sq[0], y: sq[1], roomName },
+        body,
+        boosts,
+        roleHint: subtype === "Healer" ? "healer" : subtype === "Ranged" ? "archer" : "melee",
+      }),
+    );
+  }
+  return spawned;
 }
 
 function tickInvaderCore(world: WorldState, core: StructureState): void {
@@ -470,19 +604,9 @@ function tickInvaderCore(world: WorldState, core: StructureState): void {
       return;
     }
   }
-  // Level 0 cores reserve neutral controllers; higher levels spawn stronghold defenders periodically.
-  if (level === 0 && world.time % 5 === 0) {
-    const ctrl = Object.values(world.structures).find(
-      (s) => s.pos.roomName === core.pos.roomName && s.structureType === "controller",
-    );
-    if (ctrl && !ctrl.ownerId) {
-      ctrl.reservation = {
-        username: "Invader",
-        ownerId: "Invader",
-        ticksToEnd: Math.min(C.CONTROLLER_RESERVE_MAX, (ctrl.reservation?.ticksToEnd ?? 0) + C.INVADER_CORE_CONTROLLER_POWER),
-      };
-    }
-  } else if (level >= 2) {
+  // Level 0 cores reserve via emitNpcIntents + invader_core_reserve intent (N4);
+  // higher levels spawn stronghold defenders periodically.
+  if (level >= 2) {
     const existing = Object.values(world.creeps).filter(
       (c) => c.pos.roomName === core.pos.roomName && c.ownerId === "Invader",
     ).length;
