@@ -83,6 +83,9 @@ export interface RunInsert {
   is_holdout?: number;
   safe_mode_ticks?: number;
   first_rampart_lost_tick?: number | null;
+  first_line_rampart_lost_tick?: number | null;
+  lowest_line_rampart_hits?: number | null;
+  lowest_built_rampart_hits?: number | null;
   entry_x?: number | null;
   entry_y?: number | null;
   entry_reason?: string | null;
@@ -116,6 +119,9 @@ const ALLOWED_SORT_COLS = new Set([
   "breach_tick",
   "core_lost_tick",
   "lowest_rampart_hits",
+  "lowest_line_rampart_hits",
+  "lowest_built_rampart_hits",
+  "first_line_rampart_lost_tick",
   "spawn_energy_spent",
   "attacker_losses",
   "id",
@@ -217,6 +223,9 @@ export class SimDatabase {
         is_holdout INTEGER NOT NULL DEFAULT 0,
         safe_mode_ticks INTEGER NOT NULL DEFAULT 0,
         first_rampart_lost_tick INTEGER,
+        first_line_rampart_lost_tick INTEGER,
+        lowest_line_rampart_hits INTEGER,
+        lowest_built_rampart_hits INTEGER,
         entry_x INTEGER,
         entry_y INTEGER,
         entry_reason TEXT,
@@ -302,6 +311,9 @@ export class SimDatabase {
       ["is_holdout", "INTEGER NOT NULL DEFAULT 0"],
       ["safe_mode_ticks", "INTEGER NOT NULL DEFAULT 0"],
       ["first_rampart_lost_tick", "INTEGER"],
+      ["first_line_rampart_lost_tick", "INTEGER"],
+      ["lowest_line_rampart_hits", "INTEGER"],
+      ["lowest_built_rampart_hits", "INTEGER"],
       ["entry_x", "INTEGER"],
       ["entry_y", "INTEGER"],
       ["entry_reason", "TEXT"],
@@ -367,7 +379,8 @@ export class SimDatabase {
         breach_tick, core_lost_tick, lowest_rampart_hits, spawn_energy_spent, safe_modes_used,
         attacker_losses, attacker_cost_json, defender_cpu_avg, defender_cpu_max,
         match_key, map_id, shape_tags_json, is_holdout,
-        safe_mode_ticks, first_rampart_lost_tick, entry_x, entry_y, entry_reason,
+        safe_mode_ticks, first_rampart_lost_tick, first_line_rampart_lost_tick,
+        lowest_line_rampart_hits, lowest_built_rampart_hits, entry_x, entry_y, entry_reason,
         console_results_json, bot_console_by_seat_json, seat_stats_json
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
@@ -384,6 +397,7 @@ export class SimDatabase {
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
+        ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?
       )
@@ -405,6 +419,7 @@ export class SimDatabase {
       run.attacker_cost_json ?? "{}", run.defender_cpu_avg ?? 0, run.defender_cpu_max ?? 0,
       run.match_key ?? null, run.map_id ?? null, run.shape_tags_json ?? "[]", run.is_holdout ?? 0,
       run.safe_mode_ticks ?? 0, run.first_rampart_lost_tick ?? null,
+      run.first_line_rampart_lost_tick ?? null, run.lowest_line_rampart_hits ?? null, run.lowest_built_rampart_hits ?? null,
       run.entry_x ?? null, run.entry_y ?? null, run.entry_reason ?? null,
       run.console_results_json ?? "[]", run.bot_console_by_seat_json ?? "{}", run.seat_stats_json ?? "{}",
     );

@@ -52,9 +52,20 @@ function dirFromDelta(dx, dy) {
 }
 
 function parsePairKey(name) {
-  var m = name.match(/_(w\d+)_(?:[a-zA-Z]+)(\d+)$/);
+  var m = name.match(/_(w\d+(?:p\d+)?)_(?:[a-zA-Z]+)(\d+)$/);
   if (m) return m[1] + "_" + m[2];
   return null;
+}
+
+function getTargetInfo(name, plan) {
+  var m = name.match(/_w\d+p(\d+)_/);
+  var idx = m ? Number(m[1]) : 0;
+  if (plan.targets && plan.targets[idx]) return plan.targets[idx];
+  return {
+    x: plan.targetPos ? plan.targetPos.x : null,
+    y: plan.targetPos ? plan.targetPos.y : null,
+    side: plan.entrySide || "left",
+  };
 }
 
 function hasEffect(obj, eff) {
@@ -236,12 +247,12 @@ function stepByDistField(creep, geom, dist, occupied) {
 function stepRetreatStaging(creep, side, idx) {
   var outDir = exitDirForSide(side);
   var depth = side === "left" ? 49 - creep.pos.x : side === "right" ? creep.pos.x : side === "top" ? 49 - creep.pos.y : creep.pos.y;
-  if (depth >= 4 && !isOnBorder(creep.pos)) return;
+  if (depth >= 7 && !isOnBorder(creep.pos)) return;
   var terrain = creep.room.getTerrain();
-  var lateral = (idx % 3) - 1;
+  var lateral = (idx % 5) - 2;
   var dx = outDir === LEFT ? -1 : outDir === RIGHT ? 1 : lateral;
   var dy = outDir === TOP ? -1 : outDir === BOTTOM ? 1 : lateral;
-  var cands = [[dx, dy], [dx, 0], [0, dy]];
+  var cands = [[dx, dy], [dx, 0], [0, dy], [dx, lateral ? (lateral > 0 ? 1 : -1) : 1], [lateral ? (lateral > 0 ? 1 : -1) : 1, dy]];
   for (var i = 0; i < cands.length; i++) {
     var nx = creep.pos.x + cands[i][0], ny = creep.pos.y + cands[i][1];
     if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
@@ -250,13 +261,43 @@ function stepRetreatStaging(creep, side, idx) {
   creep.move(outDir);
 }
 
+function stepEnterTarget(creep, targetRoomName, side, geom, occupied, idx) {
+  var inDir = oppositeDir(exitDirForSide(side));
+  var terrain = creep.room.getTerrain();
+  var dx = inDir === LEFT ? -1 : inDir === RIGHT ? 1 : 0;
+  var dy = inDir === TOP ? -1 : inDir === BOTTOM ? 1 : 0;
+  var cands = dx !== 0 ? [[dx, 0], [dx, -1], [dx, 1]] : [[0, dy], [-1, dy], [1, dy]];
+  if (creep.room.name === targetRoomName && geom) {
+    for (var i = 0; i < cands.length; i++) {
+      var nx = creep.pos.x + cands[i][0], ny = creep.pos.y + cands[i][1];
+      if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
+      var nIdx = ny * 50 + nx;
+      if (geom.standable[nIdx] && geom.outside[nIdx] && !occupied[nIdx]) {
+        creep.move(dirFromDelta(cands[i][0], cands[i][1]));
+        return;
+      }
+    }
+    creep.move(inDir);
+    return;
+  }
+  if ((stallByCreep[creep.name] || 0) >= 1) {
+    var lat = (idx % 2 === 0 ? 1 : -1);
+    var lx = dx !== 0 ? 0 : lat, ly = dy !== 0 ? 0 : lat;
+    var tx = creep.pos.x + lx, ty = creep.pos.y + ly;
+    if (tx >= 1 && tx <= 48 && ty >= 1 && ty <= 48 && terrain.get(tx, ty) !== TERRAIN_MASK_WALL) {
+      creep.move(dirFromDelta(lx, ly));
+      return;
+    }
+  }
+  creep.move(inDir);
+}
+
 module.exports.loop = function () {
   var plan = getPlan();
   var targetRoomName = plan.targetRoom;
   var side = plan.entrySide || "left";
   var threshold = typeof plan.retreatThreshold === "number" ? plan.retreatThreshold : 0.65;
   var outDir = exitDirForSide(side);
-  var inDir = oppositeDir(outDir);
   var targetRoom = Game.rooms[targetRoomName];
   if (targetRoom && targetRoom.controller) {
     if (targetRoom.controller.safeMode > 0) safeModeUntilTick = Game.time + targetRoom.controller.safeMode;
@@ -271,7 +312,7 @@ module.exports.loop = function () {
     return;
   }
 
-  var all = [], fighters = [], healers = [];
+  var all = [], fighters = [], healers = [], livePcs = [];
   for (var i = 0; i < creepNames.length; i++) {
     var c = Game.creeps[creepNames[i]];
     if (c.spawning) continue;
@@ -293,23 +334,28 @@ module.exports.loop = function () {
   if (targetRoom) {
     var roomCreeps = targetRoom.find(FIND_CREEPS);
     for (var oc = 0; oc < roomCreeps.length; oc++) occupied[roomCreeps[oc].pos.y * 50 + roomCreeps[oc].pos.x] = 1;
+    var roomPcs = targetRoom.find(FIND_POWER_CREEPS);
+    for (var op = 0; op < roomPcs.length; op++) occupied[roomPcs[op].pos.y * 50 + roomPcs[op].pos.x] = 1;
   }
   var moveExit = function (cr) {
     if (geom && !stepByDistField(cr, geom, geom.distToExit, occupied)) cr.move(outDir);
     else if (!geom) cr.move(outDir);
   };
 
-  // PowerCreep logic: retreat on safeMode or low HP, enable room if reachable, disrupt towers/spawns.
+  // PowerCreep logic: hold in staging if controller is walled & not yet power-enabled; disrupt towers/spawns once open.
+  var ctrlGlobal = targetRoom ? targetRoom.controller : null;
   for (var pi = 0; pi < pcNames.length; pi++) {
     var pc = Game.powerCreeps[pcNames[pi]];
-    if (!pc.ticksToLive) continue;
-    if (safeMode || pc.hits < pc.hitsMax * 0.5) {
-      if (pc.room && pc.room.name === targetRoomName) moveExit(pc);
-      else if (pc.room) stepRetreatStaging(pc, side, 0);
+    if (!pc.ticksToLive || !pc.room) continue;
+    livePcs.push(pc);
+    var pcStuckWalled = Boolean(ctrlGlobal && !ctrlGlobal.isPowerEnabled && geom && !geom.hasStand(ctrlGlobal.pos.x, ctrlGlobal.pos.y));
+    if (safeMode || pc.hits < pc.hitsMax * 0.5 || pcStuckWalled) {
+      if (pc.room.name === targetRoomName) moveExit(pc);
+      else stepRetreatStaging(pc, side, 0);
       continue;
     }
-    if (!pc.room || pc.room.name !== targetRoomName || isOnBorder(pc.pos)) {
-      pc.move(inDir);
+    if (pc.room.name !== targetRoomName || isOnBorder(pc.pos)) {
+      stepEnterTarget(pc, targetRoomName, side, geom, occupied, 0);
       continue;
     }
     var ctrl = pc.room.controller;
@@ -374,13 +420,14 @@ module.exports.loop = function () {
     else if (!anyHurt && !safeMode) retreatByPair[pr.key] = false;
   }
 
-  // Cross-pair healing.
+  // Cross-pair healing (including live PowerCreeps).
+  var healPool = all.concat(livePcs);
   for (var ch = 0; ch < healers.length; ch++) {
     var hc = healers[ch];
     var bestNear = null, bestNR = 1, bestR = null, bestRR = 1;
-    for (var ti = 0; ti < all.length; ti++) {
-      var cand = all[ti];
-      if (cand.room.name !== hc.room.name || cand.hits >= cand.hitsMax) continue;
+    for (var ti = 0; ti < healPool.length; ti++) {
+      var cand = healPool[ti];
+      if (!cand.room || cand.room.name !== hc.room.name || cand.hits >= cand.hitsMax) continue;
       var ratio = cand.hits / cand.hitsMax, r = hc.pos.getRangeTo(cand);
       if (r <= 1 && ratio < bestNR) { bestNear = cand; bestNR = ratio; }
       else if (r <= 3 && ratio < bestRR) { bestR = cand; bestRR = ratio; }
@@ -397,7 +444,8 @@ module.exports.loop = function () {
       for (var rci = 0; rci < geom.reachableCores.length; rci++) targetOrder.push(geom.reachableCores[rci].obj);
       for (var roi = 0; roi < geom.reachableOthers.length; roi++) targetOrder.push(geom.reachableOthers[roi].obj);
     } else if (geom.reachableBarriers.length > 0) {
-      var ref = plan.targetPos || null;
+      var leadInfo = getTargetInfo(fighters[0] ? fighters[0].name : all[0].name, plan);
+      var ref = (leadInfo.x !== null && leadInfo.y !== null) ? leadInfo : (plan.targetPos || null);
       var primary = geom.reachableBarriers[0];
       if (ref) {
         var bestD = 999;
@@ -441,12 +489,14 @@ module.exports.loop = function () {
 
   for (var qi = 0; qi < pairs.length; qi++) {
     var pair = pairs[qi], isRet = Boolean(retreatByPair[pair.key]), fg = pair.fighter, hl = pair.healer;
+    var pRef = fg || hl;
+    var pSide = pRef ? (getTargetInfo(pRef.name, plan).side || side) : side;
     if (fg) {
       if (isRet) {
         if (fg.room.name === targetRoomName) moveExit(fg);
-        else stepRetreatStaging(fg, side, qi * 2);
+        else stepRetreatStaging(fg, pSide, qi * 2);
       } else if (fg.room.name !== targetRoomName || isOnBorder(fg.pos)) {
-        fg.move(inDir);
+        stepEnterTarget(fg, targetRoomName, pSide, geom, occupied, qi * 2);
       } else {
         var asgn = assignment[fg.name];
         if (asgn && asgn.target) {
@@ -475,9 +525,9 @@ module.exports.loop = function () {
     if (hl) {
       if (isRet) {
         if (hl.room.name === targetRoomName) moveExit(hl);
-        else stepRetreatStaging(hl, side, qi * 2 + 1);
+        else stepRetreatStaging(hl, pSide, qi * 2 + 1);
       } else if (hl.room.name !== targetRoomName || isOnBorder(hl.pos)) {
-        hl.move(inDir);
+        stepEnterTarget(hl, targetRoomName, pSide, geom, occupied, qi * 2 + 1);
       } else if (fg && fg.room.name === targetRoomName && geom && hl.fatigue === 0) {
         if (hl.pos.getRangeTo(fg) > 1 || reservedSlots[hl.pos.y * 50 + hl.pos.x]) {
           hl.moveTo(fg, { range: 1, reusePath: 0, maxRooms: 1, ignoreCreeps: false });

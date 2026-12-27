@@ -48,9 +48,24 @@ export type WavesSpec =
   | { kind: "budget"; energy: number }
   | { kind: "continuous" };
 
+export interface WaveAlternateTargetSpec {
+  targetPos: { x: number; y: number };
+  standPos?: { x: number; y: number };
+  roomName: string;
+  edge: "top" | "right" | "bottom" | "left";
+  positions?: Array<{ x: number; y: number }>;
+  nearPos?: { x: number; y: number };
+  secondaryRoomName?: string;
+  secondaryEdge?: "top" | "right" | "bottom" | "left";
+  secondaryPositions?: Array<{ x: number; y: number }>;
+  secondaryNearPos?: { x: number; y: number };
+  reason?: string;
+}
+
 export interface WaveReinforcementSpec {
   ownerId: string;
   roomName: string;
+  targetRoomName?: string;
   startTick: number;
   interval: number;
   travelDistance?: number;
@@ -62,10 +77,12 @@ export interface WaveReinforcementSpec {
   positions?: Array<{ x: number; y: number }>;
   nearPos?: { x: number; y: number };
   creeps: WaveCreepSpec[];
+  secondaryRoomName?: string;
   secondaryEdge?: "top" | "right" | "bottom" | "left";
   secondaryPositions?: Array<{ x: number; y: number }>;
   secondaryNearPos?: { x: number; y: number };
   secondaryCreeps?: WaveCreepSpec[];
+  alternateTargets?: WaveAlternateTargetSpec[];
   respectSafeMode?: boolean;
   namePrefix?: string;
 }
@@ -96,6 +113,7 @@ export type ScriptedEvent =
       x?: number;
       y?: number;
       edge?: "top" | "right" | "bottom" | "left";
+      nearPos?: { x: number; y: number };
       ops?: number;
       powers?: Record<number, number>;
     }

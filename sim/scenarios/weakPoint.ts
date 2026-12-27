@@ -2,6 +2,7 @@
 
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { decodeTerrain, type RoomBlueprint } from "../maps/mapGenerator.ts";
+import { computeOutsideReachableForBlueprint } from "../maps/reachability.ts";
 import type { AttackPlanName, EntrySide } from "./attackPlans.ts";
 
 export interface WeakPointCandidate {
@@ -39,6 +40,35 @@ export interface OverlayGeometryComparison {
 
 const SIDES: readonly EntrySide[] = ["top", "right", "bottom", "left"];
 
+function tieHash(seed: number, x: number, y: number): number {
+  let h = (seed ^ Math.imul(x + 17, 73856093) ^ Math.imul(y + 31, 19349663)) >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x7feb352d) >>> 0;
+  h ^= h >>> 15;
+  return h >>> 0;
+}
+
+export function toNeighborStagingPositions(
+  side: EntrySide,
+  positions: Array<{ x: number; y: number }>,
+  isQuad: boolean,
+): Array<{ x: number; y: number }> {
+  if (!isQuad) {
+    return positions.map((p) => {
+      if (side === "top") return { x: p.x, y: 48 };
+      if (side === "bottom") return { x: p.x, y: 1 };
+      if (side === "left") return { x: 48, y: p.y };
+      return { x: 1, y: p.y };
+    });
+  }
+  return positions.map((p) => {
+    if (side === "top") return { x: p.x, y: p.y <= 1 ? 48 : 47 };
+    if (side === "bottom") return { x: p.x, y: p.y >= 48 ? 1 : 2 };
+    if (side === "left") return { x: p.x <= 1 ? 48 : 47, y: p.y };
+    return { x: p.x >= 48 ? 1 : 2, y: p.y };
+  });
+}
+
 function towerDamageAtRange(range: number): number {
   if (range <= C.TOWER_OPTIMAL_RANGE) return C.TOWER_POWER_ATTACK;
   if (range >= C.TOWER_FALLOFF_RANGE) {
@@ -73,12 +103,12 @@ interface RoomGeometry {
 
 function buildRoomGeometry(roomBp: RoomBlueprint, defenderId: string): RoomGeometry {
   const terrain = decodeTerrain(roomBp.terrainEncoded);
-  const blocked = new Uint8Array(2500);
+  const reach = computeOutsideReachableForBlueprint(roomBp, defenderId);
+  const blocked = reach.blocked;
+  const outsideReachable = reach.outside;
   const standable = new Uint8Array(2500);
   for (let i = 0; i < 2500; i++) {
-    const isWall = (terrain[i] & 1) !== 0;
-    if (isWall) blocked[i] = 1;
-    else standable[i] = 1;
+    if (!blocked[i]) standable[i] = 1;
   }
 
   for (const s of roomBp.sources ?? []) {
@@ -99,7 +129,6 @@ function buildRoomGeometry(roomBp: RoomBlueprint, defenderId: string): RoomGeome
     const st = s.structureType;
     const hits = s.hits ?? (st === "constructedWall" || st === "rampart" ? 1 : 0);
     if (st === "constructedWall" || (st === "rampart" && s.ownerId === defenderId && !s.isPublic)) {
-      blocked[idx] = 1;
       standable[idx] = 0;
       const prev = barrierAt.get(idx);
       if (!prev || hits < prev.hits) {
@@ -122,7 +151,6 @@ function buildRoomGeometry(roomBp: RoomBlueprint, defenderId: string): RoomGeome
     }
   }
 
-  const outsideReachable = new Uint8Array(2500);
   const distFromSide: Record<EntrySide, Int16Array> = {
     top: new Int16Array(2500).fill(-1),
     right: new Int16Array(2500).fill(-1),
@@ -141,7 +169,6 @@ function buildRoomGeometry(roomBp: RoomBlueprint, defenderId: string): RoomGeome
       const idx = by * 50 + bx;
       if (!blocked[idx] && dist[idx] === -1) {
         dist[idx] = 0;
-        outsideReachable[idx] = 1;
         queue[tail++] = idx;
       }
     }
@@ -160,7 +187,6 @@ function buildRoomGeometry(roomBp: RoomBlueprint, defenderId: string): RoomGeome
           const nIdx = ny * 50 + nx;
           if (!blocked[nIdx] && dist[nIdx] === -1) {
             dist[nIdx] = nd;
-            outsideReachable[nIdx] = 1;
             queue[tail++] = nIdx;
           }
         }
@@ -228,7 +254,7 @@ function computeSpawnPositions(
     const ay = side === "top" ? 1 : side === "bottom" ? 48 : k;
     if ((geom.terrain[by * 50 + bx] & 1) !== 0) continue;
     const aIdx = ay * 50 + ax;
-    if (!geom.standable[aIdx]) continue;
+    if (!geom.standable[aIdx] || !geom.outsideReachable[aIdx]) continue;
     const d = dist[aIdx];
     if (d >= 0) apron.push({ x: ax, y: ay, d });
   }
@@ -245,7 +271,7 @@ function computeSpawnPositions(
     for (let o = 0; o < 2; o++) {
       const bx = side === "left" ? 0 : side === "right" ? 49 : qx + o;
       const by = side === "top" ? 0 : side === "bottom" ? 49 : qy + o;
-      if ((geom.terrain[by * 50 + bx] & 1) !== 0) {
+      if ((geom.terrain[by * 50 + bx] & 1) !== 0 || !geom.outsideReachable[by * 50 + bx]) {
         borderOpen = false;
         break;
       }
@@ -256,7 +282,7 @@ function computeSpawnPositions(
     for (let dy = 0; dy < 2; dy++) {
       for (let dx = 0; dx < 2; dx++) {
         const idx = (qy + dy) * 50 + (qx + dx);
-        if (!geom.standable[idx] || dist[idx] < 0) {
+        if (!geom.standable[idx] || !geom.outsideReachable[idx] || dist[idx] < 0) {
           ok = false;
           break;
         }
@@ -412,11 +438,12 @@ function buildFallbackCandidate(geom: RoomGeometry, roomBp: RoomBlueprint): Weak
 
 export function analyzeWeakPoints(
   roomBp: RoomBlueprint,
-  opts?: { defenderId?: string; planName?: AttackPlanName; maxCandidates?: number },
+  opts?: { defenderId?: string; planName?: AttackPlanName; maxCandidates?: number; seed?: number },
 ): WeakPointCandidate[] {
   const defenderId = opts?.defenderId ?? "blue";
   const planName = opts?.planName;
   const maxCandidates = Math.max(1, opts?.maxCandidates ?? 3);
+  const tieSeed = opts?.seed ?? 0;
   const geom = buildRoomGeometry(roomBp, defenderId);
 
   // Special case: tower-drain enters from the open side closest to defender towers.
@@ -647,9 +674,12 @@ export function analyzeWeakPoints(
 
   outerBarriers.sort(
     (a, b) =>
-      a.cand.score - b.cand.score ||
+      (Math.abs(a.cand.score - b.cand.score) < 1e-4 ? 0 : a.cand.score - b.cand.score) ||
       a.cand.hits - b.cand.hits ||
       a.cand.towerDps - b.cand.towerDps ||
+      (tieSeed !== 0
+        ? tieHash(tieSeed, a.cand.x, a.cand.y) - tieHash(tieSeed, b.cand.x, b.cand.y)
+        : 0) ||
       a.cand.y - b.cand.y ||
       a.cand.x - b.cand.x,
   );

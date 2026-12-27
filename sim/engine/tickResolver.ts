@@ -287,8 +287,40 @@ function orderFactionIdsLikeJs(factionIds: Iterable<string>): string[] {
   return [...intKeys.map((e) => e.fid), ...otherKeys];
 }
 
+const SINGLE_SLOT_OBJECT_INTENT_KINDS = new Set([
+  "spawn_creep",
+  "spawn_cancel",
+  "spawn_set_directions",
+  "renew_creep",
+  "recycle_creep",
+  "tower_attack",
+  "tower_heal",
+  "tower_repair",
+  "rampart_set_public",
+  "link_transfer",
+  "lab_reaction",
+  "lab_reverse_reaction",
+  "lab_boost",
+  "lab_unboost",
+  "pc_move",
+  "pc_enable_room",
+  "pc_use_power",
+  "pc_transfer",
+  "pc_withdraw",
+  "pc_pickup",
+  "pc_drop",
+  "factory_produce",
+  "terminal_send",
+  "activate_safe_mode",
+  "unclaim_controller",
+  "observe_room",
+  "process_power",
+  "launch_nuke",
+]);
+
 function arbitrateIntents(intents: IntentRecord[]): IntentRecord[] {
   const byCreepKind = new Map<string, Map<string, IntentRecord>>();
+  const byObjectKind = new Map<string, IntentRecord>();
   const other: IntentRecord[] = [];
 
   for (let i = 0; i < intents.length; i++) {
@@ -299,12 +331,14 @@ function arbitrateIntents(intents: IntentRecord[]): IntentRecord[] {
       if (!slots) { slots = new Map(); byCreepKind.set(intent.actorId, slots); }
       const slot = k === "move_follow" ? "move" : k;
       slots.set(slot, intent);
+    } else if (SINGLE_SLOT_OBJECT_INTENT_KINDS.has(k)) {
+      byObjectKind.set(`${intent.actorId}\0${k}`, intent);
     } else {
       other.push(intent);
     }
   }
 
-  const out: IntentRecord[] = [...other];
+  const out: IntentRecord[] = [...other, ...byObjectKind.values()];
   for (const slots of byCreepKind.values()) {
     for (const [k, intent] of slots.entries()) {
       const blockers = ACTION_OVERRIDDEN_BY[k];

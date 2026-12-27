@@ -8,8 +8,15 @@ import {
   type StructureState,
   type WorldState,
 } from "../engine/worldState.ts";
+import { computeOutsideReachableForWorld } from "../maps/reachability.ts";
 import type { BotDriver } from "../runtime/botDrivers.ts";
-import type { DefenderSupplySpec, ScriptedEvent, WaveCreepSpec, WaveReinforcementSpec } from "../scenarios/types.ts";
+import type {
+  DefenderSupplySpec,
+  ScriptedEvent,
+  WaveAlternateTargetSpec,
+  WaveCreepSpec,
+  WaveReinforcementSpec,
+} from "../scenarios/types.ts";
 
 export interface AttackerSupplyCost {
   energy: number;
@@ -379,56 +386,69 @@ function getEdgeCandidates(
   world: WorldState,
   roomName: string,
   edge: "top" | "right" | "bottom" | "left",
+  outsideMask: Uint8Array,
   nearPos?: { x: number; y: number },
-  ownerId?: string,
-): Array<{ x: number; y: number }> {
+): { inner: Array<{ x: number; y: number }>; border: Array<{ x: number; y: number }> } {
   const room = world.rooms[roomName];
-  if (!room) return [];
-  const inner: Array<{ x: number; y: number }> = [];
-  const border: Array<{ x: number; y: number }> = [];
-  const pushIfWalkable = (list: Array<{ x: number; y: number }>, x: number, y: number) => {
-    if ((room.terrain[y * 50 + x] & 1) === 0) list.push({ x, y });
-  };
-  // Prefer tile just inside the border (1/48) so idle creeps do not exit on their spawn tick.
-  if (edge === "left") {
-    for (let y = 1; y <= 48; y++) {
-      if ((room.terrain[y * 50 + 0] & 1) === 0) pushIfWalkable(inner, 1, y);
-      pushIfWalkable(border, 0, y);
-    }
-    if (inner.length === 0) for (let y = 1; y <= 48; y++) pushIfWalkable(inner, 1, y);
-  } else if (edge === "right") {
-    for (let y = 1; y <= 48; y++) {
-      if ((room.terrain[y * 50 + 49] & 1) === 0) pushIfWalkable(inner, 48, y);
-      pushIfWalkable(border, 49, y);
-    }
-    if (inner.length === 0) for (let y = 1; y <= 48; y++) pushIfWalkable(inner, 48, y);
-  } else if (edge === "top") {
-    for (let x = 1; x <= 48; x++) {
-      if ((room.terrain[0 * 50 + x] & 1) === 0) pushIfWalkable(inner, x, 1);
-      pushIfWalkable(border, x, 0);
-    }
-    if (inner.length === 0) for (let x = 1; x <= 48; x++) pushIfWalkable(inner, x, 1);
-  } else {
-    for (let x = 1; x <= 48; x++) {
-      if ((room.terrain[49 * 50 + x] & 1) === 0) pushIfWalkable(inner, x, 48);
-      pushIfWalkable(border, x, 49);
-    }
-    if (inner.length === 0) for (let x = 1; x <= 48; x++) pushIfWalkable(inner, x, 48);
-  }
-  const baseList = inner.length > 0 ? inner : border;
-  if (!nearPos || baseList.length <= 1) return baseList;
+  if (!room) return { inner: [], border: [] };
 
-  const blocked = new Uint8Array(2500);
-  for (let i = 0; i < 2500; i++) {
-    if ((room.terrain[i] & 1) !== 0) blocked[i] = 1;
+  const collectEdge = (e: "top" | "right" | "bottom" | "left") => {
+    const inner: Array<{ x: number; y: number }> = [];
+    const border: Array<{ x: number; y: number }> = [];
+    if (e === "left") {
+      for (let y = 1; y <= 48; y++) {
+        if (outsideMask[y * 50 + 0] === 1) {
+          border.push({ x: 0, y });
+          if (outsideMask[y * 50 + 1] === 1) inner.push({ x: 1, y });
+        }
+      }
+    } else if (e === "right") {
+      for (let y = 1; y <= 48; y++) {
+        if (outsideMask[y * 50 + 49] === 1) {
+          border.push({ x: 49, y });
+          if (outsideMask[y * 50 + 48] === 1) inner.push({ x: 48, y });
+        }
+      }
+    } else if (e === "top") {
+      for (let x = 1; x <= 48; x++) {
+        if (outsideMask[0 * 50 + x] === 1) {
+          border.push({ x, y: 0 });
+          if (outsideMask[1 * 50 + x] === 1) inner.push({ x, y: 1 });
+        }
+      }
+    } else {
+      for (let x = 1; x <= 48; x++) {
+        if (outsideMask[49 * 50 + x] === 1) {
+          border.push({ x, y: 49 });
+          if (outsideMask[48 * 50 + x] === 1) inner.push({ x, y: 48 });
+        }
+      }
+    }
+    return { inner, border };
+  };
+
+  let { inner, border } = collectEdge(edge);
+  if (inner.length === 0 && border.length === 0) {
+    const seenInner = new Set<number>();
+    const seenBorder = new Set<number>();
+    for (const other of ["top", "right", "bottom", "left"] as const) {
+      if (other === edge) continue;
+      const got = collectEdge(other);
+      for (const p of got.inner) {
+        const k = p.y * 50 + p.x;
+        if (!seenInner.has(k)) { seenInner.add(k); inner.push(p); }
+      }
+      for (const p of got.border) {
+        const k = p.y * 50 + p.x;
+        if (!seenBorder.has(k)) { seenBorder.add(k); border.push(p); }
+      }
+    }
   }
-  for (const s of Object.values(world.structures)) {
-    if (s.pos.roomName !== roomName) continue;
-    const isBarrier =
-      s.structureType === "constructedWall" ||
-      (s.structureType === "rampart" && !s.isPublic && s.ownerId !== ownerId);
-    if (isBarrier) blocked[s.pos.y * 50 + s.pos.x] = 1;
+
+  if (!nearPos || (inner.length <= 1 && border.length <= 1)) {
+    return { inner, border };
   }
+
   const dist = new Int16Array(2500).fill(-1);
   const q = new Int32Array(2500);
   let head = 0;
@@ -436,11 +456,11 @@ function getEdgeCandidates(
   const startX = Math.max(0, Math.min(49, Math.floor(nearPos.x)));
   const startY = Math.max(0, Math.min(49, Math.floor(nearPos.y)));
   const startIdx = startY * 50 + startX;
-  if (!blocked[startIdx]) {
+  if (outsideMask[startIdx] === 1) {
     dist[startIdx] = 0;
     q[tail++] = startIdx;
   } else {
-    // Allow BFS to seed from non-blocked 8-neighbors when nearPos itself is a barrier tile.
+    // Seed strictly from outside-reachable 8-neighbors when nearPos itself is a barrier tile.
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         if (dx === 0 && dy === 0) continue;
@@ -448,7 +468,7 @@ function getEdgeCandidates(
         const ny = startY + dy;
         if (nx < 0 || nx > 49 || ny < 0 || ny > 49) continue;
         const nIdx = ny * 50 + nx;
-        if (!blocked[nIdx] && dist[nIdx] === -1) {
+        if (outsideMask[nIdx] === 1 && dist[nIdx] === -1) {
           dist[nIdx] = 1;
           q[tail++] = nIdx;
         }
@@ -468,24 +488,71 @@ function getEdgeCandidates(
         const nx = x + dx;
         if (nx < 0 || nx >= 50) continue;
         const nIdx = ny * 50 + nx;
-        if (!blocked[nIdx] && dist[nIdx] === -1) {
+        if (outsideMask[nIdx] === 1 && dist[nIdx] === -1) {
           dist[nIdx] = nd;
           q[tail++] = nIdx;
         }
       }
     }
   }
-  return baseList.slice().sort((a, b) => {
-    const da = dist[a.y * 50 + a.x];
-    const db = dist[b.y * 50 + b.x];
-    const ra = da >= 0 ? 0 : 1;
-    const rb = db >= 0 ? 0 : 1;
-    if (ra !== rb) return ra - rb;
-    if (da !== db) return da - db;
-    const ca = Math.max(Math.abs(a.x - startX), Math.abs(a.y - startY));
-    const cb = Math.max(Math.abs(b.x - startX), Math.abs(b.y - startY));
-    return ca - cb || a.y - b.y || a.x - b.x;
-  });
+  const sortByDist = (list: Array<{ x: number; y: number }>) =>
+    list.slice().sort((a, b) => {
+      const da = dist[a.y * 50 + a.x];
+      const db = dist[b.y * 50 + b.x];
+      const ra = da >= 0 ? 0 : 1;
+      const rb = db >= 0 ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      if (da !== db) return da - db;
+      const ca = Math.max(Math.abs(a.x - startX), Math.abs(a.y - startY));
+      const cb = Math.max(Math.abs(b.x - startX), Math.abs(b.y - startY));
+      return ca - cb || a.y - b.y || a.x - b.x;
+    });
+  return { inner: sortByDist(inner), border: sortByDist(border) };
+}
+
+function measureTargetBarriers(
+  world: WorldState,
+  roomName: string,
+  targetPos: { x: number; y: number },
+): { count: number; minHits: number } {
+  let count = 0;
+  let minHits = Infinity;
+  for (const s of Object.values(world.structures)) {
+    if (s.pos.roomName !== roomName) continue;
+    if (s.structureType !== "rampart" && s.structureType !== "constructedWall") continue;
+    if (s.hits <= 0) continue;
+    if (Math.max(Math.abs(s.pos.x - targetPos.x), Math.abs(s.pos.y - targetPos.y)) <= 2) {
+      count++;
+      if (s.hits < minHits) minHits = s.hits;
+    }
+  }
+  return { count, minHits: count > 0 ? minHits : 0 };
+}
+
+interface QueuedWaveCreep {
+  ownerId: string;
+  roomName: string;
+  edge: "top" | "right" | "bottom" | "left";
+  desired?: { x: number; y: number };
+  nearPos?: { x: number; y: number };
+  travelDistance: number;
+  spec: WaveCreepSpec;
+  waveTag?: string;
+  namePrefix?: string;
+  queuedTick: number;
+}
+
+interface QueuedPowerCreep {
+  ownerId: string;
+  roomName: string;
+  name: string;
+  className: string;
+  level: number;
+  desired?: { x: number; y: number };
+  edge: "top" | "right" | "bottom" | "left";
+  nearPos?: { x: number; y: number };
+  ops?: number;
+  powers?: Record<number, number>;
 }
 
 interface ReinforcementRuleState {
@@ -495,12 +562,17 @@ interface ReinforcementRuleState {
   spentEnergy: number;
   nextWaveTick: number;
   exhausted: boolean;
+  currentTargetIdx: number;
+  lastTargetBarrierCount: number | null;
+  lastTargetMinHits: number | null;
 }
 
 export class EventScheduler {
   private eventsByTick = new Map<number, ScriptedEvent[]>();
   private incomeRules: IncomeRuleState[] = [];
   private reinforcementRules: ReinforcementRuleState[] = [];
+  private pendingEdgeQueue: QueuedWaveCreep[] = [];
+  private pendingPowerCreepQueue: QueuedPowerCreep[] = [];
   private defaultRoomName: string;
   private waveCreepSeq = 1;
   private maxWaveTick = 0;
@@ -537,6 +609,9 @@ export class EventScheduler {
         spentEnergy: r.initialCommittedEnergy ?? 0,
         nextWaveTick: Math.max(1, Math.floor(r.startTick)),
         exhausted: false,
+        currentTargetIdx: 0,
+        lastTargetBarrierCount: null,
+        lastTargetMinHits: null,
       });
     }
     for (const ev of opts.events ?? []) {
@@ -559,6 +634,8 @@ export class EventScheduler {
     return (
       nextTick <= this.maxWaveTick ||
       activeNukes > 0 ||
+      this.pendingEdgeQueue.length > 0 ||
+      this.pendingPowerCreepQueue.length > 0 ||
       this.reinforcementRules.some((r) => !r.exhausted)
     );
   }
@@ -595,6 +672,11 @@ export class EventScheduler {
     for (const c of Object.values(world.creeps)) {
       if (c.pos.roomName === roomName) occupied.add(`${c.pos.x},${c.pos.y}`);
     }
+    for (const pc of Object.values(world.powerCreeps)) {
+      if (pc.pos && pc.ticksToLive > 0 && pc.pos.roomName === roomName) {
+        occupied.add(`${pc.pos.x},${pc.pos.y}`);
+      }
+    }
     for (const s of Object.values(world.structures)) {
       if (s.pos.roomName !== roomName) continue;
       const walkable =
@@ -612,6 +694,225 @@ export class EventScheduler {
     return occupied;
   }
 
+  private resolveOutsideSpawnPos(
+    world: WorldState,
+    roomName: string,
+    ownerId: string,
+    edge: "top" | "right" | "bottom" | "left",
+    outside: Uint8Array,
+    edgeCandidates: { inner: Array<{ x: number; y: number }>; border: Array<{ x: number; y: number }> },
+    occupied: Set<string>,
+    desired?: { x: number; y: number },
+  ): { x: number; y: number } | null {
+    const room = world.rooms[roomName];
+    if (!room) return null;
+    const isFreeOutsideWalkable = (x: number, y: number): boolean => {
+      if (x < 0 || x > 49 || y < 0 || y > 49) return false;
+      if ((room.terrain[y * 50 + x] & 1) !== 0) return false;
+      if (outside[y * 50 + x] !== 1) return false;
+      return !occupied.has(`${x},${y}`);
+    };
+    if (desired) {
+      if (isFreeOutsideWalkable(desired.x, desired.y)) return desired;
+      for (let rad = 1; rad <= 4; rad++) {
+        for (let dy = -rad; dy <= rad; dy++) {
+          for (let dx = -rad; dx <= rad; dx++) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) !== rad) continue;
+            const nx = desired.x + dx;
+            const ny = desired.y + dy;
+            if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
+            if (isFreeOutsideWalkable(nx, ny)) return { x: nx, y: ny };
+          }
+        }
+      }
+    }
+    for (let i = 0; i < edgeCandidates.inner.length; i++) {
+      const p = edgeCandidates.inner[i];
+      if (isFreeOutsideWalkable(p.x, p.y)) return p;
+    }
+    for (let i = 0; i < edgeCandidates.border.length; i++) {
+      const p = edgeCandidates.border[i];
+      if (isFreeOutsideWalkable(p.x, p.y)) return p;
+    }
+    void ownerId;
+    void edge;
+    return null;
+  }
+
+  private placeSingleWaveCreep(
+    world: WorldState,
+    item: {
+      ownerId: string;
+      roomName: string;
+      pos: { x: number; y: number };
+      travelDistance: number;
+      spec: WaveCreepSpec;
+      waveTag?: string;
+      namePrefix?: string;
+    },
+  ): { bodyCost: number; boostEnergy: number; compounds: Record<string, number> } {
+    let name = item.spec.name ?? `wave_${world.time}_${this.waveCreepSeq++}`;
+    if (item.waveTag && item.spec.name) {
+      if (/_w\d+(?:p\d+)?_/.test(item.spec.name)) {
+        name = item.spec.name.replace(/_w\d+(?:p\d+)?_/, `_${item.waveTag}_`);
+      } else {
+        const pfx = item.namePrefix ?? "w";
+        name = `${pfx}_${item.waveTag}_${item.spec.name}`;
+      }
+    }
+    if (Object.values(world.creeps).some((c) => c.ownerId === item.ownerId && c.name === name)) {
+      name = `${name}_${this.waveCreepSeq++}`;
+    }
+    const creep = spawnCreepRecord(world, {
+      name,
+      ownerId: item.ownerId,
+      pos: { x: item.pos.x, y: item.pos.y, roomName: item.roomName },
+      body: item.spec.body,
+      boosts: item.spec.boosts,
+      roleHint: item.spec.roleHint,
+    });
+    const baseTtl = item.spec.body.includes("claim") ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME;
+    creep.ticksToLive = Math.max(1, baseTtl - item.travelDistance);
+
+    const bodyCost = calcBodyCost(item.spec.body);
+    let boostedParts = 0;
+    const compounds: Record<string, number> = {};
+    if (item.spec.boosts) {
+      for (const part of item.spec.body) {
+        const comp = item.spec.boosts[part];
+        if (comp) {
+          boostedParts++;
+          compounds[comp] = (compounds[comp] ?? 0) + C.LAB_BOOST_MINERAL;
+          this.attackerSupplyCost.compounds[comp] =
+            (this.attackerSupplyCost.compounds[comp] ?? 0) + C.LAB_BOOST_MINERAL;
+        }
+      }
+    }
+    const boostEnergy = boostedParts * C.LAB_BOOST_ENERGY;
+    const fac = world.factions[item.ownerId];
+    if (fac) {
+      fac.ledger.bodyEnergyCost += bodyCost;
+      fac.ledger.boostEnergyCost += boostEnergy;
+      fac.ledger.boostMineralCost += boostedParts * C.LAB_BOOST_MINERAL;
+      fac.ledger.creepsSpawned++;
+    }
+    return { bodyCost, boostEnergy, compounds };
+  }
+
+  private placePowerCreep(
+    world: WorldState,
+    item: QueuedPowerCreep,
+    pos: { x: number; y: number },
+  ): void {
+    const storeCapacity = 100 * (item.level + 1);
+    const hitsMax = 1000 * (item.level + 1);
+    const powers: Record<number, { level: number; cooldown: number }> = {};
+    if (item.powers) {
+      for (const [pw, lvl] of Object.entries(item.powers)) {
+        powers[Number(pw)] = { level: Number(lvl), cooldown: 0 };
+      }
+    }
+    const id = world.ids.nextId();
+    world.powerCreeps[id] = {
+      id,
+      name: item.name,
+      ownerId: item.ownerId,
+      className: item.className,
+      level: item.level,
+      pos: { x: pos.x, y: pos.y, roomName: item.roomName },
+      hits: hitsMax,
+      hitsMax,
+      store: item.ops ? { ops: Math.min(storeCapacity, item.ops) } : {},
+      storeCapacity,
+      ticksToLive: C.POWER_CREEP_LIFE_TIME,
+      spawnCooldownTime: 0,
+      powers,
+      notifyWhenAttacked: true,
+      effects: [],
+    };
+  }
+
+  private drainPendingQueues(world: WorldState): void {
+    if (this.pendingEdgeQueue.length > 0) {
+      const remaining: QueuedWaveCreep[] = [];
+      const ctxCache = new Map<string, { outside: Uint8Array; occupied: Set<string> }>();
+      const getCtx = (rn: string, ownerId: string) => {
+        const key = `${rn}|${ownerId}`;
+        let ctx = ctxCache.get(key);
+        if (!ctx) {
+          ctx = {
+            outside: computeOutsideReachableForWorld(world, rn, ownerId).outside,
+            occupied: this.buildOccupiedSet(world, rn, ownerId),
+          };
+          ctxCache.set(key, ctx);
+        }
+        return ctx;
+      };
+      for (let i = 0; i < this.pendingEdgeQueue.length; i++) {
+        const item = this.pendingEdgeQueue[i];
+        if (!world.rooms[item.roomName]) continue;
+        const ctx = getCtx(item.roomName, item.ownerId);
+        const edgeCandidates = getEdgeCandidates(world, item.roomName, item.edge, ctx.outside, item.nearPos);
+        const pos = this.resolveOutsideSpawnPos(
+          world,
+          item.roomName,
+          item.ownerId,
+          item.edge,
+          ctx.outside,
+          edgeCandidates,
+          ctx.occupied,
+          item.desired,
+        );
+        if (!pos) {
+          remaining.push(item);
+          continue;
+        }
+        ctx.occupied.add(`${pos.x},${pos.y}`);
+        const placed = this.placeSingleWaveCreep(world, {
+          ownerId: item.ownerId,
+          roomName: item.roomName,
+          pos,
+          travelDistance: item.travelDistance,
+          spec: item.spec,
+          waveTag: item.waveTag,
+          namePrefix: item.namePrefix,
+        });
+        this.attackerSupplyCost.bodyEnergy += placed.bodyCost;
+        this.attackerSupplyCost.boostEnergy += placed.boostEnergy;
+        this.attackerSupplyCost.energy += placed.bodyCost + placed.boostEnergy;
+        this.attackerSupplyCost.creepsSpawned++;
+      }
+      this.pendingEdgeQueue = remaining;
+    }
+
+    if (this.pendingPowerCreepQueue.length > 0) {
+      const remainingPc: QueuedPowerCreep[] = [];
+      for (let i = 0; i < this.pendingPowerCreepQueue.length; i++) {
+        const item = this.pendingPowerCreepQueue[i];
+        if (!world.rooms[item.roomName]) continue;
+        const outside = computeOutsideReachableForWorld(world, item.roomName, item.ownerId).outside;
+        const occupied = this.buildOccupiedSet(world, item.roomName, item.ownerId);
+        const edgeCandidates = getEdgeCandidates(world, item.roomName, item.edge, outside, item.nearPos);
+        const pos = this.resolveOutsideSpawnPos(
+          world,
+          item.roomName,
+          item.ownerId,
+          item.edge,
+          outside,
+          edgeCandidates,
+          occupied,
+          item.desired,
+        );
+        if (!pos) {
+          remainingPc.push(item);
+          continue;
+        }
+        this.placePowerCreep(world, item, pos);
+      }
+      this.pendingPowerCreepQueue = remainingPc;
+    }
+  }
+
   private spawnWaveBatch(
     world: WorldState,
     opts: {
@@ -626,106 +927,75 @@ export class EventScheduler {
       waveTag?: string;
       namePrefix?: string;
     },
-  ): { waveBodyEnergy: number; waveBoostEnergy: number; waveCompounds: Record<string, number>; waveCreeps: number } {
-    const room = world.rooms[opts.roomName];
-    const edgeCandidates = getEdgeCandidates(world, opts.roomName, opts.edge, opts.nearPos, opts.ownerId);
-    let candIdx = 0;
-    const isFreeWalkable = (x: number, y: number): boolean => {
-      if (!room || x < 0 || x > 49 || y < 0 || y > 49) return false;
-      if ((room.terrain[y * 50 + x] & 1) !== 0) return false;
-      return !opts.occupied.has(`${x},${y}`);
-    };
-    const nextOpenPos = (): { x: number; y: number } => {
-      while (candIdx < edgeCandidates.length) {
-        const p = edgeCandidates[candIdx++];
-        if (!opts.occupied.has(`${p.x},${p.y}`)) return p;
-      }
-      return edgeCandidates[0] ?? { x: 1, y: 25 };
-    };
-    const resolveDesiredPos = (desired: { x: number; y: number }): { x: number; y: number } => {
-      if (isFreeWalkable(desired.x, desired.y)) return desired;
-      for (let rad = 1; rad <= 4; rad++) {
-        for (let dy = -rad; dy <= rad; dy++) {
-          for (let dx = -rad; dx <= rad; dx++) {
-            if (Math.max(Math.abs(dx), Math.abs(dy)) !== rad) continue;
-            const nx = desired.x + dx;
-            const ny = desired.y + dy;
-            if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
-            if (isFreeWalkable(nx, ny)) return { x: nx, y: ny };
-          }
-        }
-      }
-      return nextOpenPos();
-    };
+  ): {
+    waveBodyEnergy: number;
+    waveBoostEnergy: number;
+    waveCompounds: Record<string, number>;
+    waveCreeps: number;
+    queuedCreeps: number;
+  } {
+    const outside = computeOutsideReachableForWorld(world, opts.roomName, opts.ownerId).outside;
+    const edgeCandidates = getEdgeCandidates(world, opts.roomName, opts.edge, outside, opts.nearPos);
 
     let waveBodyEnergy = 0;
     let waveBoostEnergy = 0;
     const waveCompounds: Record<string, number> = {};
     let waveCreeps = 0;
+    let queuedCreeps = 0;
 
     for (let i = 0; i < opts.creeps.length; i++) {
       const spec = opts.creeps[i];
-      const explicit =
+      const desired =
         spec.x !== undefined && spec.y !== undefined
           ? { x: spec.x, y: spec.y }
           : opts.positions?.[i]
             ? opts.positions[i]
             : undefined;
-      const pos = explicit ? resolveDesiredPos(explicit) : nextOpenPos();
+      const pos = this.resolveOutsideSpawnPos(
+        world,
+        opts.roomName,
+        opts.ownerId,
+        opts.edge,
+        outside,
+        edgeCandidates,
+        opts.occupied,
+        desired,
+      );
+      if (!pos) {
+        this.pendingEdgeQueue.push({
+          ownerId: opts.ownerId,
+          roomName: opts.roomName,
+          edge: opts.edge,
+          desired,
+          nearPos: opts.nearPos,
+          travelDistance: opts.travelDistance,
+          spec,
+          waveTag: opts.waveTag,
+          namePrefix: opts.namePrefix,
+          queuedTick: world.time,
+        });
+        queuedCreeps++;
+        continue;
+      }
       opts.occupied.add(`${pos.x},${pos.y}`);
-
-      let name = spec.name ?? `wave_${world.time}_${this.waveCreepSeq++}`;
-      if (opts.waveTag && spec.name) {
-        if (/_w\d+_/.test(spec.name)) {
-          name = spec.name.replace(/_w\d+_/, `_${opts.waveTag}_`);
-        } else {
-          const pfx = opts.namePrefix ?? "w";
-          name = `${pfx}_${opts.waveTag}_${spec.name}`;
-        }
-      }
-      // Guarantee uniqueness if caller still overlaps names.
-      if (Object.values(world.creeps).some((c) => c.ownerId === opts.ownerId && c.name === name)) {
-        name = `${name}_${this.waveCreepSeq++}`;
-      }
-      const creep = spawnCreepRecord(world, {
-        name,
+      const placed = this.placeSingleWaveCreep(world, {
         ownerId: opts.ownerId,
-        pos: { x: pos.x, y: pos.y, roomName: opts.roomName },
-        body: spec.body,
-        boosts: spec.boosts,
-        roleHint: spec.roleHint,
+        roomName: opts.roomName,
+        pos,
+        travelDistance: opts.travelDistance,
+        spec,
+        waveTag: opts.waveTag,
+        namePrefix: opts.namePrefix,
       });
-      const baseTtl = spec.body.includes("claim") ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME;
-      creep.ticksToLive = Math.max(1, baseTtl - opts.travelDistance);
-
-      const bodyCost = calcBodyCost(spec.body);
-      let boostedParts = 0;
-      if (spec.boosts) {
-        for (const part of spec.body) {
-          const comp = spec.boosts[part];
-          if (comp) {
-            boostedParts++;
-            waveCompounds[comp] = (waveCompounds[comp] ?? 0) + C.LAB_BOOST_MINERAL;
-            this.attackerSupplyCost.compounds[comp] =
-              (this.attackerSupplyCost.compounds[comp] ?? 0) + C.LAB_BOOST_MINERAL;
-          }
-        }
+      waveBodyEnergy += placed.bodyCost;
+      waveBoostEnergy += placed.boostEnergy;
+      for (const [comp, amt] of Object.entries(placed.compounds)) {
+        waveCompounds[comp] = (waveCompounds[comp] ?? 0) + amt;
       }
-      const boostEnergy = boostedParts * C.LAB_BOOST_ENERGY;
-      waveBodyEnergy += bodyCost;
-      waveBoostEnergy += boostEnergy;
       waveCreeps++;
-
-      const fac = world.factions[opts.ownerId];
-      if (fac) {
-        fac.ledger.bodyEnergyCost += bodyCost;
-        fac.ledger.boostEnergyCost += boostEnergy;
-        fac.ledger.boostMineralCost += boostedParts * C.LAB_BOOST_MINERAL;
-        fac.ledger.creepsSpawned++;
-      }
     }
 
-    return { waveBodyEnergy, waveBoostEnergy, waveCompounds, waveCreeps };
+    return { waveBodyEnergy, waveBoostEnergy, waveCompounds, waveCreeps, queuedCreeps };
   }
 
   processTick(world: WorldState, driversByFaction: Map<string, BotDriver>): string[] {
@@ -765,6 +1035,9 @@ export class EventScheduler {
         this.remoteEnergyDelivered += added;
       }
     }
+
+    // 2b. Retry any creeps/powerCreeps queued waiting for outside-reachable edge tiles.
+    this.drainPendingQueues(world);
 
     // 3. Execute remaining scripted events for this exact tick.
     if (due && due.length > 0) {
@@ -818,38 +1091,38 @@ export class EventScheduler {
           errors.push(`t=${world.time} spawn_power_creep: unknown room '${roomName}'`);
           continue;
         }
-        const edgeCandidates = getEdgeCandidates(world, roomName, ev.edge ?? "left");
-        const pos =
-          ev.x !== undefined && ev.y !== undefined
-            ? { x: ev.x, y: ev.y }
-            : (edgeCandidates[0] ?? { x: 1, y: 25 });
-        const level = ev.level ?? 22;
-        const hitsMax = 1000 * (level + 1);
-        const storeCapacity = 100 * (level + 1);
-        const powers: Record<number, { level: number; cooldown: number }> = {};
-        if (ev.powers) {
-          for (const [pw, lvl] of Object.entries(ev.powers)) {
-            powers[Number(pw)] = { level: Number(lvl), cooldown: 0 };
-          }
-        }
-        const id = world.ids.nextId();
-        world.powerCreeps[id] = {
-          id,
-          name: ev.name,
+        const edge = ev.edge ?? "left";
+        const desired = ev.x !== undefined && ev.y !== undefined ? { x: ev.x, y: ev.y } : undefined;
+        const outside = computeOutsideReachableForWorld(world, roomName, ownerId).outside;
+        const occupied = this.buildOccupiedSet(world, roomName, ownerId);
+        const edgeCandidates = getEdgeCandidates(world, roomName, edge, outside, ev.nearPos ?? desired);
+        const pos = this.resolveOutsideSpawnPos(
+          world,
+          roomName,
           ownerId,
+          edge,
+          outside,
+          edgeCandidates,
+          occupied,
+          desired,
+        );
+        const item: QueuedPowerCreep = {
+          ownerId,
+          roomName,
+          name: ev.name,
           className: ev.className ?? "operator",
-          level,
-          pos: { x: pos.x, y: pos.y, roomName },
-          hits: hitsMax,
-          hitsMax,
-          store: ev.ops ? { ops: Math.min(storeCapacity, ev.ops) } : {},
-          storeCapacity,
-          ticksToLive: C.POWER_CREEP_LIFE_TIME,
-          spawnCooldownTime: 0,
-          powers,
-          notifyWhenAttacked: true,
-          effects: [],
+          level: ev.level ?? 22,
+          desired,
+          edge,
+          nearPos: ev.nearPos,
+          ops: ev.ops,
+          powers: ev.powers,
         };
+        if (!pos) {
+          this.pendingPowerCreepQueue.push(item);
+        } else {
+          this.placePowerCreep(world, item, pos);
+        }
         continue;
       }
 
@@ -930,11 +1203,12 @@ export class EventScheduler {
       }
     }
 
-    // 4. Process dynamic reinforcement rules (respecting active safeMode timing).
+    // 4. Process dynamic reinforcement rules (respecting active safeMode timing and failed-wave target switching).
     for (let i = 0; i < this.reinforcementRules.length; i++) {
       const state = this.reinforcementRules[i];
       if (state.exhausted) continue;
       const r = state.spec;
+      const checkRoom = r.targetRoomName ?? r.roomName;
       if (!world.rooms[r.roomName]) {
         errors.push(`t=${world.time} reinforcement: unknown room '${r.roomName}'`);
         state.exhausted = true;
@@ -943,7 +1217,7 @@ export class EventScheduler {
       let activeSafeMode = 0;
       if (r.respectSafeMode !== false) {
         for (const s of Object.values(world.structures)) {
-          if (s.pos.roomName === r.roomName && s.structureType === "controller" && (s.safeMode ?? 0) > 0) {
+          if (s.pos.roomName === checkRoom && s.structureType === "controller" && (s.safeMode ?? 0) > 0) {
             activeSafeMode = s.safeMode ?? 0;
             break;
           }
@@ -965,15 +1239,37 @@ export class EventScheduler {
         continue;
       }
 
-      const waveTag = `w${state.wavesSent + 1}`;
+      const alts = r.alternateTargets;
+      if (state.wavesSent > 0 && alts && alts.length > 1) {
+        const prevTarget = alts[state.currentTargetIdx];
+        const curBar = measureTargetBarriers(world, checkRoom, prevTarget.targetPos);
+        const baseCount = state.lastTargetBarrierCount;
+        const baseHits = state.lastTargetMinHits;
+        const madeProgress =
+          baseCount === null ||
+          baseHits === null ||
+          baseCount === 0 ||
+          curBar.count < baseCount ||
+          curBar.minHits <= baseHits - Math.max(500_000, baseHits * 0.15);
+        if (!madeProgress) {
+          state.currentTargetIdx = (state.currentTargetIdx + 1) % alts.length;
+        }
+      }
+
+      const active: WaveAlternateTargetSpec | null = alts && alts.length > 0 ? alts[state.currentTargetIdx] : null;
+      const primaryRoom = active?.roomName ?? r.roomName;
+      const primaryEdge = active?.edge ?? r.edge;
+      const primaryPositions = active?.positions ?? r.positions;
+      const primaryNearPos = active?.nearPos ?? r.nearPos;
+      const waveTag = alts && alts.length > 1 ? `w${state.wavesSent + 1}p${state.currentTargetIdx}` : `w${state.wavesSent + 1}`;
       const travelDistance = Math.max(0, Math.floor(r.travelDistance ?? 0));
-      const occupied = this.buildOccupiedSet(world, r.roomName, r.ownerId);
+      const occupied = this.buildOccupiedSet(world, primaryRoom, r.ownerId);
       const b1 = this.spawnWaveBatch(world, {
         ownerId: r.ownerId,
-        roomName: r.roomName,
-        edge: r.edge,
-        positions: r.positions,
-        nearPos: r.nearPos,
+        roomName: primaryRoom,
+        edge: primaryEdge,
+        positions: primaryPositions,
+        nearPos: primaryNearPos,
         travelDistance,
         creeps: r.creeps,
         occupied,
@@ -986,15 +1282,20 @@ export class EventScheduler {
       const waveCompounds: Record<string, number> = { ...b1.waveCompounds };
 
       if (r.secondaryCreeps && r.secondaryCreeps.length > 0) {
+        const secRoom = active?.secondaryRoomName ?? r.secondaryRoomName ?? primaryRoom;
+        const secEdge = active?.secondaryEdge ?? r.secondaryEdge ?? primaryEdge;
+        const secPositions = active?.secondaryPositions ?? r.secondaryPositions;
+        const secNearPos = active?.secondaryNearPos ?? r.secondaryNearPos;
+        const secOccupied = secRoom === primaryRoom ? occupied : this.buildOccupiedSet(world, secRoom, r.ownerId);
         const b2 = this.spawnWaveBatch(world, {
           ownerId: r.ownerId,
-          roomName: r.roomName,
-          edge: r.secondaryEdge ?? r.edge,
-          positions: r.secondaryPositions,
-          nearPos: r.secondaryNearPos,
+          roomName: secRoom,
+          edge: secEdge,
+          positions: secPositions,
+          nearPos: secNearPos,
           travelDistance,
           creeps: r.secondaryCreeps,
-          occupied,
+          occupied: secOccupied,
           waveTag,
           namePrefix: r.namePrefix,
         });
@@ -1006,6 +1307,12 @@ export class EventScheduler {
         }
       }
 
+      if (active) {
+        const snap = measureTargetBarriers(world, checkRoom, active.targetPos);
+        state.lastTargetBarrierCount = snap.count;
+        state.lastTargetMinHits = snap.minHits;
+      }
+
       const waveEnergy = waveBodyEnergy + waveBoostEnergy;
       this.attackerSupplyCost.bodyEnergy += waveBodyEnergy;
       this.attackerSupplyCost.boostEnergy += waveBoostEnergy;
@@ -1015,7 +1322,7 @@ export class EventScheduler {
       this.waveRecords.push({
         tick: world.time,
         ownerId: r.ownerId,
-        roomName: r.roomName,
+        roomName: primaryRoom,
         creepsSpawned: waveCreeps,
         energy: waveEnergy,
         bodyEnergy: waveBodyEnergy,

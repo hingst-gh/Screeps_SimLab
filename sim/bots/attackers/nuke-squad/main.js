@@ -51,9 +51,20 @@ function dirFromDelta(dx, dy) {
 }
 
 function parsePairKey(name) {
-  var m = name.match(/_(w\d+)_(?:[a-zA-Z]+)(\d+)$/);
+  var m = name.match(/_(w\d+(?:p\d+)?)_(?:[a-zA-Z]+)(\d+)$/);
   if (m) return m[1] + "_" + m[2];
   return null;
+}
+
+function getTargetInfo(name, plan) {
+  var m = name.match(/_w\d+p(\d+)_/);
+  var idx = m ? Number(m[1]) : 0;
+  if (plan.targets && plan.targets[idx]) return plan.targets[idx];
+  return {
+    x: plan.targetPos ? plan.targetPos.x : null,
+    y: plan.targetPos ? plan.targetPos.y : null,
+    side: plan.entrySide || "left",
+  };
 }
 
 function isWalkableStruct(s) {
@@ -229,18 +240,49 @@ function stepByDistField(creep, geom, dist, occupied) {
 function stepRetreatStaging(creep, side, idx) {
   var outDir = exitDirForSide(side);
   var depth = side === "left" ? 49 - creep.pos.x : side === "right" ? creep.pos.x : side === "top" ? 49 - creep.pos.y : creep.pos.y;
-  if (depth >= 4 && !isOnBorder(creep.pos)) return;
+  if (depth >= 7 && !isOnBorder(creep.pos)) return;
   var terrain = creep.room.getTerrain();
-  var lateral = (idx % 3) - 1;
+  var lateral = (idx % 5) - 2;
   var dx = outDir === LEFT ? -1 : outDir === RIGHT ? 1 : lateral;
   var dy = outDir === TOP ? -1 : outDir === BOTTOM ? 1 : lateral;
-  var cands = [[dx, dy], [dx, 0], [0, dy], [dx, lateral || 1], [lateral || 1, dy]];
+  var cands = [[dx, dy], [dx, 0], [0, dy], [dx, lateral ? (lateral > 0 ? 1 : -1) : 1], [lateral ? (lateral > 0 ? 1 : -1) : 1, dy]];
   for (var i = 0; i < cands.length; i++) {
     var nx = creep.pos.x + cands[i][0], ny = creep.pos.y + cands[i][1];
     if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
     if (terrain.get(nx, ny) !== TERRAIN_MASK_WALL) { creep.move(dirFromDelta(cands[i][0], cands[i][1])); return; }
   }
   creep.move(outDir);
+}
+
+function stepEnterTarget(creep, targetRoomName, side, geom, occupied, idx) {
+  var inDir = oppositeDir(exitDirForSide(side));
+  var terrain = creep.room.getTerrain();
+  var dx = inDir === LEFT ? -1 : inDir === RIGHT ? 1 : 0;
+  var dy = inDir === TOP ? -1 : inDir === BOTTOM ? 1 : 0;
+  var cands = dx !== 0 ? [[dx, 0], [dx, -1], [dx, 1]] : [[0, dy], [-1, dy], [1, dy]];
+  if (creep.room.name === targetRoomName && geom) {
+    for (var i = 0; i < cands.length; i++) {
+      var nx = creep.pos.x + cands[i][0], ny = creep.pos.y + cands[i][1];
+      if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
+      var nIdx = ny * 50 + nx;
+      if (geom.standable[nIdx] && geom.outside[nIdx] && !occupied[nIdx]) {
+        creep.move(dirFromDelta(cands[i][0], cands[i][1]));
+        return;
+      }
+    }
+    creep.move(inDir);
+    return;
+  }
+  if ((stallByCreep[creep.name] || 0) >= 1) {
+    var lat = (idx % 2 === 0 ? 1 : -1);
+    var lx = dx !== 0 ? 0 : lat, ly = dy !== 0 ? 0 : lat;
+    var tx = creep.pos.x + lx, ty = creep.pos.y + ly;
+    if (tx >= 1 && tx <= 48 && ty >= 1 && ty <= 48 && terrain.get(tx, ty) !== TERRAIN_MASK_WALL) {
+      creep.move(dirFromDelta(lx, ly));
+      return;
+    }
+  }
+  creep.move(inDir);
 }
 
 module.exports.loop = function () {
@@ -251,7 +293,6 @@ module.exports.loop = function () {
   var side = plan.entrySide || "left";
   var threshold = typeof plan.retreatThreshold === "number" ? plan.retreatThreshold : 0.65;
   var outDir = exitDirForSide(side);
-  var inDir = oppositeDir(outDir);
   var nukePos = plan.nukePos || null;
   var nukeLandTick = typeof plan.nukeLandTick === "number" ? plan.nukeLandTick : 0;
 
@@ -311,8 +352,9 @@ module.exports.loop = function () {
   if (Game.time <= nukeLandTick) {
     for (var wi = 0; wi < all.length; wi++) {
       var wc = all[wi];
+      var wSide = getTargetInfo(wc.name, plan).side || side;
       if (wc.room.name === targetRoomName) moveExit(wc);
-      else stepRetreatStaging(wc, side, wi);
+      else stepRetreatStaging(wc, wSide, wi);
     }
     return;
   }
@@ -359,7 +401,8 @@ module.exports.loop = function () {
       for (var rci = 0; rci < geom.reachableCores.length; rci++) targetOrder.push(geom.reachableCores[rci].obj);
       for (var roi = 0; roi < geom.reachableOthers.length; roi++) targetOrder.push(geom.reachableOthers[roi].obj);
     } else if (geom.reachableBarriers.length > 0) {
-      var ref = plan.targetPos || nukePos || { x: 25, y: 25 };
+      var leadInfo = getTargetInfo(fighters[0] ? fighters[0].name : all[0].name, plan);
+      var ref = (leadInfo.x !== null && leadInfo.y !== null) ? leadInfo : (plan.targetPos || nukePos || { x: 25, y: 25 });
       targetOrder = geom.reachableBarriers.slice().sort(function (a, b) {
         var da = Math.max(Math.abs(a.pos.x - ref.x), Math.abs(a.pos.y - ref.y));
         var db = Math.max(Math.abs(b.pos.x - ref.x), Math.abs(b.pos.y - ref.y));
@@ -394,12 +437,14 @@ module.exports.loop = function () {
 
   for (var pi = 0; pi < pairs.length; pi++) {
     var pair = pairs[pi], isRet = Boolean(retreatByPair[pair.key]), fg = pair.fighter, hl = pair.healer;
+    var pRef = fg || hl;
+    var pSide = pRef ? (getTargetInfo(pRef.name, plan).side || side) : side;
     if (fg) {
       if (isRet) {
         if (fg.room.name === targetRoomName) moveExit(fg);
-        else stepRetreatStaging(fg, side, pi * 2);
+        else stepRetreatStaging(fg, pSide, pi * 2);
       } else if (fg.room.name !== targetRoomName || isOnBorder(fg.pos)) {
-        fg.move(inDir);
+        stepEnterTarget(fg, targetRoomName, pSide, geom, occupied, pi * 2);
       } else {
         var asgn = assignment[fg.name];
         if (asgn && asgn.target) {
@@ -430,9 +475,9 @@ module.exports.loop = function () {
     if (hl) {
       if (isRet) {
         if (hl.room.name === targetRoomName) moveExit(hl);
-        else stepRetreatStaging(hl, side, pi * 2 + 1);
+        else stepRetreatStaging(hl, pSide, pi * 2 + 1);
       } else if (hl.room.name !== targetRoomName || isOnBorder(hl.pos)) {
-        hl.move(inDir);
+        stepEnterTarget(hl, targetRoomName, pSide, geom, occupied, pi * 2 + 1);
       } else if (fg && fg.room.name === targetRoomName && geom && hl.fatigue === 0) {
         if (hl.pos.getRangeTo(fg) > 1 || reservedSlots[hl.pos.y * 50 + hl.pos.x]) {
           hl.moveTo(fg, { range: 1, reusePath: 0, maxRooms: 1, ignoreCreeps: false });

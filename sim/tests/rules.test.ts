@@ -1359,6 +1359,91 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
     assert.equal(world.intents.length, 5);
   });
 
+  it("U2b: watchdog adapts batch size for slow healthy bots and preserves VmSandboxDriver per-tick timeout", () => {
+    const slowBotCode = `exports.loop = function() {
+      var end = Date.now() + 8;
+      while (Date.now() < end) {}
+      Memory.ticks = (Memory.ticks || 0) + 1;
+    };`;
+
+    // (a) Slow-but-healthy FastRealmDriver over 20 ticks (~160 ms total) with watchdogMs=60
+    withTempBot(slowBotCode, (botPath) => {
+      const world = createWorldState(1, { enableInvaders: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      const drv = new FastRealmDriver({ factionId: "blue", botPath, world, quiet: true });
+      let driverCalls = 0;
+      try {
+        const res = runTicksWithWatchdog({
+          world,
+          drivers: [drv],
+          maxTicks: 20,
+          watchdogMs: 60,
+          mode: "fast",
+          onDriverTick: () => { driverCalls++; },
+          stepTick: () => { resolveTick(world); return false; },
+        });
+        assert.equal(res.timedOut, false);
+        assert.equal(res.errors.length, 0, res.errors.join("\n"));
+        assert.equal(driverCalls, 20);
+        drv.flushMemory(world);
+        assert.equal(JSON.parse(world.factions["blue"].rawMemory).ticks, 20);
+      } finally {
+        drv.dispose?.();
+      }
+    });
+
+    // (b) Slow-but-healthy VmSandboxDriver over 20 ticks with timeoutMs=60 / watchdogMs=60
+    withTempBot(slowBotCode, (botPath) => {
+      const world = createWorldState(2, { enableInvaders: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      const drv = new VmSandboxDriver({ factionId: "blue", botPath, world, quiet: true, timeoutMs: 60 });
+      let driverCalls = 0;
+      try {
+        const res = runTicksWithWatchdog({
+          world,
+          drivers: [drv],
+          maxTicks: 20,
+          watchdogMs: 60,
+          mode: "vm",
+          onDriverTick: () => { driverCalls++; },
+          stepTick: () => { resolveTick(world); return false; },
+        });
+        assert.equal(res.timedOut, false);
+        assert.equal(res.errors.length, 0, res.errors.join("\n"));
+        assert.equal(driverCalls, 20);
+        drv.flushMemory(world);
+        assert.equal(JSON.parse(world.factions["blue"].rawMemory).ticks, 20);
+      } finally {
+        drv.dispose?.();
+      }
+    });
+
+    // (c) Infinite-loop VmSandboxDriver with timeoutMs=80 / watchdogMs=80 still times out
+    withTempBot("exports.loop = function() { while(true) {} };", (botPath) => {
+      const world = createWorldState(3, { enableInvaders: false });
+      world.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(world, "W1N1");
+      const drv = new VmSandboxDriver({ factionId: "blue", botPath, world, quiet: true, timeoutMs: 80 });
+      try {
+        const res = runTicksWithWatchdog({
+          world,
+          drivers: [drv],
+          maxTicks: 1,
+          watchdogMs: 80,
+          mode: "vm",
+          stepTick: () => { resolveTick(world); return false; },
+        });
+        assert.equal(res.timedOut, true);
+        assert.equal(world.factions["blue"].nonDeterministic, true);
+        assert.ok(world.factions["blue"].botErrors.length >= 1);
+      } finally {
+        drv.dispose?.();
+      }
+    });
+  });
+
   it("U3: global survives ticks, resets on forced global reset while Memory persists", () => {
     withTempBot(
       `var counter = 0;
@@ -1461,6 +1546,37 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
     const dropAtSite = Object.values(world.resources).find((r) => r.pos.x === 20 && r.pos.y === 20 && r.resourceType === "energy");
     assert.ok(dropAtSite);
     assert.equal(dropAtSite!.amount, 48);
+  });
+
+  it("Review 6: single-slot per-object intents deduplicate (last call wins) matching @screeps/engine", async () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    ensureRoom(world, "W1N1");
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 2,
+      pos: { x: 5, y: 5, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    world.structures["sp"] = {
+      id: "sp", structureType: "spawn", ownerId: "blue", name: "Spawn1",
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 5000, hitsMax: 5000, store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+    };
+    const c1 = spawnCreepRecord(world, { name: "c1", ownerId: "blue", pos: { x: 11, y: 10, roomName: "W1N1" }, body: ["move"] });
+    const c2 = spawnCreepRecord(world, { name: "c2", ownerId: "blue", pos: { x: 10, y: 11, roomName: "W1N1" }, body: ["move"] });
+    const intents = [
+      { factionId: "blue", kind: "recycle_creep", actorId: "sp", args: { targetId: c1.id }, seq: world.intentSeq++ },
+      { factionId: "blue", kind: "recycle_creep", actorId: "sp", args: { targetId: c2.id }, seq: world.intentSeq++ },
+    ];
+    const refObjects = await runRefereeTickForRoom(world, "W1N1", intents);
+    world.intents.push(...intents);
+    resolveTick(world);
+    assert.ok(world.creeps[c1.id], "first recycle_creep target must survive (last call wins)");
+    assert.equal(world.creeps[c2.id], undefined, "second recycle_creep target must be recycled");
+    const tombs = Object.values(world.tombstones);
+    assert.equal(tombs.length, 1);
+    assert.equal(tombs[0].pos.x, 10);
+    assert.equal(tombs[0].pos.y, 11);
+    const diffs = diffRoomStates(world, refObjects, "W1N1", world.time - 1, undefined, intents);
+    assert.equal(diffs.length, 0, JSON.stringify(diffs));
   });
 
   it("Review 2.2: road built in an unowned room decays on schedule with zero creeps present", () => {

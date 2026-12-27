@@ -784,3 +784,430 @@ describe("Review 5 siege harness upgrades (4.1–4.4, 4.7)", () => {
     }
   });
 });
+
+describe("Review 6 containment, targeting, and reporting", () => {
+  it("never places overlapping attack waves inside an intact wall line (direct + neighbor-staged)", async () => {
+    const { createWorldState, createFactionState } = await import("../engine/worldState.ts");
+    const { loadRoomBlueprint } = await import("../maps/mapGenerator.ts");
+    const { computeDefenderInteriorMask } = await import("../maps/reachability.ts");
+    const { FastRealmDriver } = await import("../runtime/botDrivers.ts");
+    const { resolveTick } = await import("../engine/tickResolver.ts");
+    const { EventScheduler } = await import("../runner/events.ts");
+
+    // Tight box touching y=3 right behind top border (y=0..2 open apron), mirroring the Review 6 bug layout.
+    const structs: RoomBlueprint["structures"] = [
+      { structureType: "spawn", x: 10, y: 6, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+    ];
+    for (let x = 6; x <= 14; x++) {
+      structs.push({ structureType: "rampart", x, y: 3, ownerId: "blue", hits: 300_000_000, hitsMax: 300_000_000 });
+      structs.push({ structureType: "rampart", x, y: 9, ownerId: "blue", hits: 300_000_000, hitsMax: 300_000_000 });
+    }
+    for (let y = 4; y <= 8; y++) {
+      structs.push({ structureType: "rampart", x: 6, y, ownerId: "blue", hits: 300_000_000, hitsMax: 300_000_000 });
+      structs.push({ structureType: "rampart", x: 14, y, ownerId: "blue", hits: 300_000_000, hitsMax: 300_000_000 });
+    }
+    const rooms = makeOpenCenter("W2N2", structs);
+
+    for (const stageInNeighbor of [false, true]) {
+      for (const planName of ["ranged-quad", "dismantler", "dual-squad"] as const) {
+        const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+        w.factions.blue = createFactionState("blue", "Blue");
+        w.factions.red = createFactionState("red", "Red");
+        for (const bp of rooms) loadRoomBlueprint(w, bp);
+        const maskRes = computeDefenderInteriorMask(w, "W2N2", "blue");
+        assert.ok(maskRes.hasInterior);
+        const initialRampartIds = Object.values(w.structures)
+          .filter((s) => s.structureType === "rampart")
+          .map((s) => s.id);
+        const wps = analyzeWeakPoints(rooms[0], { defenderId: "blue", planName, maxCandidates: 3, seed: 100 });
+        const plan = buildAttackPlan({
+          planName,
+          targetRoom: "W2N2",
+          ownerId: "red",
+          boostTier: 3,
+          size: 2,
+          startTick: 1,
+          wavesMode: { kind: "count", count: 3 },
+          waveInterval: 50,
+          entrySide: "top",
+          positions: Array.from({ length: 8 }, (_, i) => ({ x: 7 + (i % 4), y: 1 + Math.floor(i / 4) })),
+          secondaryEntrySide: "bottom",
+          secondaryPositions: wps[1]?.spawnPositions,
+          rankedTargets: wps,
+          stageInNeighbor,
+          respectSafeMode: true,
+        });
+        const sched = new EventScheduler({
+          defaultRoomName: "W2N2",
+          events: plan.events,
+          reinforcements: plan.reinforcement ? [plan.reinforcement] : undefined,
+        });
+        const drv = new FastRealmDriver({
+          factionId: "red",
+          botPath: plan.bundlePath,
+          world: w,
+          initialMemory: plan.initialMemory,
+          quiet: true,
+        });
+        const drvs = new Map([["red", drv]]);
+        try {
+          for (let t = 0; t < 180; t++) {
+            sched.processTick(w, drvs);
+            const allStanding = initialRampartIds.every((id) => Boolean(w.structures[id]));
+            if (allStanding) {
+              for (const c of Object.values(w.creeps)) {
+                if (c.ownerId !== "red" || c.pos.roomName !== "W2N2") continue;
+                assert.equal(
+                  maskRes.interior[c.pos.y * 50 + c.pos.x],
+                  0,
+                  `${planName} (stageInNeighbor=${stageInNeighbor}) spawned/moved ${c.name} inside wall at (${c.pos.x},${c.pos.y}) on tick ${w.time}`,
+                );
+              }
+            }
+            drv.runTick(w);
+            resolveTick(w);
+          }
+        } finally {
+          drv.dispose?.();
+        }
+        assert.ok(sched.waveRecords.length === 3, `${planName} expected 3 overlapping waves, got ${sched.waveRecords.length}`);
+      }
+    }
+  });
+
+  it("runtime guard flags invalid_spawn_inside and excludes it from summary tables", async () => {
+    const structs: RoomBlueprint["structures"] = [
+      { structureType: "spawn", x: 25, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+    ];
+    for (let x = 22; x <= 28; x++) {
+      structs.push({ structureType: "rampart", x, y: 22, ownerId: "blue", hits: 300_000_000, hitsMax: 300_000_000 });
+      structs.push({ structureType: "rampart", x, y: 28, ownerId: "blue", hits: 300_000_000, hitsMax: 300_000_000 });
+    }
+    for (let y = 23; y <= 27; y++) {
+      structs.push({ structureType: "rampart", x: 22, y, ownerId: "blue", hits: 300_000_000, hitsMax: 300_000_000 });
+      structs.push({ structureType: "rampart", x: 28, y, ownerId: "blue", hits: 300_000_000, hitsMax: 300_000_000 });
+    }
+    const rooms = makeOpenCenter("W2N2", structs);
+    const res = await runMatch({
+      name: "guard_test",
+      suite: "siege",
+      variantLabel: "v vs a",
+      subtitle: "guard",
+      roomName: "W2N2",
+      seed: 1,
+      maxTicks: 20,
+      goal: "defense",
+      executionMode: "fast",
+      rooms,
+      factions: [
+        { id: "blue", username: "TowerOnly", kind: "scripted", behavior: "tower_only", safeModes: 0 },
+        { id: "red", username: "Idle", kind: "scripted", behavior: "tower_only" },
+      ],
+      creeps: [
+        { name: "intruder", ownerId: "red", roomName: "W2N2", x: 25, y: 24, body: ["attack", "move"] },
+      ],
+    });
+    assert.equal(res.invalidSpawnInside, true);
+    assert.equal(res.winner, "invalid");
+    assert.equal(res.outcome, "invalid_spawn_inside");
+
+    const table = formatMatrixTable(
+      [],
+      [],
+      {
+        tuning: { runs: 0, held: 0, breachedSurvived: 0, medianScore: 0 },
+        holdout: { runs: 0, held: 0, breachedSurvived: 0, medianScore: 0 },
+      },
+      undefined,
+      undefined,
+      undefined,
+      {
+        invalidSpawnInsideCount: 1,
+        invalidSpawnInsideRows: [
+          {
+            matchKey: "k",
+            variantLabel: "v vs a",
+            defenderLabel: "v",
+            attackName: "a",
+            mapId: "test-map",
+            shapeTags: ["open_ground"],
+            isHoldout: false,
+            seed: 1,
+            mirrored: false,
+            swapped: false,
+            winner: "invalid",
+            outcome: "invalid_spawn_inside",
+            breachTick: null,
+            firstRampartLostTick: null,
+            firstLineRampartLostTick: null,
+            coreLostTick: null,
+            lowestRampartHits: null,
+            lowestLineRampartHits: null,
+            lowestBuiltRampartHits: null,
+            blueTowerEnergy: 0,
+            blueRepairEnergy: 0,
+            spawnEnergySpent: 0,
+            blueStructuresLost: 0,
+            safeModesUsed: 0,
+            safeModeTicks: 0,
+            wavesSpawned: 0,
+            attackerLosses: 0,
+            attackerEnergyCost: 0,
+            defenderCpuAvg: 0,
+            defenderCpuMax: 0,
+            entryX: null,
+            entryY: null,
+            entryReason: null,
+            netEfficiencyScore: 0,
+            ticksRun: 0,
+            botErrorsCount: 0,
+            ruleDiffsCount: 0,
+          },
+        ],
+        singleMapId: "test-map",
+        singleMapTags: ["open_ground"],
+      },
+    );
+    assert.ok(table.startsWith("WARNING: 1 invalid_spawn_inside match(es) excluded"));
+    assert.ok(table.includes("holdout: n/a (no holdout maps in this run)"));
+  });
+
+  it("ranks weak points deterministically and switches target after a failed wave", async () => {
+    const { createWorldState, createFactionState } = await import("../engine/worldState.ts");
+    const { loadRoomBlueprint } = await import("../maps/mapGenerator.ts");
+    const { EventScheduler } = await import("../runner/events.ts");
+    const structs: RoomBlueprint["structures"] = [
+      { structureType: "spawn", x: 25, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+    ];
+    for (let x = 15; x <= 35; x++) {
+      structs.push({ structureType: "rampart", x, y: 18, ownerId: "blue", hits: 50_000_000, hitsMax: 300_000_000 });
+      structs.push({ structureType: "rampart", x, y: 32, ownerId: "blue", hits: x === 25 ? 100_000 : 50_000_000, hitsMax: 300_000_000 });
+    }
+    for (let y = 19; y <= 31; y++) {
+      structs.push({ structureType: "rampart", x: 15, y, ownerId: "blue", hits: y === 25 ? 400_000 : 50_000_000, hitsMax: 300_000_000 });
+      structs.push({ structureType: "rampart", x: 35, y, ownerId: "blue", hits: 50_000_000, hitsMax: 300_000_000 });
+    }
+    const rooms = makeOpenCenter("W2N2", structs);
+    const wpA = analyzeWeakPoints(rooms[0], { defenderId: "blue", planName: "dismantler", maxCandidates: 3, seed: 100 });
+    const wpB = analyzeWeakPoints(rooms[0], { defenderId: "blue", planName: "dismantler", maxCandidates: 3, seed: 101 });
+    assert.equal(wpA[0].x, 25);
+    assert.equal(wpA[0].y, 32);
+    assert.equal(wpB[0].x, 25);
+    assert.equal(wpB[0].y, 32);
+
+    const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+    w.factions.blue = createFactionState("blue", "Blue");
+    w.factions.red = createFactionState("red", "Red");
+    for (const bp of rooms) loadRoomBlueprint(w, bp);
+    const plan = buildAttackPlan({
+      planName: "dismantler",
+      targetRoom: "W2N2",
+      ownerId: "red",
+      boostTier: 3,
+      size: 1,
+      startTick: 1,
+      wavesMode: { kind: "count", count: 2 },
+      waveInterval: 10,
+      rankedTargets: wpA,
+      entrySide: wpA[0].side,
+      targetPos: { x: wpA[0].x, y: wpA[0].y },
+      standPos: { x: wpA[0].standX, y: wpA[0].standY },
+    });
+    const sched = new EventScheduler({
+      defaultRoomName: "W2N2",
+      events: plan.events,
+      reinforcements: [plan.reinforcement!],
+    });
+    const drvs = new Map();
+    w.time = 1;
+    sched.processTick(w, drvs);
+    assert.ok(Object.values(w.creeps).some((c) => c.name.includes("_w1p0_")));
+    w.time = 11;
+    sched.processTick(w, drvs);
+    assert.ok(
+      Object.values(w.creeps).some((c) => c.name.includes("_w2p1_")),
+      `Expected wave 2 to switch to _w2p1_ after zero progress on p0, got ${Object.values(w.creeps).map((c) => c.name).join(",")}`,
+    );
+  });
+
+  it("separates initial line ramparts from bot-built ramparts and distinguishes Held from BrchSurv", async () => {
+    const { writeFileSync, mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "simlab-linebuilt-"));
+    try {
+      const botFile = join(dir, "builder.js");
+      writeFileSync(
+        botFile,
+        `module.exports.loop = function () {
+          var r = Game.rooms["W2N2"];
+          if (!r) return;
+          if (Game.time === 1) r.createConstructionSite(24, 24, STRUCTURE_RAMPART);
+          var sites = r.find(FIND_MY_CONSTRUCTION_SITES);
+          var b = Game.creeps["b0"];
+          if (b && sites.length > 0) b.build(sites[0]);
+        };`,
+      );
+      const structs: RoomBlueprint["structures"] = [
+        { structureType: "spawn", x: 25, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+      ];
+      for (let x = 22; x <= 28; x++) {
+        structs.push({ structureType: "rampart", x, y: 22, ownerId: "blue", hits: 10_000_000, hitsMax: 300_000_000 });
+        structs.push({ structureType: "rampart", x, y: 28, ownerId: "blue", hits: 10_000_000, hitsMax: 300_000_000 });
+      }
+      for (let y = 23; y <= 27; y++) {
+        structs.push({ structureType: "rampart", x: 22, y, ownerId: "blue", hits: 10_000_000, hitsMax: 300_000_000 });
+        structs.push({ structureType: "rampart", x: 28, y, ownerId: "blue", hits: 10_000_000, hitsMax: 300_000_000 });
+      }
+      // Run 1: line ramparts stay intact at 10M while a bot-built rampart appears at low hits (<= 500).
+      const rooms = makeOpenCenter("W2N2", structs);
+      const resHeld = await runMatch({
+        name: "line_vs_built",
+        suite: "siege",
+        variantLabel: "v vs idle",
+        subtitle: "line",
+        roomName: "W2N2",
+        seed: 1,
+        maxTicks: 10,
+        goal: "defense",
+        executionMode: "fast",
+        rooms,
+        factions: [
+          { id: "blue", username: "Builder", kind: "cjs", botPath: botFile, safeModes: 0 },
+          { id: "red", username: "Idle", kind: "scripted", behavior: "tower_only" },
+        ],
+        creeps: [
+          { name: "b0", ownerId: "blue", roomName: "W2N2", x: 24, y: 25, body: ["work", "carry", "move"] },
+          { name: "outside_creep", ownerId: "red", roomName: "W2N2", x: 5, y: 5, body: ["attack", "move"] },
+        ],
+      });
+      assert.equal(resHeld.firstLineRampartLostTick, null);
+      assert.equal(resHeld.lowestLineRampartHits, 10_000_000);
+      assert.ok(
+        resHeld.lowestBuiltRampartHits === null ||
+          (resHeld.lowestBuiltRampartHits !== undefined && resHeld.lowestBuiltRampartHits < 10_000_000),
+        `lowestBuiltRampartHits=${resHeld.lowestBuiltRampartHits}`,
+      );
+      assert.equal(resHeld.winner, "blue");
+      assert.equal(resHeld.outcome, "held");
+
+      // Run 2: open box with weak 200-hit line rampart broken on tick 1 without core lost -> breached_survived, not held.
+      const openRooms = makeOpenCenter("W2N2", [
+        { structureType: "spawn", x: 25, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+        { structureType: "rampart", x: 25, y: 22, ownerId: "blue", hits: 1000, hitsMax: 300_000_000 },
+        { structureType: "rampart", x: 22, y: 25, ownerId: "blue", hits: 200, hitsMax: 300_000_000 },
+        { structureType: "rampart", x: 28, y: 25, ownerId: "blue", hits: 1000, hitsMax: 300_000_000 },
+        { structureType: "rampart", x: 25, y: 28, ownerId: "blue", hits: 1000, hitsMax: 300_000_000 },
+      ]);
+      const resBrch = await runMatch({
+        name: "breach_surv",
+        suite: "siege",
+        variantLabel: "v vs br",
+        subtitle: "brch",
+        roomName: "W2N2",
+        seed: 1,
+        maxTicks: 10,
+        goal: "defense",
+        executionMode: "fast",
+        rooms: openRooms,
+        factions: [
+          { id: "blue", username: "TowerOnly", kind: "scripted", behavior: "tower_only", safeModes: 0 },
+          { id: "red", username: "dismantler", kind: "cjs", botPath: buildAttackPlan({ planName: "dismantler", targetRoom: "W2N2", ownerId: "red", boostTier: 3 }).bundlePath, initialMemory: { plan: { targetRoom: "W2N2", entrySide: "left", targetPos: { x: 22, y: 25 } } } },
+        ],
+        creeps: [
+          { name: "dm_w1_d0", ownerId: "red", roomName: "W2N2", x: 21, y: 25, body: ["work", "work", "work", "work", "move"] },
+        ],
+      });
+      assert.ok(resBrch.firstLineRampartLostTick !== null);
+      assert.ok(resBrch.breachTick !== null);
+      assert.equal(resBrch.coreLostTick, null);
+      assert.equal(resBrch.outcome, "breached_survived");
+      assert.equal(resBrch.winner, "draw");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("controller-attack escortBreacher breaches walled controller and moves downgrade timer", async () => {
+    const structs: RoomBlueprint["structures"] = [
+      { structureType: "spawn", x: 30, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+      { structureType: "rampart", x: 9, y: 10, ownerId: "blue", hits: 12_000, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 11, y: 10, ownerId: "blue", hits: 12_000, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 10, y: 9, ownerId: "blue", hits: 12_000, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 10, y: 11, ownerId: "blue", hits: 12_000, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 9, y: 9, ownerId: "blue", hits: 12_000, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 11, y: 9, ownerId: "blue", hits: 12_000, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 9, y: 11, ownerId: "blue", hits: 12_000, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 11, y: 11, ownerId: "blue", hits: 12_000, hitsMax: 300_000_000 },
+    ];
+    const rooms = makeOpenCenter("W2N2", structs, { x: 10, y: 10, level: 4 });
+    const plan = buildAttackPlan({
+      planName: "controller-attack",
+      targetRoom: "W2N2",
+      ownerId: "red",
+      boostTier: 3,
+      size: 1,
+      entrySide: "left",
+      positions: [{ x: 4, y: 10 }, { x: 3, y: 10 }, { x: 8, y: 10 }, { x: 7, y: 10 }],
+      targetPos: { x: 9, y: 10 },
+      escortBreacher: true,
+    });
+    const res = await runMatch({
+      name: "ca_walled",
+      suite: "siege",
+      variantLabel: "v vs ca",
+      subtitle: "ca",
+      roomName: "W2N2",
+      seed: 1,
+      maxTicks: 40,
+      goal: "defense",
+      executionMode: "fast",
+      rooms,
+      factions: [
+        { id: "blue", username: "TowerOnly", kind: "scripted", behavior: "tower_only", safeModes: 0 },
+        { id: "red", username: "ca", kind: "cjs", botPath: plan.bundlePath, initialMemory: plan.initialMemory },
+      ],
+      creeps: [],
+      events: plan.events,
+    });
+    assert.equal(res.botErrors.length, 0, JSON.stringify(res.botErrors));
+    assert.ok(
+      (res.controllerDowngradeDelta ?? 0) >= 1500 || (res.controllerUpgradeBlocked ?? 0) > 0,
+      `Expected walled controller attack to hit controller, got downgradeDelta=${res.controllerDowngradeDelta} upgradeBlocked=${res.controllerUpgradeBlocked}`,
+    );
+  });
+
+  it("siege-matrix --record-dir + --record-match records only the matching cell and loads cleanly", async () => {
+    const { mkdtempSync, readdirSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { loadReplayFile } = await import("../runner/recorder.ts");
+    const dir = mkdtempSync(join(tmpdir(), "simlab-recmatch-"));
+    try {
+      const recDir = join(dir, "replays");
+      const summary = await runSiegeMatrix({
+        attacks: ["melee-breach", "dismantler"],
+        mapIds: ["gen-open-02"],
+        seeds: 1,
+        ticks: 40,
+        workers: 1,
+        dbPath: join(dir, "rm.sqlite"),
+        snapshotsDir: join(dir, "snaps"),
+        recordDir: recDir,
+        recordMatch: ["tower_only:dismantler:100"],
+        noCalibrationRow: true,
+        noCalibrate: true,
+        quiet: true,
+      });
+      const files = readdirSync(recDir).filter((f) => f.endsWith(".jsonl"));
+      assert.equal(files.length, 1, `Expected 1 recorded replay, got ${files.join(", ")}`);
+      assert.ok(files[0].includes("dismantler"), files[0]);
+      assert.equal(summary.recordedReplays.length, 1);
+      const loaded = loadReplayFile(summary.recordedReplays[0]);
+      assert.ok(loaded.frames.length > 0, "Replay must contain frames");
+      assert.ok(summary.tableText.includes("Recorded Replays:"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

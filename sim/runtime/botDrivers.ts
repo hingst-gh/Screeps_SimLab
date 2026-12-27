@@ -296,13 +296,41 @@ export function runTicksWithWatchdog(opts: {
   watchdogMs: number;
   mode: ResolvedExecutionMode;
   beforeTick?: (tickIndex: number) => void;
+  onDriverTick?: (factionId: string, res: TickRunResult) => void;
   stepTick: (tickIndex: number) => boolean; // returns true to stop early
   batchSize?: number;
 }): { timedOut: boolean; errors: string[] } {
-  const batchSize = opts.batchSize ?? WATCHDOG_BATCH_TICKS;
   const errors: string[] = [];
   let timedOut = false;
   let tickIndex = 0;
+
+  const allDriversSelfTimed =
+    opts.drivers.length > 0 &&
+    opts.drivers.every((d) => d instanceof VmSandboxDriver || d instanceof ScriptedActorDriver);
+
+  if (allDriversSelfTimed) {
+    while (tickIndex < opts.maxTicks) {
+      if (opts.beforeTick) opts.beforeTick(tickIndex);
+      for (let di = 0; di < opts.drivers.length; di++) {
+        const drv = opts.drivers[di];
+        const res = drv.runTick(opts.world) as TickRunResult;
+        if (opts.onDriverTick) opts.onDriverTick(drv.factionId, res);
+        if (res.error && errors.length < 20) {
+          errors.push(`t=${opts.world.time} [${drv.factionId}]: ${res.error}`);
+        }
+        if (res.timedOut) {
+          timedOut = true;
+        }
+      }
+      const stop = opts.stepTick(tickIndex);
+      tickIndex++;
+      if (stop) break;
+    }
+    return { timedOut, errors };
+  }
+
+  const maxBatch = Math.max(1, opts.batchSize ?? WATCHDOG_BATCH_TICKS);
+  let currentBatch = opts.batchSize !== undefined ? maxBatch : 1;
   let inBotCode = false;
   let activeFactionId = "";
 
@@ -310,7 +338,9 @@ export function runTicksWithWatchdog(opts: {
   const stepScript = new vm.Script("__sim_watchdog_batch__()", { filename: "simlab:watchdog-batch" });
 
   while (tickIndex < opts.maxTicks) {
-    const targetEnd = Math.min(opts.maxTicks, tickIndex + batchSize);
+    const targetEnd = Math.min(opts.maxTicks, tickIndex + currentBatch);
+    const batchStart = performance.now();
+    let batchTicks = 0;
     const runBatchFn = () => {
       while (tickIndex < targetEnd) {
         if (opts.beforeTick) opts.beforeTick(tickIndex);
@@ -320,6 +350,7 @@ export function runTicksWithWatchdog(opts: {
           inBotCode = true;
           const res = drv.runTick(opts.world) as TickRunResult;
           inBotCode = false;
+          if (opts.onDriverTick) opts.onDriverTick(drv.factionId, res);
           if (res.error && errors.length < 20) {
             errors.push(`t=${opts.world.time} [${drv.factionId}]: ${res.error}`);
           }
@@ -330,6 +361,7 @@ export function runTicksWithWatchdog(opts: {
         inBotCode = false;
         const stop = opts.stepTick(tickIndex);
         tickIndex++;
+        batchTicks++;
         if (stop) {
           tickIndex = opts.maxTicks;
           return;
@@ -341,9 +373,16 @@ export function runTicksWithWatchdog(opts: {
     g.__sim_watchdog_batch__ = runBatchFn;
     try {
       stepScript.runInThisContext({ timeout: opts.watchdogMs });
+      if (batchTicks > 0) {
+        const elapsedMs = Math.max(0.01, performance.now() - batchStart);
+        const msPerTick = elapsedMs / batchTicks;
+        const targetBatchMs = Math.max(25, opts.watchdogMs * 0.2);
+        currentBatch = Math.max(1, Math.min(maxBatch, Math.floor(targetBatchMs / msPerTick)));
+      }
     } catch (err: any) {
       if (isWatchdogTimeoutError(err)) {
         timedOut = true;
+        currentBatch = Math.max(1, Math.floor(currentBatch / 2));
         const facId = inBotCode ? activeFactionId : opts.drivers[0]?.factionId ?? "blue";
         const fac = opts.world.factions[facId];
         if (fac) fac.nonDeterministic = true;
@@ -600,6 +639,7 @@ export class FastRealmDriver implements BotDriver {
       },
     });
 
+    const prevRandom = Math.random;
     Math.random = this.seededRandom;
     let error: string | undefined;
     let timedOut = false;
@@ -617,6 +657,8 @@ export class FastRealmDriver implements BotDriver {
       }
       error = e?.stack || String(e);
       recordBotError(world, this.factionId, e?.message || String(e), e?.stack);
+    } finally {
+      Math.random = prevRandom;
     }
     const jsCpuMs = Math.max(0, performance.now() - start);
     const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();

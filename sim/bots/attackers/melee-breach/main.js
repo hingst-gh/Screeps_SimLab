@@ -52,9 +52,20 @@ function dirFromDelta(dx, dy) {
 }
 
 function parsePairKey(name) {
-  var m = name.match(/_(w\d+)_(?:[a-zA-Z]+)(\d+)$/);
+  var m = name.match(/_(w\d+(?:p\d+)?)_(?:[a-zA-Z]+)(\d+)$/);
   if (m) return m[1] + "_" + m[2];
   return null;
+}
+
+function getTargetInfo(name, plan) {
+  var m = name.match(/_w\d+p(\d+)_/);
+  var idx = m ? Number(m[1]) : 0;
+  if (plan.targets && plan.targets[idx]) return plan.targets[idx];
+  return {
+    x: plan.targetPos ? plan.targetPos.x : null,
+    y: plan.targetPos ? plan.targetPos.y : null,
+    side: plan.entrySide || "left",
+  };
 }
 
 function isWalkableStruct(s) {
@@ -316,33 +327,60 @@ function stepByDistField(creep, geom, dist, occupied) {
 
 function stepRetreatStaging(creep, side, idx) {
   var outDir = exitDirForSide(side);
-  var x = creep.pos.x;
-  var y = creep.pos.y;
   var depth =
-    side === "left" ? 49 - x :
-    side === "right" ? x :
-    side === "top" ? 49 - y : y;
-  if (depth >= 4 && !isOnBorder(creep.pos)) return;
+    side === "left" ? 49 - creep.pos.x :
+    side === "right" ? creep.pos.x :
+    side === "top" ? 49 - creep.pos.y : creep.pos.y;
+  if (depth >= 7 && !isOnBorder(creep.pos)) return;
   var terrain = creep.room.getTerrain();
-  var lateral = (idx % 3) - 1;
+  var lateral = (idx % 5) - 2;
   var dx = outDir === LEFT ? -1 : outDir === RIGHT ? 1 : lateral;
   var dy = outDir === TOP ? -1 : outDir === BOTTOM ? 1 : lateral;
-  var candidates = [[dx, dy]];
-  if (outDir === LEFT || outDir === RIGHT) {
-    candidates.push([dx, 0], [dx, 1], [dx, -1], [0, lateral || 1]);
-  } else {
-    candidates.push([0, dy], [1, dy], [-1, dy], [lateral || 1, 0]);
-  }
-  for (var i = 0; i < candidates.length; i++) {
-    var nx = x + candidates[i][0];
-    var ny = y + candidates[i][1];
+  var cands = [[dx, dy], [dx, 0], [0, dy], [dx, lateral ? (lateral > 0 ? 1 : -1) : 1], [lateral ? (lateral > 0 ? 1 : -1) : 1, dy]];
+  for (var i = 0; i < cands.length; i++) {
+    var nx = creep.pos.x + cands[i][0];
+    var ny = creep.pos.y + cands[i][1];
     if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
     if (terrain.get(nx, ny) !== TERRAIN_MASK_WALL) {
-      creep.move(dirFromDelta(candidates[i][0], candidates[i][1]));
+      creep.move(dirFromDelta(cands[i][0], cands[i][1]));
       return;
     }
   }
   creep.move(outDir);
+}
+
+function stepEnterTarget(creep, targetRoomName, side, geom, occupied, idx) {
+  var inDir = oppositeDir(exitDirForSide(side));
+  var terrain = creep.room.getTerrain();
+  var dx = inDir === LEFT ? -1 : inDir === RIGHT ? 1 : 0;
+  var dy = inDir === TOP ? -1 : inDir === BOTTOM ? 1 : 0;
+  var cands = dx !== 0 ? [[dx, 0], [dx, -1], [dx, 1]] : [[0, dy], [-1, dy], [1, dy]];
+  if (creep.room.name === targetRoomName && geom) {
+    for (var i = 0; i < cands.length; i++) {
+      var nx = creep.pos.x + cands[i][0];
+      var ny = creep.pos.y + cands[i][1];
+      if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
+      var nIdx = ny * 50 + nx;
+      if (geom.standable[nIdx] && geom.outside[nIdx] && !occupied[nIdx]) {
+        creep.move(dirFromDelta(cands[i][0], cands[i][1]));
+        return;
+      }
+    }
+    creep.move(inDir);
+    return;
+  }
+  if ((stallByCreep[creep.name] || 0) >= 1) {
+    var lat = idx % 2 === 0 ? 1 : -1;
+    var lx = dx !== 0 ? 0 : lat;
+    var ly = dy !== 0 ? 0 : lat;
+    var tx = creep.pos.x + lx;
+    var ty = creep.pos.y + ly;
+    if (tx >= 1 && tx <= 48 && ty >= 1 && ty <= 48 && terrain.get(tx, ty) !== TERRAIN_MASK_WALL) {
+      creep.move(dirFromDelta(lx, ly));
+      return;
+    }
+  }
+  creep.move(inDir);
 }
 
 function pickTowerFocus(creeps) {
@@ -487,11 +525,23 @@ module.exports.loop = function () {
     }
   }
 
-  // Build ordered target list for active attackers.
+  // Build ordered target list for active attackers using the newest wave's assigned target.
   var targetOrder = [];
   if (geom) {
-    var refPos = (attackers[0] && attackers[0].room.name === targetRoomName) ? attackers[0].pos : (plan.targetPos || { x: 25, y: 25 });
-    var tp = plan.targetPos || null;
+    var leadCreep = attackers[0] || all[0];
+    var bestWaveNum = -1;
+    var wavePool = attackers.length > 0 ? attackers : all;
+    for (var wli = 0; wli < wavePool.length; wli++) {
+      var wm = wavePool[wli].name.match(/_w(\d+)/);
+      var wn = wm ? Number(wm[1]) : 0;
+      if (wn >= bestWaveNum) {
+        bestWaveNum = wn;
+        leadCreep = wavePool[wli];
+      }
+    }
+    var leadInfo = getTargetInfo(leadCreep.name, plan);
+    var tp = (leadInfo.x !== null && leadInfo.y !== null) ? leadInfo : (plan.targetPos || null);
+    var refPos = (leadCreep && leadCreep.room.name === targetRoomName) ? leadCreep.pos : (tp || { x: 25, y: 25 });
     if (geom.reachableCores.length > 0) {
       geom.reachableCores.sort(function (a, b) {
         return a.prio - b.prio ||
@@ -593,16 +643,10 @@ module.exports.loop = function () {
     return bestB;
   };
 
-  var moveTowardExit = function (cr) {
-    if (geom && !stepByDistField(cr, geom, geom.distToExit, occupied)) {
-      if (isOnBorder(cr.pos) || cr.pos.x <= 1 || cr.pos.x >= 48 || cr.pos.y <= 1 || cr.pos.y >= 48) {
-        cr.move(outDir);
-      } else {
-        cr.move(outDir);
-      }
-    } else if (!geom) {
-      cr.move(outDir);
-    }
+  var moveTowardExit = function (cr, exitSide) {
+    var pOut = exitDirForSide(exitSide || side);
+    if (exitSide === side && geom && stepByDistField(cr, geom, geom.distToExit, occupied)) return;
+    cr.move(pOut);
   };
 
   // Drive attackers and healers pair-by-pair.
@@ -611,13 +655,15 @@ module.exports.loop = function () {
     var isRetreating = Boolean(retreatByPair[pair.key]);
     var a = pair.attacker;
     var h2 = pair.healer;
+    var pRef = a || h2;
+    var pSide = pRef ? (getTargetInfo(pRef.name, plan).side || side) : side;
 
     if (a) {
       if (isRetreating) {
-        if (a.room.name === targetRoomName) moveTowardExit(a);
-        else stepRetreatStaging(a, side, pi * 2);
+        if (a.room.name === targetRoomName) moveTowardExit(a, pSide);
+        else stepRetreatStaging(a, pSide, pi * 2);
       } else if (a.room.name !== targetRoomName || isOnBorder(a.pos)) {
-        a.move(inDir);
+        stepEnterTarget(a, targetRoomName, pSide, geom, occupied, pi * 2);
       } else {
         var asgn = assignment[a.name];
         var didAttack = false;
@@ -645,10 +691,10 @@ module.exports.loop = function () {
 
     if (h2) {
       if (isRetreating) {
-        if (h2.room.name === targetRoomName) moveTowardExit(h2);
-        else stepRetreatStaging(h2, side, pi * 2 + 1);
+        if (h2.room.name === targetRoomName) moveTowardExit(h2, pSide);
+        else stepRetreatStaging(h2, pSide, pi * 2 + 1);
       } else if (h2.room.name !== targetRoomName || isOnBorder(h2.pos)) {
-        h2.move(inDir);
+        stepEnterTarget(h2, targetRoomName, pSide, geom, occupied, pi * 2 + 1);
       } else if (a && a.room.name === targetRoomName && geom && h2.fatigue === 0) {
         var hCurIdx = h2.pos.y * 50 + h2.pos.x;
         var standingOnReserved = Boolean(reservedSlots[hCurIdx]);

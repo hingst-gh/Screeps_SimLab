@@ -5,7 +5,8 @@ import { resolve } from "node:path";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { calcBodyCost } from "../engine/worldState.ts";
 import { getAdjacentRoomName } from "../engine/coords.ts";
-import type { ScriptedEvent, WaveCreepSpec, WaveReinforcementSpec, WavesSpec } from "./types.ts";
+import { toNeighborStagingPositions, type WeakPointCandidate } from "./weakPoint.ts";
+import type { ScriptedEvent, WaveAlternateTargetSpec, WaveCreepSpec, WaveReinforcementSpec, WavesSpec } from "./types.ts";
 
 export const ATTACK_PLAN_NAMES = [
   "melee-breach",
@@ -71,6 +72,9 @@ export interface BuildAttackPlanOptions {
   secondaryStandPos?: { x: number; y: number };
   entryReason?: string;
   respectSafeMode?: boolean;
+  stageInNeighbor?: boolean;
+  rankedTargets?: WeakPointCandidate[];
+  escortBreacher?: boolean;
 }
 
 const BOOST_BY_TIER: Record<BoostTier, Record<string, string>> = {
@@ -152,6 +156,14 @@ function makeHealerBody(tier: BoostTier) {
   return buildPlainSpeedBody([["tough", tough], ["heal", cap - tough]], tier);
 }
 
+function makeDrainBaitBody(tier: BoostTier) {
+  const cap = maxNonMoveForTier(tier);
+  const tough = Math.floor(cap * 0.2);
+  const ranged = Math.floor(cap * 0.2);
+  const heal = cap - tough - ranged;
+  return buildPlainSpeedBody([["tough", tough], ["ranged_attack", ranged], ["heal", heal]], tier);
+}
+
 function makeQuadMemberBody(tier: BoostTier) {
   const cap = maxNonMoveForTier(tier);
   const tough = Math.floor(cap * 0.25);
@@ -161,12 +173,24 @@ function makeQuadMemberBody(tier: BoostTier) {
   return buildPlainSpeedBody([["tough", tough], ["ranged_attack", ranged], ["heal", heal]], tier);
 }
 
-function makeClaimerBody(size: number): { body: string[]; boosts: Record<string, string> } {
+function makeClaimerBody(size: number, tier: BoostTier): { body: string[]; boosts: Record<string, string> } {
   const claims = Math.min(25, Math.max(1, 5 * size));
-  return {
-    body: [...repeatPart("claim", claims), ...repeatPart("move", claims)],
-    boosts: {},
-  };
+  const mult = MOVE_MULT[tier];
+  let tough = 0;
+  for (let cand = 4; cand >= 1; cand--) {
+    const nm = cand + claims;
+    if (nm + Math.ceil(nm / mult) <= 50) {
+      tough = cand;
+      break;
+    }
+  }
+  const boostTable = BOOST_BY_TIER[tier];
+  const moveCount = Math.ceil((tough + claims) / mult);
+  const body = [...repeatPart("tough", tough), ...repeatPart("claim", claims), ...repeatPart("move", moveCount)];
+  const boosts: Record<string, string> = {};
+  if (tough > 0 && boostTable.tough) boosts.tough = boostTable.tough;
+  if (moveCount > 0 && boostTable.move) boosts.move = boostTable.move;
+  return { body, boosts };
 }
 
 function filterBoosts(body: string[], boosts: Record<string, string>): Record<string, string> | undefined {
@@ -319,16 +343,23 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
         wavePrimary.push({ name: `rq_${tag}_q${i}`, body: q.body, boosts: filterBoosts(q.body, q.boosts), roleHint: "quad" });
       }
     } else if (planName === "tower-drain") {
-      const h = makeHealerBody(tier);
+      const dr = makeDrainBaitBody(tier);
       for (let i = 0; i < size; i++) {
-        wavePrimary.push({ name: `td_${tag}_h${i}`, body: h.body, boosts: filterBoosts(h.body, h.boosts), roleHint: "drainer" });
+        wavePrimary.push({ name: `td_${tag}_d${i}`, body: dr.body, boosts: filterBoosts(dr.body, dr.boosts), roleHint: "drainer" });
       }
     } else if (planName === "controller-attack") {
-      const cl = makeClaimerBody(size);
+      const cl = makeClaimerBody(size, tier);
       const h = makeHealerBody(tier);
-      wavePrimary.push({ name: `ca_${tag}_c0`, body: cl.body, roleHint: "claimer" });
+      wavePrimary.push({ name: `ca_${tag}_c0`, body: cl.body, boosts: filterBoosts(cl.body, cl.boosts), roleHint: "claimer" });
       for (let i = 0; i < size; i++) {
         wavePrimary.push({ name: `ca_${tag}_h${i}`, body: h.body, boosts: filterBoosts(h.body, h.boosts), roleHint: "healer" });
+      }
+      if (opts.escortBreacher) {
+        const d = makeDismantleBody(tier);
+        for (let i = 0; i < size; i++) {
+          wavePrimary.push({ name: `ca_${tag}_d${i}`, body: d.body, boosts: filterBoosts(d.body, d.boosts), roleHint: "dismantler" });
+          wavePrimary.push({ name: `ca_${tag}_bh${i}`, body: h.body, boosts: filterBoosts(h.body, h.boosts), roleHint: "healer" });
+        }
       }
     } else if (planName === "nuke-squad") {
       const m = makeMeleeBody(tier);
@@ -357,6 +388,22 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
     return { primary: wavePrimary, secondary: waveSecondary };
   };
 
+  // Generate default ranged-quad 2x2 positions covering ALL quads when none were supplied.
+  const baseWavePositions =
+    opts.positions ?? (planName === "ranged-quad" ? buildDefaultQuadPositions(side, size) : undefined);
+  const useNeighborStaging = Boolean(opts.stageInNeighbor && stagingRoom !== opts.targetRoom);
+  const spawnRoom = useNeighborStaging ? stagingRoom : opts.targetRoom;
+  const spawnEdge: EntrySide = useNeighborStaging ? oppositeSide(side) : side;
+  const wavePositions = useNeighborStaging && baseWavePositions
+    ? toNeighborStagingPositions(side, baseWavePositions, planName === "ranged-quad")
+    : baseWavePositions;
+  const useSecondaryNeighborStaging = Boolean(opts.stageInNeighbor && secondaryStagingRoom !== opts.targetRoom);
+  const secondarySpawnRoom = useSecondaryNeighborStaging ? secondaryStagingRoom : opts.targetRoom;
+  const secondarySpawnEdge: EntrySide = useSecondaryNeighborStaging ? oppositeSide(secondarySide) : secondarySide;
+  const secondaryWavePositions = useSecondaryNeighborStaging && opts.secondaryPositions
+    ? toNeighborStagingPositions(secondarySide, opts.secondaryPositions, false)
+    : opts.secondaryPositions;
+
   if (planName === "nuke-squad") {
     events.push({
       tick: startTick,
@@ -375,10 +422,11 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
       tick: startTick,
       kind: "spawn_power_creep",
       ownerId,
-      roomName: opts.targetRoom,
+      roomName: spawnRoom,
       name: `op_${ownerId}`,
       level: opts.operatorLevel ?? 22,
-      edge: side,
+      edge: spawnEdge,
+      ...(wavePositions?.[0] ? { nearPos: wavePositions[0] } : {}),
       ops: opts.operatorOps ?? 200,
       powers: {
         [C.PWR_DISRUPT_TOWER]: 5,
@@ -387,13 +435,49 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
     });
   }
 
-  // Generate default ranged-quad 2x2 positions covering ALL quads when none were supplied.
-  const wavePositions =
-    opts.positions ?? (planName === "ranged-quad" ? buildDefaultQuadPositions(side, size) : undefined);
-
   let reinforcement: WaveReinforcementSpec | undefined;
-  const nearPos = opts.standPos ?? opts.targetPos;
-  const secondaryNearPos = opts.secondaryStandPos ?? opts.secondaryTargetPos;
+  const nearPos = useNeighborStaging ? wavePositions?.[0] : (opts.standPos ?? opts.targetPos);
+  const secondaryNearPos = useSecondaryNeighborStaging
+    ? secondaryWavePositions?.[0]
+    : (opts.secondaryStandPos ?? opts.secondaryTargetPos);
+
+  const rankedTargets = opts.rankedTargets && opts.rankedTargets.length > 0 ? opts.rankedTargets : undefined;
+  const alternateTargets: WaveAlternateTargetSpec[] | undefined = rankedTargets && rankedTargets.length > 1
+    ? rankedTargets.map((wp) => {
+        const wpStaging = getAdjacentRoomName(opts.targetRoom, sideToDir(wp.side)) ?? opts.targetRoom;
+        const wpNeighbor = Boolean(opts.stageInNeighbor && wpStaging !== opts.targetRoom);
+        const wpRawPos =
+          planName === "ranged-quad"
+            ? (wp.quadSpawnPositions.length >= 4 * size ? wp.quadSpawnPositions.slice(0, 4 * size) : wp.spawnPositions)
+            : wp.spawnPositions;
+        const wpPositions = wpNeighbor && wpRawPos.length > 0
+          ? toNeighborStagingPositions(wp.side, wpRawPos, planName === "ranged-quad")
+          : wpRawPos;
+        const altSecWp = rankedTargets.find((c) => c.side !== wp.side) ?? wp;
+        const secStaging = getAdjacentRoomName(opts.targetRoom, sideToDir(altSecWp.side)) ?? opts.targetRoom;
+        const secNeighbor = Boolean(opts.stageInNeighbor && secStaging !== opts.targetRoom);
+        const secPositions = secNeighbor && altSecWp.spawnPositions.length > 0
+          ? toNeighborStagingPositions(altSecWp.side, altSecWp.spawnPositions, false)
+          : altSecWp.spawnPositions;
+        return {
+          targetPos: { x: wp.x, y: wp.y },
+          standPos: { x: wp.standX, y: wp.standY },
+          roomName: wpNeighbor ? wpStaging : opts.targetRoom,
+          edge: wpNeighbor ? oppositeSide(wp.side) : wp.side,
+          positions: wpPositions,
+          nearPos: wpNeighbor ? wpPositions[0] : { x: wp.standX, y: wp.standY },
+          ...(planName === "dual-squad"
+            ? {
+                secondaryRoomName: secNeighbor ? secStaging : opts.targetRoom,
+                secondaryEdge: secNeighbor ? oppositeSide(altSecWp.side) : altSecWp.side,
+                secondaryPositions: secPositions,
+                secondaryNearPos: secNeighbor ? secPositions[0] : { x: altSecWp.standX, y: altSecWp.standY },
+              }
+            : {}),
+          reason: wp.reason,
+        };
+      })
+    : undefined;
 
   if (useDynamicReinforcement) {
     const template = buildWaveCreeps("w1");
@@ -402,7 +486,8 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
     const wm = opts.wavesMode!;
     reinforcement = {
       ownerId,
-      roomName: opts.targetRoom,
+      roomName: spawnRoom,
+      targetRoomName: opts.targetRoom,
       startTick,
       interval: waveInterval,
       travelDistance,
@@ -410,18 +495,20 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
       ...(wm.kind === "count" ? { maxWaves: Math.max(1, Math.floor(wm.count)) } : {}),
       ...(wm.kind === "budget" ? { budgetEnergy: Math.max(1, Math.floor(wm.energy)) } : {}),
       initialCommittedEnergy: nukeEnergy,
-      edge: side,
+      edge: spawnEdge,
       ...(wavePositions ? { positions: wavePositions } : {}),
       ...(nearPos ? { nearPos } : {}),
       creeps: primaryCreeps,
       ...(secondaryCreeps.length > 0
         ? {
-            secondaryEdge: secondarySide,
-            ...(opts.secondaryPositions ? { secondaryPositions: opts.secondaryPositions } : {}),
+            secondaryRoomName: secondarySpawnRoom,
+            secondaryEdge: secondarySpawnEdge,
+            ...(secondaryWavePositions ? { secondaryPositions: secondaryWavePositions } : {}),
             ...(secondaryNearPos ? { secondaryNearPos } : {}),
             secondaryCreeps,
           }
         : {}),
+      ...(alternateTargets ? { alternateTargets } : {}),
       respectSafeMode: opts.respectSafeMode ?? true,
       namePrefix: planName.replace(/[^a-z0-9]/gi, "").slice(0, 4),
     };
@@ -439,8 +526,8 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
           tick,
           kind: "spawn_wave",
           ownerId,
-          roomName: opts.targetRoom,
-          edge: side,
+          roomName: spawnRoom,
+          edge: spawnEdge,
           ...(wavePositions ? { positions: wavePositions } : {}),
           ...(nearPos ? { nearPos } : {}),
           travelDistance,
@@ -452,10 +539,10 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
           tick,
           kind: "spawn_wave",
           ownerId,
-          roomName: opts.targetRoom,
-          edge: secondarySide,
-          ...(opts.secondaryPositions ? { positions: opts.secondaryPositions } : {}),
-          ...(secondaryNearPos ? { nearPos: secondaryNearPos } : {}),
+          roomName: secondarySpawnRoom,
+          edge: secondarySpawnEdge,
+          ...(secondaryWavePositions ? { positions: secondaryWavePositions } : {}),
+          ...(secondaryNearPos ? { secondaryNearPos } : {}),
           travelDistance,
           creeps: waveSecondary,
         });
@@ -493,6 +580,18 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
         ...(opts.secondaryStandPos ? { secondaryStandPos: opts.secondaryStandPos } : {}),
         ...(opts.entryReason ? { entryReason: opts.entryReason } : {}),
         ...(opts.retreatThreshold !== undefined ? { retreatThreshold: opts.retreatThreshold } : {}),
+        ...(rankedTargets
+          ? {
+              targets: rankedTargets.map((wp) => ({
+                x: wp.x,
+                y: wp.y,
+                standX: wp.standX,
+                standY: wp.standY,
+                side: wp.side,
+                reason: wp.reason,
+              })),
+            }
+          : {}),
       },
     },
     events,

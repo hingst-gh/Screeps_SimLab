@@ -97,6 +97,7 @@ Usage:
                    [--bot PATH | --candidate PATH --prev PATH] [--boost-tier 0..3] [--size N]
                    [--waves N|budget:ENERGY|continuous] [--safe-modes N] [--no-calibration-row]
                    [--seeds N] [--ticks N] [--workers N] [--date YYYY-MM-DD]
+                   [--record-dir DIR] [--record-match VARIANT:ATTACK:SEED,...] [--record FILE]
                    [--mirror] [--swap-seats] [--resume DB] [--out DIR] [--db PATH]
                    [--offline] [--unsafe-opponents] [--no-calibrate] [--shadow N]
                    [--fail-on-error] [--fail-on-diff] [--json]
@@ -309,6 +310,9 @@ async function main(): Promise<void> {
       outDir: strFlag(flags, "out"),
       dbPath: strFlag(flags, "db"),
       snapshotsDir: strFlag(flags, "snapshots-dir"),
+      recordDir: strFlag(flags, "record-dir"),
+      recordMatch: splitCsv("record-match"),
+      recordPath: strFlag(flags, "record"),
       workers: numFlag(flags, "workers"),
       candidatePath: strFlag(flags, "candidate"),
       prevPath: strFlag(flags, "prev"),

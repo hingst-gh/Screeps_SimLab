@@ -739,6 +739,7 @@ export function isStructureActive(world: WorldState, s: StructureState, ctrl?: S
   let allowedRemaining = C.CONTROLLER_STRUCTURES[s.structureType]?.[roomCtrl.level ?? 0] ?? 0;
   if (allowedRemaining === 0) return false;
   if (C.CONTROLLER_STRUCTURES[s.structureType]?.[8] === 1) return true;
+  if (allowedRemaining >= 2500) return true;
 
   let foundSelf = false;
   const objDist = Math.max(Math.abs(s.pos.x - roomCtrl.pos.x), Math.abs(s.pos.y - roomCtrl.pos.y));

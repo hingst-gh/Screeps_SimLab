@@ -22,6 +22,7 @@ export interface PoolRunOptions {
   snapshotEvery?: number;
   snapshotsDir?: string;
   record?: RecordOptions;
+  recordForScenario?: (spec: ScenarioSpec, idx: number) => RecordOptions | undefined;
   quiet?: boolean;
   onCameraFrame?: (frame: CameraFrame) => void;
   onProgress?: (done: number, total: number, ratePerMin: number, workers: number, etaText: string) => void;
@@ -128,6 +129,9 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
       is_holdout: r.isHoldout ? 1 : 0,
       safe_mode_ticks: r.safeModeTicks ?? 0,
       first_rampart_lost_tick: r.firstRampartLostTick ?? null,
+      first_line_rampart_lost_tick: r.firstLineRampartLostTick ?? null,
+      lowest_line_rampart_hits: r.lowestLineRampartHits ?? null,
+      lowest_built_rampart_hits: r.lowestBuiltRampartHits ?? null,
       entry_x: r.entryX ?? null,
       entry_y: r.entryY ?? null,
       entry_reason: r.entryReason ?? null,
@@ -174,8 +178,11 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
         return;
       }
       const idx = nextIdx++;
+      const spec = opts.scenarios[idx];
       let runRecord: RecordOptions | undefined;
-      if (opts.record) {
+      if (opts.recordForScenario) {
+        runRecord = opts.recordForScenario(spec, idx);
+      } else if (opts.record) {
         if (total === 1) {
           runRecord = opts.record;
         } else {
@@ -189,7 +196,7 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
         jobId: idx,
         runIndex: idx + 1,
         totalRuns: total,
-        spec: opts.scenarios[idx],
+        spec,
         live: Boolean(opts.live),
         liveFrameInterval: opts.liveFrameInterval ?? 3,
         snapshotEvery: opts.snapshotEvery,

@@ -68,6 +68,9 @@ export interface SiegeMatrixOptions {
   outDir?: string;
   dbPath?: string;
   snapshotsDir?: string;
+  recordDir?: string;
+  recordMatch?: string[];
+  recordPath?: string;
   workers?: number;
   candidatePath?: string;
   prevPath?: string;
@@ -102,8 +105,11 @@ export interface MatrixRow {
   outcome: string;
   breachTick: number | null;
   firstRampartLostTick: number | null;
+  firstLineRampartLostTick: number | null;
   coreLostTick: number | null;
   lowestRampartHits: number | null;
+  lowestLineRampartHits: number | null;
+  lowestBuiltRampartHits: number | null;
   blueTowerEnergy: number;
   blueRepairEnergy: number;
   spawnEnergySpent: number;
@@ -129,12 +135,15 @@ export interface VariantAttackCell {
   attack: string;
   runs: number;
   held: number;
+  breachedSurvived: number;
   medianBreachTick: number | null;
   medianWaves: number;
   medianSafeModeTicks: number;
   medianTowerEnergy: number;
   medianRepairEnergy: number;
   medianLowestRampartHits: number | null;
+  medianLowestLineRampartHits: number | null;
+  medianLowestBuiltRampartHits: number | null;
   medianStructuresLost: number;
   medianAttackerCost: number;
   entrySummary: string;
@@ -146,6 +155,7 @@ export interface ShapeTagRow {
   tag: string;
   runs: number;
   held: number;
+  breachedSurvived: number;
   medianScore: number;
   worstScore: number;
   medianStructuresLost: number;
@@ -172,6 +182,9 @@ export interface SiegeMatrixSummary {
   executed: number;
   dbPath: string;
   snapshotsDir: string;
+  invalidSpawnInsideCount: number;
+  invalidSpawnInsideRows: MatrixRow[];
+  recordedReplays: string[];
   estimate: {
     matches: number;
     totalTicks: number;
@@ -182,8 +195,8 @@ export interface SiegeMatrixSummary {
   cells: VariantAttackCell[];
   shapeTags: ShapeTagRow[];
   holdoutSplit: {
-    tuning: { runs: number; held: number; medianScore: number };
-    holdout: { runs: number; held: number; medianScore: number };
+    tuning: { runs: number; held: number; breachedSurvived: number; medianScore: number };
+    holdout: { runs: number; held: number; breachedSurvived: number; medianScore: number };
   };
   comparisonNotes: string[];
   candidateVsPrev?: Array<{
@@ -230,6 +243,40 @@ function rotateSlice<T>(items: T[], count: number | "all", offset: number): T[] 
   return out;
 }
 
+function isHeldRow(g: MatrixRow): boolean {
+  return g.breachTick === null && g.coreLostTick === null && g.winner === "blue";
+}
+
+function isBreachedSurvivedRow(g: MatrixRow): boolean {
+  return (
+    g.breachTick !== null &&
+    g.coreLostTick === null &&
+    g.outcome !== "core_lost" &&
+    g.outcome !== "breached_spawn_lost"
+  );
+}
+
+function matchesRecordPattern(
+  pattern: string,
+  variant: string,
+  attack: string,
+  seed: number,
+): boolean {
+  const parts = pattern.split(":");
+  if (parts.length !== 3) {
+    throw new Error(`Invalid --record-match pattern '${pattern}' (expected <variant>:<attack>:<seed>)`);
+  }
+  const [pVar, pAtk, pSeed] = parts.map((s) => s.trim());
+  const okVar = pVar === "*" || pVar === variant;
+  const okAtk = pAtk === "*" || pAtk === attack;
+  const okSeed = pSeed === "*" || pSeed === String(seed);
+  return okVar && okAtk && okSeed;
+}
+
+function sanitizeFileSegment(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
 function rowFromDb(r: any): MatrixRow {
   let shapeTags: string[] = [];
   try { shapeTags = JSON.parse(r.shape_tags_json || "[]"); } catch { shapeTags = []; }
@@ -256,8 +303,11 @@ function rowFromDb(r: any): MatrixRow {
     outcome: r.outcome ?? "timeout",
     breachTick: r.breach_tick ?? null,
     firstRampartLostTick: r.first_rampart_lost_tick ?? null,
+    firstLineRampartLostTick: r.first_line_rampart_lost_tick ?? r.first_rampart_lost_tick ?? null,
     coreLostTick: r.core_lost_tick ?? null,
     lowestRampartHits: r.lowest_rampart_hits ?? null,
+    lowestLineRampartHits: r.lowest_line_rampart_hits ?? null,
+    lowestBuiltRampartHits: r.lowest_built_rampart_hits ?? null,
     blueTowerEnergy: Number(r.blue_tower_energy ?? 0),
     blueRepairEnergy: Number(r.blue_repair_energy ?? 0),
     spawnEnergySpent: Number(r.spawn_energy_spent ?? 0),
@@ -286,9 +336,27 @@ export function formatMatrixTable(
   candPrev?: SiegeMatrixSummary["candidateVsPrev"],
   calibration?: CalibrationRowResult[],
   comparisonNotes?: string[],
+  meta?: {
+    invalidSpawnInsideCount?: number;
+    invalidSpawnInsideRows?: MatrixRow[];
+    singleMapId?: string | null;
+    singleMapTags?: string[];
+    recordedReplays?: string[];
+  },
 ): string {
   const failedCal = new Set<string>();
   const lines: string[] = [];
+
+  const invalidCount = meta?.invalidSpawnInsideCount ?? meta?.invalidSpawnInsideRows?.length ?? 0;
+  if (invalidCount > 0) {
+    lines.push(
+      `WARNING: ${invalidCount} invalid_spawn_inside match(es) excluded from tables below (hostile appeared inside an intact barrier line).`,
+    );
+    for (const bad of (meta?.invalidSpawnInsideRows ?? []).slice(0, 10)) {
+      lines.push(`  INVALID: ${bad.defenderLabel} vs ${bad.attackName} (${bad.mapId}, s${bad.seed})`);
+    }
+    lines.push("");
+  }
 
   if (calibration && calibration.length > 0) {
     lines.push("Calibration (RCL 4, 100k ramparts, 1 tower, 0 safe modes):");
@@ -301,36 +369,50 @@ export function formatMatrixTable(
 
   lines.push("Variant x Attack (median over seeds):");
   lines.push(
-    `  ${"Variant".padEnd(16)} ${"Attack".padEnd(17)} ${"Held".padEnd(13)} ${"Breach".padEnd(7)} ${"Waves".padEnd(6)} ${"SMTicks".padEnd(8)} ${"TowerE".padEnd(8)} ${"RepE".padEnd(8)} ${"LowRamp".padEnd(10)} ${"Lost".padEnd(5)} ${"AtkCost".padEnd(9)} ${"Entry".padEnd(9)} Score`,
+    `  ${"Variant".padEnd(16)} ${"Attack".padEnd(17)} ${"Held".padEnd(13)} ${"BrchSurv".padEnd(9)} ${"Breach".padEnd(7)} ${"Waves".padEnd(6)} ${"SMTicks".padEnd(8)} ${"TowerE".padEnd(8)} ${"RepE".padEnd(8)} ${"LineLow".padEnd(10)} ${"BotLow".padEnd(10)} ${"Lost".padEnd(5)} ${"AtkCost".padEnd(9)} ${"Entry".padEnd(9)} Score`,
   );
   for (const c of cells) {
     const heldCol = failedCal.has(c.attack) || c.calibrationWarning ? "WARN:cal_fail" : `${c.held}/${c.runs}`;
+    const brchSurvCol = `${c.breachedSurvived}/${c.runs}`;
     lines.push(
-      `  ${c.variant.slice(0, 16).padEnd(16)} ${c.attack.slice(0, 17).padEnd(17)} ${heldCol.padEnd(13)} ${String(c.medianBreachTick ?? "-").padEnd(7)} ${String(c.medianWaves).padEnd(6)} ${String(c.medianSafeModeTicks).padEnd(8)} ${String(c.medianTowerEnergy).padEnd(8)} ${String(c.medianRepairEnergy).padEnd(8)} ${String(c.medianLowestRampartHits ?? "-").padEnd(10)} ${String(c.medianStructuresLost).padEnd(5)} ${String(c.medianAttackerCost).padEnd(9)} ${c.entrySummary.slice(0, 9).padEnd(9)} ${c.medianScore}`,
+      `  ${c.variant.slice(0, 16).padEnd(16)} ${c.attack.slice(0, 17).padEnd(17)} ${heldCol.padEnd(13)} ${brchSurvCol.padEnd(9)} ${String(c.medianBreachTick ?? "-").padEnd(7)} ${String(c.medianWaves).padEnd(6)} ${String(c.medianSafeModeTicks).padEnd(8)} ${String(c.medianTowerEnergy).padEnd(8)} ${String(c.medianRepairEnergy).padEnd(8)} ${String(c.medianLowestLineRampartHits ?? "-").padEnd(10)} ${String(c.medianLowestBuiltRampartHits ?? "-").padEnd(10)} ${String(c.medianStructuresLost).padEnd(5)} ${String(c.medianAttackerCost).padEnd(9)} ${c.entrySummary.slice(0, 9).padEnd(9)} ${c.medianScore}`,
     );
   }
   if (shapeRows.length > 0) {
-    lines.push("\nPer Shape Tag:");
+    const mapNote = meta?.singleMapId
+      ? ` (single map: ${meta.singleMapId}; tags=[${(meta.singleMapTags ?? []).join(", ")}])`
+      : "";
+    lines.push(`\nPer Shape Tag${mapNote}:`);
     lines.push(
-      `  ${"Tag".padEnd(22)} ${"Held".padEnd(7)} ${"MedScore".padEnd(10)} ${"WorstScore".padEnd(11)} ${"MedLost".padEnd(8)} ${"WorstLost".padEnd(10)} FirstBreach`,
+      `  ${"Tag".padEnd(22)} ${"Held".padEnd(7)} ${"BrchSurv".padEnd(9)} ${"MedScore".padEnd(10)} ${"WorstScore".padEnd(11)} ${"MedLost".padEnd(8)} ${"WorstLost".padEnd(10)} FirstBreach`,
     );
     for (const s of shapeRows) {
       lines.push(
-        `  ${s.tag.padEnd(22)} ${`${s.held}/${s.runs}`.padEnd(7)} ${String(s.medianScore).padEnd(10)} ${String(s.worstScore).padEnd(11)} ${String(s.medianStructuresLost).padEnd(8)} ${String(s.worstStructuresLost).padEnd(10)} ${s.earliestBreachTick ?? "-"}`,
+        `  ${s.tag.padEnd(22)} ${`${s.held}/${s.runs}`.padEnd(7)} ${`${s.breachedSurvived}/${s.runs}`.padEnd(9)} ${String(s.medianScore).padEnd(10)} ${String(s.worstScore).padEnd(11)} ${String(s.medianStructuresLost).padEnd(8)} ${String(s.worstStructuresLost).padEnd(10)} ${s.earliestBreachTick ?? "-"}`,
       );
     }
   }
   lines.push("\nTuning vs Holdout:");
   lines.push(
-    `  tuning : held ${holdoutSplit.tuning.held}/${holdoutSplit.tuning.runs} | medianScore=${holdoutSplit.tuning.medianScore}`,
+    `  tuning : held ${holdoutSplit.tuning.held}/${holdoutSplit.tuning.runs} | brchSurv ${holdoutSplit.tuning.breachedSurvived}/${holdoutSplit.tuning.runs} | medianScore=${holdoutSplit.tuning.medianScore}`,
   );
-  lines.push(
-    `  holdout: held ${holdoutSplit.holdout.held}/${holdoutSplit.holdout.runs} | medianScore=${holdoutSplit.holdout.medianScore}`,
-  );
+  if (holdoutSplit.holdout.runs === 0) {
+    lines.push("  holdout: n/a (no holdout maps in this run)");
+  } else {
+    lines.push(
+      `  holdout: held ${holdoutSplit.holdout.held}/${holdoutSplit.holdout.runs} | brchSurv ${holdoutSplit.holdout.breachedSurvived}/${holdoutSplit.holdout.runs} | medianScore=${holdoutSplit.holdout.medianScore}`,
+    );
+  }
   if (comparisonNotes && comparisonNotes.length > 0) {
     lines.push("\nDesign Comparison Notes:");
     for (const note of comparisonNotes) {
       lines.push(`  - ${note}`);
+    }
+  }
+  if (meta?.recordedReplays && meta.recordedReplays.length > 0) {
+    lines.push("\nRecorded Replays:");
+    for (const rp of meta.recordedReplays) {
+      lines.push(`  - ${rp}`);
     }
   }
   if (candPrev && candPrev.length > 0) {
@@ -611,13 +693,12 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                   defenderId,
                   planName,
                   maxCandidates: 3,
+                  seed,
                 });
-                const wp = weakPoints[seedIdx % weakPoints.length];
-                const altWp =
-                  weakPoints.find((cand) => cand.side !== wp.side) ??
-                  weakPoints[(seedIdx + 1) % weakPoints.length] ??
-                  wp;
+                const wp = weakPoints[0];
+                const altWp = weakPoints.find((cand) => cand.side !== wp.side) ?? weakPoints[1] ?? wp;
                 const nukePos = planName === "nuke-squad" ? pickNukeTarget(rooms[0], defenderId) : undefined;
+                const startTick = 1 + (seedIdx === 0 ? 0 : (seed * 17) % 13);
                 const positions =
                   planName === "ranged-quad"
                     ? (wp.quadSpawnPositions.length >= 4 * size
@@ -630,7 +711,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                   ownerId: swapped ? "blue" : "red",
                   boostTier,
                   size,
-                  startTick: 1,
+                  startTick,
                   entrySide: wp.side,
                   secondaryEntrySide: altWp.side,
                   positions,
@@ -646,6 +727,9 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                     : {}),
                   entryReason: wp.reason,
                   respectSafeMode: true,
+                  rankedTargets: weakPoints,
+                  stageInNeighbor: rooms.length > 1,
+                  escortBreacher: planName === "controller-attack" && !wp.reason.startsWith("exposed_controller"),
                 };
                 const effectiveWavesMode: WavesSpec =
                   wavesSpec ?? {
@@ -774,6 +858,9 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
           : {}),
         entryReason: wp.reason,
         respectSafeMode: true,
+        rankedTargets: weakPoints,
+        stageInNeighbor: calRooms.length > 1,
+        escortBreacher: planName === "controller-attack" && !wp.reason.startsWith("exposed_controller"),
       });
       const calRes = await runMatch({
         name: `calibration_${planName}`,
@@ -829,6 +916,16 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
   }
   const failedCalAttacks = new Set(calibration.filter((c) => !c.passed).map((c) => c.attack));
 
+  const recordPatterns = (opts.recordMatch ?? []).flatMap((p) => p.split(",")).map((s) => s.trim()).filter(Boolean);
+  for (const pat of recordPatterns) {
+    if (pat.split(":").length !== 3) {
+      throw new Error(`Invalid --record-match pattern '${pat}' (expected <variant>:<attack>:<seed>)`);
+    }
+  }
+  const recordDirAbs = opts.recordDir ? resolve(opts.recordDir) : undefined;
+  if (recordDirAbs) mkdirSync(recordDirAbs, { recursive: true });
+  const recordedReplays: string[] = [];
+
   const db = new SimDatabase(dbPath);
   try {
     const completedKeys = opts.resumeDb ? db.getCompletedMatchKeys() : new Set<string>();
@@ -874,18 +971,56 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
       },
     });
 
+    const recordForScenario =
+      recordDirAbs || opts.recordPath
+        ? (spec: ScenarioSpec) => {
+            const [variantLabel = "", attackLabel = ""] = spec.variantLabel.split(" vs ");
+            if (recordPatterns.length > 0) {
+              const matched = recordPatterns.some((pat) =>
+                matchesRecordPattern(pat, variantLabel, attackLabel, spec.seed),
+              );
+              if (!matched) return undefined;
+            }
+            if (recordDirAbs) {
+              const file = join(
+                recordDirAbs,
+                `${sanitizeFileSegment(variantLabel)}__${sanitizeFileSegment(attackLabel)}__${sanitizeFileSegment(spec.mapIdLabel ?? spec.roomName)}__s${spec.seed}.jsonl`,
+              );
+              return { path: file };
+            }
+            if (opts.recordPath) {
+              if (recordPatterns.length > 0 || pendingScenarios.length === 1) {
+                return { path: resolve(opts.recordPath) };
+              }
+              const basePath = resolve(opts.recordPath);
+              const stem = basePath.endsWith(".jsonl") ? basePath.slice(0, -6) : basePath;
+              return {
+                path: `${stem}.${sanitizeFileSegment(variantLabel)}__${sanitizeFileSegment(attackLabel)}__s${spec.seed}.jsonl`,
+              };
+            }
+            return undefined;
+          }
+        : undefined;
+
     const batchOut = await runBatchWithPool({
       experimentId: expId,
       scenarios: pendingScenarios,
       workers,
       db,
       snapshotsDir,
+      recordForScenario,
       quiet: opts.quiet,
     });
+    for (const r of batchOut.results) {
+      if (r.recordPath) recordedReplays.push(r.recordPath);
+    }
 
     const allDbRows = db.getRunsByMatchKeys(allPlannedKeys);
-    const rows = allDbRows.map(rowFromDb);
-    rows.sort((a, b) => a.matchKey.localeCompare(b.matchKey));
+    const allRows = allDbRows.map(rowFromDb);
+    allRows.sort((a, b) => a.matchKey.localeCompare(b.matchKey));
+
+    const invalidSpawnInsideRows = allRows.filter((r) => r.outcome === "invalid_spawn_inside");
+    const rows = allRows.filter((r) => r.outcome !== "invalid_spawn_inside");
 
     // Variant x Attack median table
     const cellGroups = new Map<string, MatrixRow[]>();
@@ -911,13 +1046,16 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
           variant,
           attack,
           runs: grp.length,
-          held: grp.filter((g) => g.winner === "blue").length,
+          held: grp.filter(isHeldRow).length,
+          breachedSurvived: grp.filter(isBreachedSurvivedRow).length,
           medianBreachTick: medianNullable(grp.map((g) => g.breachTick)),
           medianWaves: median(grp.map((g) => g.wavesSpawned)),
           medianSafeModeTicks: median(grp.map((g) => g.safeModeTicks)),
           medianTowerEnergy: median(grp.map((g) => g.blueTowerEnergy)),
           medianRepairEnergy: median(grp.map((g) => g.blueRepairEnergy)),
           medianLowestRampartHits: medianNullable(grp.map((g) => g.lowestRampartHits)),
+          medianLowestLineRampartHits: medianNullable(grp.map((g) => g.lowestLineRampartHits)),
+          medianLowestBuiltRampartHits: medianNullable(grp.map((g) => g.lowestBuiltRampartHits)),
           medianStructuresLost: median(grp.map((g) => g.blueStructuresLost)),
           medianAttackerCost: median(grp.map((g) => g.attackerEnergyCost)),
           entrySummary: uniqueEntries.length === 0 ? "-" : uniqueEntries.length === 1 ? uniqueEntries[0] : `${uniqueEntries.length}pts`,
@@ -928,6 +1066,13 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
 
     // Identical-overlay diagnostic (Point 4.4)
     const comparisonNotes: string[] = [];
+    for (const c of cells) {
+      if (c.attack === "tower-drain" && c.medianTowerEnergy < 500 && c.medianStructuresLost === 0 && c.medianBreachTick === null) {
+        comparisonNotes.push(
+          `${c.variant} vs tower-drain: low drain (${c.medianTowerEnergy} E) with 0 structures lost; defender held fire or refused bait.`,
+        );
+      }
+    }
     if (variants.filter((v) => v.role === "overlay").length >= 2) {
       const sigByVariant = new Map<string, string>();
       const entriesByVariant = new Map<string, string[]>();
@@ -937,7 +1082,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         const sig = vCells
           .map(
             (c) =>
-              `${c.attack}:${c.held}/${c.runs}:${c.medianBreachTick}:${c.medianWaves}:${c.medianTowerEnergy}:${c.medianRepairEnergy}:${c.medianLowestRampartHits}:${c.medianStructuresLost}:${c.medianAttackerCost}:${c.medianScore}`,
+              `${c.attack}:${c.held}/${c.breachedSurvived}/${c.runs}:${c.medianBreachTick}:${c.medianWaves}:${c.medianTowerEnergy}:${c.medianRepairEnergy}:${c.medianLowestLineRampartHits}:${c.medianLowestBuiltRampartHits}:${c.medianStructuresLost}:${c.medianAttackerCost}:${c.medianScore}`,
           )
           .join(";");
         sigByVariant.set(v.label, sig);
@@ -992,7 +1137,8 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         return {
           tag,
           runs: grp.length,
-          held: grp.filter((g) => g.winner === "blue").length,
+          held: grp.filter(isHeldRow).length,
+          breachedSurvived: grp.filter(isBreachedSurvivedRow).length,
           medianScore: median(grp.map((g) => g.netEfficiencyScore)),
           worstScore: Math.min(...grp.map((g) => g.netEfficiencyScore)),
           medianStructuresLost: median(grp.map((g) => g.blueStructuresLost)),
@@ -1006,12 +1152,14 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
     const holdoutSplit = {
       tuning: {
         runs: tuningRows.length,
-        held: tuningRows.filter((r) => r.winner === "blue").length,
+        held: tuningRows.filter(isHeldRow).length,
+        breachedSurvived: tuningRows.filter(isBreachedSurvivedRow).length,
         medianScore: median(tuningRows.map((r) => r.netEfficiencyScore)),
       },
       holdout: {
         runs: holdoutRows.length,
-        held: holdoutRows.filter((r) => r.winner === "blue").length,
+        held: holdoutRows.filter(isHeldRow).length,
+        breachedSurvived: holdoutRows.filter(isBreachedSurvivedRow).length,
         medianScore: median(holdoutRows.map((r) => r.netEfficiencyScore)),
       },
     };
@@ -1045,7 +1193,23 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
 
     const totalBotErrors = batchOut.results.reduce((a, r) => a + r.botErrors.length, 0);
     const totalRuleDiffs = batchOut.results.reduce((a, r) => a + r.ruleDiffsCount, 0);
-    const tableText = formatMatrixTable(cells, shapeTags, holdoutSplit, candidateVsPrev, calibration, comparisonNotes);
+    const singleMapId = selectedMaps.length === 1 ? selectedMaps[0].id : null;
+    const singleMapTags = selectedMaps.length === 1 ? [...selectedMaps[0].tags] : undefined;
+    const tableText = formatMatrixTable(
+      cells,
+      shapeTags,
+      holdoutSplit,
+      candidateVsPrev,
+      calibration,
+      comparisonNotes,
+      {
+        invalidSpawnInsideCount: invalidSpawnInsideRows.length,
+        invalidSpawnInsideRows,
+        singleMapId,
+        singleMapTags,
+        recordedReplays,
+      },
+    );
 
     const summary: SiegeMatrixSummary = {
       profile: opts.profile ?? "custom",
@@ -1055,6 +1219,9 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
       executed: pendingScenarios.length,
       dbPath,
       snapshotsDir,
+      invalidSpawnInsideCount: invalidSpawnInsideRows.length,
+      invalidSpawnInsideRows,
+      recordedReplays,
       estimate: {
         matches: pendingScenarios.length,
         totalTicks: pendingScenarios.length * ticks,
