@@ -7,6 +7,7 @@ import {
   ensureRoom,
   getStructureMaxHits,
   getStructureStoreCapacity,
+  type RoomStatusInfo,
   type WorldState,
 } from "../engine/worldState.ts";
 
@@ -29,6 +30,7 @@ export interface BlueprintStructure {
 export interface RoomBlueprint {
   roomName: string;
   roomType: "normal" | "highway" | "sk" | "center";
+  status?: RoomStatusInfo;
   terrainEncoded: string; // 2500 chars of '0' (plain), '1' (wall), '2' (swamp), '3' (wall+swamp)
   sources: Array<{ x: number; y: number; energyCapacity: number }>;
   minerals: Array<{ x: number; y: number; mineralType: string; mineralAmount: number; density: number }>;
@@ -407,6 +409,9 @@ export function loadRoomBlueprint(world: WorldState, bp: RoomBlueprint): void {
   const terrain = decodeTerrain(bp.terrainEncoded);
   const room = ensureRoom(world, bp.roomName, terrain);
   room.roomType = bp.roomType ?? classifyRoomType(bp.roomName);
+  if (bp.status) {
+    room.status = { status: bp.status.status, timestamp: bp.status.timestamp ?? null };
+  }
 
   for (const s of bp.sources) {
     const id = world.ids.nextId();
@@ -451,6 +456,8 @@ export function loadRoomBlueprint(world: WorldState, bp: RoomBlueprint): void {
     const hitsMax = s.hitsMax ?? getStructureMaxHits(s.structureType, rcl);
     const hits = s.hits ?? hitsMax;
     const store: Record<string, number> = { energy: 0, ...(s.store ?? {}) };
+    const isController = s.structureType === "controller";
+    const isOwnedController = isController && Boolean(s.ownerId) && (s.level ?? 0) > 0;
     world.structures[id] = {
       id,
       structureType: s.structureType,
@@ -464,10 +471,10 @@ export function loadRoomBlueprint(world: WorldState, bp: RoomBlueprint): void {
       notifyWhenAttacked: true,
       name: s.name,
       level: s.level,
-      progress: s.structureType === "controller" ? 0 : undefined,
-      progressTotal: s.structureType === "controller" ? C.CONTROLLER_LEVELS[s.level ?? 1] ?? 0 : undefined,
-      ticksToDowngrade: s.structureType === "controller" ? C.CONTROLLER_DOWNGRADE[s.level ?? 1] ?? 20000 : undefined,
-      safeModeAvailable: s.structureType === "controller" ? 1 : undefined,
+      progress: isController ? 0 : undefined,
+      progressTotal: isOwnedController ? (C.CONTROLLER_LEVELS[s.level!] ?? 0) : (isController ? 0 : undefined),
+      ticksToDowngrade: isOwnedController ? (C.CONTROLLER_DOWNGRADE[s.level!] ?? 20000) : undefined,
+      safeModeAvailable: isOwnedController ? 1 : (isController ? 0 : undefined),
       isPublic: s.isPublic,
       power: s.power,
       ticksToSpawn: s.ticksToSpawn,
@@ -492,6 +499,7 @@ export function exportRoomBlueprint(world: WorldState, roomName: string): RoomBl
   return {
     roomName,
     roomType: room.roomType,
+    ...(room.status ? { status: { ...room.status } } : {}),
     terrainEncoded: encodeTerrain(room.terrain),
     sources: Object.values(world.sources)
       .filter((s) => s.pos.roomName === roomName)

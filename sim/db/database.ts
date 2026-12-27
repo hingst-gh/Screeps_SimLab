@@ -332,12 +332,13 @@ export class SimDatabase {
       `INSERT INTO rule_diffs (run_id, tick, room_name, object_id, object_type, field, fast_value, ref_value, intents_json)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
+    const encodeDiffVal = (v: any): string => (v === undefined ? "undefined" : (JSON.stringify(v) ?? "undefined"));
     this.db.exec("BEGIN");
     try {
       for (const d of diffs) {
         stmt.run(
           runId, d.tick, d.roomName, d.objectId, d.objectType, d.field,
-          JSON.stringify(d.fastValue), JSON.stringify(d.refValue), JSON.stringify(d.intents ?? []),
+          encodeDiffVal(d.fastValue), encodeDiffVal(d.refValue), JSON.stringify(d.intents ?? []),
         );
       }
       this.db.exec("COMMIT");

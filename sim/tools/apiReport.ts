@@ -3,7 +3,7 @@
 
 import { createFactionState, createWorldState } from "../engine/worldState.ts";
 import { resolveTick } from "../engine/tickResolver.ts";
-import { generateStandardRoom, loadRoomBlueprint } from "../maps/mapGenerator.ts";
+import { generate3x3FromCenterBlueprint, generateStandardRoom, loadRoomBlueprint } from "../maps/mapGenerator.ts";
 import { FastRealmDriver, VmSandboxDriver, type BotDriver } from "../runtime/botDrivers.ts";
 import type { ApiTrackerLike, CpuMode } from "../engine/apiFactory.ts";
 
@@ -18,8 +18,6 @@ export interface ApiAccessEntry {
 export const STUB_MEMBERS: Record<string, Set<string>> = {
   "Game.cpu": new Set(["halt", "setShardLimits", "unlock"]),
   "Game.market": new Set(["getHistory"]),
-  "Game.map": new Set(["getRoomStatus", "isRoomAvailable"]),
-  RawMemory: new Set(["setPublicSegments", "setDefaultPublicSegment", "setActiveForeignSegment"]),
   InterShardMemory: new Set(["getRemote"]),
 };
 
@@ -143,12 +141,22 @@ export class ApiReportTracker implements ApiTrackerLike {
   }
 }
 
+export interface ApiReportAchievements {
+  creepsSpawned: number;
+  energyHarvested: number;
+  controllerLevel: number;
+  controllerProgress: number;
+  roomsEntered: number;
+  roomsEnteredList: string[];
+}
+
 export interface ApiReportResult {
   botPath: string;
   ticksRun: number;
   seed: number;
   entries: ApiAccessEntry[];
   botErrors: Array<{ tick: number; message: string; stack?: string }>;
+  achievements: ApiReportAchievements;
   table: string;
 }
 
@@ -170,7 +178,8 @@ export function runApiReport(opts: {
 
   const world = createWorldState(seed, { enableInvaders: false, enableKeepers: false });
   world.factions["blue"] = createFactionState("blue", "Bot");
-  loadRoomBlueprint(world, generateStandardRoom(roomName, seed, "blue", rcl));
+  const sector = generate3x3FromCenterBlueprint(generateStandardRoom(roomName, seed, "blue", rcl), seed);
+  for (const bp of sector) loadRoomBlueprint(world, bp);
 
   const driver: BotDriver =
     mode === "fast"
@@ -191,14 +200,32 @@ export function runApiReport(opts: {
           apiTracker: tracker,
         });
 
+  const roomsEnteredSet = new Set<string>();
   try {
     for (let t = 0; t < ticks; t++) {
       driver.runTick(world);
       resolveTick(world);
+      for (const c of Object.values(world.creeps)) {
+        if (c.ownerId === "blue") roomsEnteredSet.add(c.pos.roomName);
+      }
     }
   } finally {
     driver.dispose?.();
   }
+
+  const faction = world.factions["blue"];
+  const homeCtrl = Object.values(world.structures).find(
+    (s) => s.structureType === "controller" && s.pos.roomName === roomName,
+  );
+  const roomsEnteredList = Array.from(roomsEnteredSet).sort();
+  const achievements: ApiReportAchievements = {
+    creepsSpawned: faction.ledger.creepsSpawned,
+    energyHarvested: faction.ledger.energyHarvested,
+    controllerLevel: homeCtrl?.level ?? 0,
+    controllerProgress: homeCtrl?.progress ?? 0,
+    roomsEntered: roomsEnteredList.length,
+    roomsEnteredList,
+  };
 
   const entries = tracker.getEntries();
   return {
@@ -206,7 +233,8 @@ export function runApiReport(opts: {
     ticksRun: ticks,
     seed,
     entries,
-    botErrors: world.factions["blue"].botErrors,
+    botErrors: faction.botErrors,
+    achievements,
     table: tracker.formatTable(),
   };
 }

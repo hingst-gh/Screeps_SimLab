@@ -231,6 +231,16 @@ function generateRandomIntentsForTick(
     } else if (s.structureType === "nuker" && s.ownerId && (s.cooldown ?? 0) <= 0 && (s.store.energy ?? 0) >= C.NUKER_ENERGY_CAPACITY && (s.store.G ?? 0) >= C.NUKER_GHODIUM_CAPACITY && rng() < 0.75) {
       const targetRoom = rng() < 0.65 ? "W1N1" : "W0N1";
       push(s.ownerId, "launch_nuke", s.id, { pos: { x: 18 + Math.floor(rng() * 5), y: 18 + Math.floor(rng() * 5), roomName: targetRoom } });
+    } else if (
+      s.structureType === "controller" &&
+      s.ownerId &&
+      (s.level ?? 0) > 0 &&
+      (s.safeModeAvailable ?? 0) > 0 &&
+      !(s.safeMode && s.safeMode > 0) &&
+      !(s.safeModeCooldown && s.safeModeCooldown > 0) &&
+      rng() < 0.75
+    ) {
+      push(s.ownerId, "activate_safe_mode", s.id, {});
     }
   }
 
@@ -388,7 +398,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
     let swapIds: { a: string; b: string; c: string } | null = null;
     let pullTickIntents: Array<Array<{ factionId: string; kind: string; actorId: string; args: Record<string, any> }>> | null = null;
 
-    if (archetype < 0.18) {
+    if (archetype < 0.12) {
       // Border crossing archetype (M1, M2, M3): creeps on/beside W1N1:48/49 & W0N1:0/1
       spawnCreepRecord(fastWorld, {
         name: "b_exit", ownerId: "blue", pos: { x: 48, y: 25, roomName: "W1N1" },
@@ -398,7 +408,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         name: "r_exit", ownerId: "red", pos: { x: 1, y: 25, roomName: "W0N1" },
         body: ["move"],
       });
-    } else if (archetype < 0.30 && ctrlLevel === 8) {
+    } else if (archetype < 0.22 && ctrlLevel === 8) {
       // L3 archetype: 3x 15-WORK upgraders beside RCL 8 controller
       for (let u = 0; u < 3; u++) {
         const up = pickFree("W1N1", t1, Math.max(0, ctrlPos.x - 2), Math.min(49, ctrlPos.x + 2), Math.max(0, ctrlPos.y - 2), Math.min(49, ctrlPos.y + 2));
@@ -408,7 +418,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         });
         cr.store.energy = 50;
       }
-    } else if (archetype >= 0.30 && archetype < 0.37) {
+    } else if (archetype >= 0.22 && archetype < 0.27) {
       // Swap priority archetype (M5): slow A & B swap while faster C contests B's tile
       t1[30 * 50 + 30] = 0;
       t1[30 * 50 + 31] = 0;
@@ -417,7 +427,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       const swB = spawnCreepRecord(fastWorld, { name: "swB", ownerId: "blue", pos: { x: 31, y: 30, roomName: "W1N1" }, body: ["move"] });
       const swC = spawnCreepRecord(fastWorld, { name: "swC", ownerId: "blue", pos: { x: 31, y: 31, roomName: "W1N1" }, body: ["move", "move"] });
       swapIds = { a: swA.id, b: swB.id, c: swC.id };
-    } else if (archetype >= 0.37 && archetype < 0.50) {
+    } else if (archetype >= 0.27 && archetype < 0.37) {
       // Group 1 squad fight archetype (C5, C6, C7, L6): boosted 50-part squads, towers on both sides, ramparts
       if (!fastWorld.structures["tw1"]) {
         fastWorld.structures["tw1"] = {
@@ -456,7 +466,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       if (rng() < 0.15) {
         fastWorld.structures["ctrl1"].safeMode = 50;
       }
-    } else if (archetype >= 0.50 && archetype < 0.64) {
+    } else if (archetype >= 0.37 && archetype < 0.48) {
       // Group 2 Keeper Lair + Source Keeper archetype (N1, N2 including active respawn countdown 1..20t)
       fastWorld.config.enableKeepers = true;
       const lairVariant = rng();
@@ -495,7 +505,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
           body: ["tough", "move"],
         });
       }
-    } else if (archetype >= 0.64 && archetype < 0.69) {
+    } else if (archetype >= 0.48 && archetype < 0.53) {
       // Group 2 Level 0 Invader Core archetype (N4)
       fastWorld.config.enableInvaders = true;
       delete fastWorld.structures["sp1"];
@@ -508,7 +518,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         pos: { x: 14, y: 14, roomName: "W1N1" }, hits: 100000, hitsMax: 100000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
       };
       spawnCreepRecord(fastWorld, { name: "b_obs", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" }, body: ["move"] });
-    } else if (archetype >= 0.69 && archetype < 0.81) {
+    } else if (archetype >= 0.53 && archetype < 0.63) {
       // M8 Pull archetype: chain of 2, chain of 3, and border pull across W1N1 <-> W0N1
       const pVar = rng();
       if (pVar < 0.34) {
@@ -583,7 +593,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         ];
         pullTickIntents = [t0, t1Intents, t2Intents];
       }
-    } else if (archetype >= 0.81 && archetype < 0.90) {
+    } else if (archetype >= 0.63 && archetype < 0.73) {
       // Review 2.1 & 2.4 archetype: recycle_creep, remove_site (progress > 1), no-CARRY harvest overflow,
       // expiring tombstone onto existing ground pile, and short TTL (1..20t) death
       if (!fastWorld.structures["sp1"]) {
@@ -639,16 +649,16 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         body: [...Array(10).fill("claim"), ...Array(10).fill("heal")],
       });
       heavy.ticksToLive = 1 + Math.floor(rng() * 3);
-    } else if (archetype >= 0.90 && archetype < 0.98) {
-      // Commit 2 siege-limits archetype: S1, S2, S4, S5, L4, L5
+    } else if (archetype >= 0.73 && archetype < 0.92) {
+      // Commit 2 siege-limits archetype: S1, S2, S4, S5, L4 (level-up, level-down, safeMode threshold), L5
       fastWorld.config.enableDecay = true;
       const sub = rng();
-      if (sub < 0.34) {
+      if (sub < 0.26) {
         // S1 & S2: rampart decay timing (1 or undefined), hitsMax sync, PWR_SHIELD, and setPublic vs cross-faction move
         const rPos = { x: 18, y: 18, roomName: "W1N1" };
         t1[18 * 50 + 18] = 0; t1[18 * 50 + 17] = 0; t1[18 * 50 + 19] = 0;
         fastWorld.structures["r_s1"] = {
-          id: "r_s1", structureType: "rampart", ownerId: "blue", isPublic: rng() < 0.5,
+          id: "r_s1", structureType: "rampart", ownerId: "blue", isPublic: rng() < 0.25,
           pos: rPos, hits: rng() < 0.3 ? 250 : 5000, hitsMax: 300000, store: {}, storeCapacity: 0,
           ticksToDecay: rng() < 0.5 ? 1 : rng() < 0.5 ? undefined : 2,
           effects: rng() < 0.25 ? [{ effect: C.PWR_SHIELD, level: 1, ticksRemaining: Math.floor(rng() * 3) }] : [],
@@ -657,7 +667,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         spawnCreepRecord(fastWorld, { name: "r_own", ownerId: "blue", pos: { x: 17, y: 18, roomName: "W1N1" }, body: ["move"] });
         spawnCreepRecord(fastWorld, { name: "r_foe", ownerId: "red", pos: { x: 19, y: 18, roomName: "W1N1" }, body: ["move"] });
         fastWorld.structures["ctrl1"].level = 1 + Math.floor(rng() * 4);
-      } else if (sub < 0.45) {
+      } else if (sub < 0.37) {
         // S4 & S5: RCL 1/2 room with 2 spawns & excess extensions + create_site burst
         fastWorld.structures["ctrl1"].level = rng() < 0.5 ? 1 : 2;
         if (!fastWorld.structures["sp1"]) {
@@ -678,65 +688,98 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
             hits: 1000, hitsMax: 1000, store: { energy: 50 }, storeCapacity: 50, effects: [], notifyWhenAttacked: true,
           };
         }
-      } else {
-        // L4 & L5: controller near downgrade + upgrade + attackController + reserve cap + GCL claim
+      } else if (sub < 0.50) {
+        // L4 level-up: ticksToDowngrade within 80 of max so canLevelUp fires tickResolver.ts:1840
         const ctrl = fastWorld.structures["ctrl1"];
-        if (rng() < 0.45) {
-          // Owned near downgrade / level-up
-          const lvl = 2 + Math.floor(rng() * 2);
-          const nearDown = rng() < 0.65;
-          ctrl.ownerId = "blue";
-          ctrl.level = nearDown ? lvl : (1 + Math.floor(rng() * 3));
-          ctrl.progress = nearDown ? 0 : Math.max(0, (C.CONTROLLER_LEVELS[ctrl.level] ?? 200) - 5);
-          ctrl.ticksToDowngrade = nearDown ? (1 + Math.floor(rng() * 5)) : (1 + Math.floor(rng() * 320));
-          ctrl.upgradeBlocked = rng() < 0.15 ? 2 : 0;
-          if (!nearDown) {
-            const upg = spawnCreepRecord(fastWorld, {
-              name: "l4_u", ownerId: "blue",
-              pos: { x: Math.min(48, ctrl.pos.x + 1), y: ctrl.pos.y, roomName: "W1N1" },
-              body: ["work", "work", "carry", "move"],
-            });
-            upg.store.energy = 30;
-          }
+        const lvl = 1 + Math.floor(rng() * 3);
+        ctrl.ownerId = "blue";
+        ctrl.level = lvl;
+        ctrl.progress = Math.max(0, (C.CONTROLLER_LEVELS[lvl] ?? 200) - 5);
+        ctrl.ticksToDowngrade = (C.CONTROLLER_DOWNGRADE[lvl] ?? 20000) - Math.floor(rng() * 80);
+        ctrl.upgradeBlocked = 0;
+        const upg = spawnCreepRecord(fastWorld, {
+          name: "l4_u", ownerId: "blue",
+          pos: { x: Math.min(48, ctrl.pos.x + 1), y: ctrl.pos.y, roomName: "W1N1" },
+          body: ["work", "work", "carry", "move"],
+        });
+        upg.store.energy = 30;
+        if (rng() < 0.35) {
           spawnCreepRecord(fastWorld, {
             name: "l4_atk", ownerId: "red",
             pos: { x: Math.max(1, ctrl.pos.x - 1), y: ctrl.pos.y, roomName: "W1N1" },
             body: ["claim", "move"],
           });
+        }
+      } else if (sub < 0.65) {
+        // L4 level-down: level 2..3 near downgrade with no upgrader -> exercises npcAi.ts:529
+        const ctrl = fastWorld.structures["ctrl1"];
+        ctrl.ownerId = "blue";
+        ctrl.level = 2 + Math.floor(rng() * 2);
+        ctrl.progress = 0;
+        ctrl.ticksToDowngrade = 1 + Math.floor(rng() * 3);
+        ctrl.upgradeBlocked = rng() < 0.15 ? 2 : 0;
+        if (rng() < 0.6) {
+          spawnCreepRecord(fastWorld, {
+            name: "l4_atk", ownerId: "red",
+            pos: { x: Math.max(1, ctrl.pos.x - 1), y: ctrl.pos.y, roomName: "W1N1" },
+            body: ["claim", "move"],
+          });
+        }
+      } else if (sub < 0.80) {
+        // L4 safe mode activation threshold (exercises both boundary and sign-flip region)
+        const ctrl = fastWorld.structures["ctrl1"];
+        const lvl = rng() < 0.5 ? 3 : 4;
+        ctrl.ownerId = "blue";
+        ctrl.level = lvl;
+        ctrl.progress = 0;
+        ctrl.safeModeAvailable = 1;
+        ctrl.safeMode = 0;
+        ctrl.safeModeCooldown = 0;
+        ctrl.upgradeBlocked = 0;
+        const half = (C.CONTROLLER_DOWNGRADE[lvl] ?? 20000) / 2;
+        const thresh = half - C.CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD;
+        ctrl.ticksToDowngrade = rng() < 0.5
+          ? Math.max(1, thresh - 5 + Math.floor(rng() * 11))
+          : thresh + 50 + Math.floor(rng() * (half + 4500 - thresh - 50));
+        if (rng() < 0.25) {
+          spawnCreepRecord(fastWorld, {
+            name: "l4_atk", ownerId: "red",
+            pos: { x: Math.max(1, ctrl.pos.x - 1), y: ctrl.pos.y, roomName: "W1N1" },
+            body: ["claim", "move"],
+          });
+        }
+      } else {
+        // L5: unowned reserved near 5000 cap + GCL 1 vs 2 claimer
+        const ctrl = fastWorld.structures["ctrl1"];
+        delete ctrl.ownerId;
+        ctrl.level = 0;
+        ctrl.progress = 0;
+        delete ctrl.ticksToDowngrade;
+        if (rng() < 0.5) {
+          const resOwner = rng() < 0.7 ? "blue" : "red";
+          ctrl.reservation = { ownerId: resOwner, username: resOwner, ticksToEnd: 4997 + Math.floor(rng() * 3) };
+          spawnCreepRecord(fastWorld, {
+            name: "l5_clm", ownerId: resOwner,
+            pos: { x: Math.min(48, ctrl.pos.x + 1), y: ctrl.pos.y, roomName: "W1N1" },
+            body: ["claim", "claim", "claim", "claim", "move"],
+          });
         } else {
-          // Unowned reserved near 5000 cap + GCL 1 vs 2 claimer
-          delete ctrl.ownerId;
-          ctrl.level = 0;
-          ctrl.progress = 0;
-          delete ctrl.ticksToDowngrade;
-          if (rng() < 0.5) {
-            // Reserve cap case: match claimer ownerId with reservation ownerId
-            const resOwner = rng() < 0.7 ? "blue" : "red";
-            ctrl.reservation = { ownerId: resOwner, username: resOwner, ticksToEnd: 4997 + Math.floor(rng() * 3) };
-            spawnCreepRecord(fastWorld, {
-              name: "l5_clm", ownerId: resOwner,
-              pos: { x: Math.min(48, ctrl.pos.x + 1), y: ctrl.pos.y, roomName: "W1N1" },
-              body: ["claim", "claim", "claim", "claim", "move"],
-            });
-          } else {
-            // GCL claim gate case: blue owns W0N1, tries to claim unreserved W1N1 at GCL 1 or 2
-            ctrl.reservation = null;
-            fastWorld.factions["blue"].gcl.level = rng() < 0.75 ? 1 : 2;
-            fastWorld.factions["red"].gcl.level = rng() < 0.5 ? 1 : 2;
-            spawnCreepRecord(fastWorld, {
-              name: "l5_clm", ownerId: "blue",
-              pos: { x: Math.min(48, ctrl.pos.x + 1), y: ctrl.pos.y, roomName: "W1N1" },
-              body: ["claim", "claim", "move"],
-            });
-            fastWorld.structures["ctrl_w0"] = {
-              id: "ctrl_w0", structureType: "controller", ownerId: "blue", level: 1,
-              pos: { x: 25, y: 25, roomName: "W0N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
-              progress: 0, ticksToDowngrade: 20000, effects: [], notifyWhenAttacked: true,
-            };
-          }
+          ctrl.reservation = null;
+          fastWorld.factions["blue"].gcl.level = rng() < 0.75 ? 1 : 2;
+          fastWorld.factions["red"].gcl.level = rng() < 0.5 ? 1 : 2;
+          spawnCreepRecord(fastWorld, {
+            name: "l5_clm", ownerId: "blue",
+            pos: { x: Math.min(48, ctrl.pos.x + 1), y: ctrl.pos.y, roomName: "W1N1" },
+            body: ["claim", "claim", "move"],
+          });
+          fastWorld.structures["ctrl_w0"] = {
+            id: "ctrl_w0", structureType: "controller", ownerId: "blue", level: 1,
+            pos: { x: 25, y: 25, roomName: "W0N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+            progress: 0, ticksToDowngrade: 20000, effects: [], notifyWhenAttacked: true,
+          };
         }
       }
-    } else if (archetype >= 0.98) {
+    } else if (archetype >= 0.92 && archetype < 0.96) {
       // C8 nuke archetype: ready RCL 8 nuker + incoming nuke (timeToLand 1..3), rampart overflow, PWR_FORTIFY, safeMode, wipe targets
       ticks = Math.max(ticks, 4);
       const ctrl = fastWorld.structures["ctrl1"];

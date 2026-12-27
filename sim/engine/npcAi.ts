@@ -203,7 +203,7 @@ function runSourceKeeper(
     }
   }
 
-  if (guardTarget && posRange(guardTarget.pos.x, guardTarget.pos.y, sk.pos.x, sk.pos.y) > 1 && sk.fatigue === 0) {
+  if (guardTarget && posRange(guardTarget.pos.x, guardTarget.pos.y, sk.pos.x, sk.pos.y) > 1) {
     const dir = findNearestOpenStep(world, sk, guardTarget.pos.x, guardTarget.pos.y, pf);
     if (dir > 0) pushIntent(world, "Source Keeper", "move", sk.id, { direction: dir });
   }
@@ -526,7 +526,8 @@ export function tickStructuresDecayAndTimers(
             downgradeTime = world.time + 1;
             break;
           } else {
-            downgradeTime += Math.floor((C.CONTROLLER_DOWNGRADE[level] ?? 10000) / 2) + 1;
+            const fullDowngrade = C.CONTROLLER_DOWNGRADE[level] ?? 10000;
+            downgradeTime += (testMutation === "l4_leveldown_downgrade" ? fullDowngrade : Math.floor(fullDowngrade / 2)) + 1;
             if (testMutation !== "l4_downgrade_progress") {
               s.progress = (s.progress ?? 0) + Math.round((C.CONTROLLER_LEVELS[level] ?? 0) * 0.9);
             }
@@ -646,13 +647,14 @@ export function tickTombstonesAndRuins(
   dropFn?: DropResourceFn,
   skipTombstoneIds?: Set<string> | null,
   skipRuinIds?: Set<string> | null,
+  testMutation?: string,
 ): void {
   if (!world.config.enableDecay) return;
   const tombstones = world.tombstones;
   for (const id in tombstones) {
     if (skipTombstoneIds && skipTombstoneIds.has(id)) continue;
     const t = tombstones[id];
-    if (t.ticksToDecay <= 1) {
+    if (testMutation === "s7_tombstone_expire" ? t.ticksToDecay <= 0 : t.ticksToDecay <= 1) {
       if (dropFn) {
         for (const res in t.store) {
           const amt = t.store[res];

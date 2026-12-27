@@ -77,6 +77,10 @@ export interface FactionState {
   rawMemorySetThisTick: boolean;
   segments: Record<number, string>;
   activeSegments: number[];
+  publicSegments: number[];
+  defaultPublicSegment: number | null;
+  activeForeignSegmentRequest: { username: string; id: number | null } | null;
+  foreignSegment: { username: string; id: number; data: string } | null;
   interShardSegment: string;
   observedRoomsNextTick: Set<string>;
   botConsoleLogs: Array<{ tick: number; level: string; text: string }>;
@@ -301,9 +305,17 @@ export interface CombatBeam {
   color?: string;
 }
 
+export type RoomStatusValue = "normal" | "closed" | "novice" | "respawn";
+
+export interface RoomStatusInfo {
+  status: RoomStatusValue;
+  timestamp: number | null;
+}
+
 export interface RoomState {
   name: string;
   roomType: "normal" | "highway" | "sk" | "center";
+  status?: RoomStatusInfo;
   terrain: Uint8Array; // 2500 bytes, indexed y * 50 + x
   harvestedEnergyTotal: number;
   eventLog: RoomEventEntry[];
@@ -409,6 +421,10 @@ export function createFactionState(
     rawMemorySetThisTick: false,
     segments: {},
     activeSegments: [],
+    publicSegments: [],
+    defaultPublicSegment: null,
+    activeForeignSegmentRequest: null,
+    foreignSegment: null,
     interShardSegment: "",
     observedRoomsNextTick: new Set(),
     botConsoleLogs: [],

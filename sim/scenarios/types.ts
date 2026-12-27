@@ -3,6 +3,7 @@
 import type { RoomBlueprint } from "../maps/mapGenerator.ts";
 import type { CpuMode } from "../engine/apiFactory.ts";
 import type { ExecutionMode, ScriptedBehavior } from "../runtime/botDrivers.ts";
+import type { RoomStatusInfo } from "../engine/worldState.ts";
 
 export interface CreepSpawnSpec {
   name: string;
@@ -18,6 +19,9 @@ export interface CreepSpawnSpec {
 export interface DefenderSupplySpec {
   storage?: Record<string, number>;
   terminal?: Record<string, number>;
+  towers?: "full" | number;
+  spawns?: "full" | number;
+  extensions?: "full" | number;
   labs?: Record<string, number> | Array<Record<string, number>>;
   income?:
     | { kind: "closed" }
@@ -119,6 +123,7 @@ export interface ScenarioSpec {
   terrainDir?: string;
   events?: ScriptedEvent[];
   supply?: DefenderSupplySpec;
+  roomStatus?: Record<string, RoomStatusInfo>;
   offline?: boolean;
 }
 

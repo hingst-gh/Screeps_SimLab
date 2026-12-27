@@ -61,7 +61,11 @@ export type TestMutation =
   | "l5_gcl_claim"
   | "c8_nuke_no_overflow"
   | "c8_nuke_keeps_safemode"
-  | "c8_nuke_leaves_tombstone";
+  | "c8_nuke_leaves_tombstone"
+  | "l4_levelup_downgrade"
+  | "l4_leveldown_downgrade"
+  | "l4_safemode_threshold"
+  | "s7_tombstone_expire";
 let activeTestMutation: TestMutation = "none";
 
 export function setTestMutation(m: TestMutation): void {
@@ -491,6 +495,11 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   // Single O(N) pass per room with spawns; fast-path allocates nothing when within RCL limits.
   let preStage1OffIds: Set<string> | null = null;
   let newlyCreatedSiteIds: Set<string> | null = null;
+  let newlyBuiltContainerIds: Set<string> | null = null;
+  const markContainerBuilt = (id: string) => {
+    if (!newlyBuiltContainerIds) newlyBuiltContainerIds = new Set<string>();
+    newlyBuiltContainerIds.add(id);
+  };
   if (idx.spawns.length > 0) {
     let checkedRooms: Set<string> | null = null;
     let firstCheckedRoom = "";
@@ -620,7 +629,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
           } else if (COMBAT_KINDS.has(it.kind)) {
             resolveCombatIntent(world, idx, it, pendingCombat);
           } else if (WORK_KINDS.has(it.kind)) {
-            resolveWorkIntent(world, idx, it, upgradedPerController, upgradedControllerIds, pendingUpgradeBlocked);
+            resolveWorkIntent(world, idx, it, upgradedPerController, upgradedControllerIds, pendingUpgradeBlocked, markContainerBuilt);
           } else if (it.kind === "move" || it.kind === "move_follow" || it.kind === "pc_move") {
             const isPc = it.kind === "pc_move";
             const actor = isPc ? world.powerCreeps[it.actorId] : world.creeps[it.actorId];
@@ -827,7 +836,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     }
   }
   if (hasTombstonesOrRuins) {
-    tickTombstonesAndRuins(world, idx, dropResource, newlyCreatedTombstones, newlyCreatedRuins);
+    tickTombstonesAndRuins(world, idx, dropResource, newlyCreatedTombstones, newlyCreatedRuins, activeTestMutation);
   }
 
   // 3.5 Creeps & PowerCreeps tick (exact creeps/tick.js + _add-fatigue.js accumulator)
@@ -1116,10 +1125,50 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     }
   }
 
+  // Match @screeps/engine build.js:285-289: bulk.insert clones store:{energy:0} without assigning _id,
+  // so same-tick _create-energy.js bulk.update calls on the new container are no-ops.
+  const builtContainers = newlyBuiltContainerIds as Set<string> | null;
+  if (builtContainers) {
+    for (const cid of builtContainers) {
+      const s = world.structures[cid];
+      if (s && s.structureType === "container") {
+        s.store = { energy: 0 };
+      }
+    }
+  }
+
   // ── Advance World Clock & Reset rawMemory flags ──────────────────────────
   world.time += 1;
   for (const f of Object.values(world.factions)) {
     f.rawMemorySetThisTick = false;
+  }
+  resolveForeignSegments(world);
+}
+
+export function resolveForeignSegments(world: WorldState): void {
+  const factions = Object.values(world.factions);
+  for (const f of factions) {
+    const req = f.activeForeignSegmentRequest;
+    if (!req) {
+      f.foreignSegment = null;
+      continue;
+    }
+    const target = factions.find((o) => o.username === req.username || o.id === req.username);
+    if (!target) {
+      f.foreignSegment = null;
+      continue;
+    }
+    const segId = req.id !== null ? req.id : target.defaultPublicSegment;
+    if (segId === null || !target.publicSegments.includes(segId)) {
+      f.foreignSegment = null;
+      continue;
+    }
+    const data = target.segments[segId];
+    if (data === undefined) {
+      f.foreignSegment = null;
+      continue;
+    }
+    f.foreignSegment = { username: target.username, id: segId, data };
   }
 }
 
@@ -1256,7 +1305,7 @@ function checkMovement(
     const pId = pulledBy.get(cand.actor.id);
     if (pId) {
       const puller = world.creeps[pId];
-      if (!puller || pulling.get(pId) !== cand.actor.id || cand.toX !== puller.pos.x || cand.toY !== puller.pos.y) {
+      if (puller && (pulling.get(pId) !== cand.actor.id || cand.toX !== puller.pos.x || cand.toY !== puller.pos.y)) {
         pulledBy.delete(cand.actor.id);
         pulling.delete(pId);
       }
@@ -1315,17 +1364,16 @@ function resolveCombatIntent(
     const safeOwner = getRoomSafeModeOwner(idx, attacker.pos.roomName);
     if (safeOwner && !isFriendly(world, safeOwner, attacker.ownerId)) return;
     const dmg = C.ATTACK_POWER * calcPartBoostMultiplier(attacker, C.ATTACK, "attack");
-    if (dmg <= 0) return;
 
     const tCreep = world.creeps[it.args.targetId];
-    if (tCreep && !tCreep.spawning && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 1) {
+    if (tCreep && tCreep.id !== attacker.id && tCreep.hits > 0 && !tCreep.spawning && tCreep.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tCreep.pos.x, tCreep.pos.y) <= 1) {
       // C2: ANY rampart on the tile shields the creep (even an enemy's public rampart!)
       const ramp = idx.getRampartAt(tCreep.pos.roomName, tCreep.pos.x, tCreep.pos.y);
       if (ramp) {
-        if (getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, attacker.ownerId);
+        if (dmg > 0 && getEffectLevel(ramp.effects, C.PWR_FORTIFY) === 0) addStructDmg(ramp.id, dmg, attacker.ownerId);
       } else {
-        addCreepDmg(tCreep.id, dmg, attacker.ownerId);
-        // C1: Automatic melee hit-back from start-of-tick active ATTACK parts.
+        if (dmg > 0) addCreepDmg(tCreep.id, dmg, attacker.ownerId);
+        // C1: Automatic melee hit-back from start-of-tick active ATTACK parts (fires even when dmg === 0).
         const atkRamp = idx.getRampartAt(attacker.pos.roomName, attacker.pos.x, attacker.pos.y);
         const attackerInOwnSafeMode = Boolean(safeOwner && safeOwner === attacker.ownerId);
         if (activeTestMutation !== "no_hitback" && !atkRamp && !attackerInOwnSafeMode && !tCreep.spawning) {
@@ -1337,13 +1385,15 @@ function resolveCombatIntent(
           }
         }
       }
-      world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "attack" });
-      logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tCreep.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
+      if (dmg > 0) {
+        world.lastBeams.push({ roomName: attacker.pos.roomName, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "attack" });
+        logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tCreep.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
+      }
       return;
     }
 
     const tStruct = world.structures[it.args.targetId];
-    if (tStruct && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 1) {
+    if (dmg > 0 && tStruct && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 1) {
       if (tStruct.structureType !== "controller" && getEffectLevel(tStruct.effects, C.PWR_FORTIFY) === 0) {
         addStructDmg(tStruct.id, dmg, attacker.ownerId);
         if (tStruct.structureType === "powerBank") {
@@ -1603,6 +1653,7 @@ function resolveWorkIntent(
   upgradedPerController: Map<string, number>,
   upgradedControllerIds: Set<string>,
   pendingUpgradeBlocked: Map<string, number>,
+  onContainerBuilt?: (id: string) => void,
 ): void {
   const c = world.creeps[it.actorId];
   if (!c || c.spawning || c.ownerId !== it.factionId) return;
@@ -1748,6 +1799,7 @@ function resolveWorkIntent(
       };
       world.structures[id] = newStruct;
       idx.addStructure(newStruct);
+      if (site.structureType === "container" && onContainerBuilt) onContainerBuilt(id);
       world.factions[c.ownerId].ledger.structuresBuilt++;
       delete world.constructionSites[site.id];
     }
@@ -1837,7 +1889,8 @@ function resolveWorkIntent(
         ctrl.level = lvl + 1;
         ctrl.progressTotal = C.CONTROLLER_LEVELS[ctrl.level] ?? 0;
         if (ctrl.level === 8) ctrl.progress = 0;
-        ctrl.ticksToDowngrade = Math.floor((C.CONTROLLER_DOWNGRADE[ctrl.level] ?? 20000) / 2);
+        const fullDowngrade = C.CONTROLLER_DOWNGRADE[ctrl.level] ?? 20000;
+        ctrl.ticksToDowngrade = activeTestMutation === "l4_levelup_downgrade" ? fullDowngrade : Math.floor(fullDowngrade / 2);
         ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 0) + 1;
       } else {
         ctrl.progress = currentProgress;
@@ -2208,7 +2261,10 @@ function resolveStructureOrPowerIntent(
     const lvl = ctrl.level ?? 0;
     if (lvl <= 0 || (ctrl.safeModeAvailable ?? 0) <= 0) return;
     if ((ctrl.safeMode ?? 0) > 0 || (ctrl.safeModeCooldown ?? 0) > 0 || (ctrl.upgradeBlocked ?? 0) > 0) return;
-    const threshold = (C.CONTROLLER_DOWNGRADE[lvl] ?? 0) / 2 - C.CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD;
+    const threshold =
+      activeTestMutation === "l4_safemode_threshold"
+        ? (C.CONTROLLER_DOWNGRADE[lvl] ?? 0) / 2 + C.CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD
+        : (C.CONTROLLER_DOWNGRADE[lvl] ?? 0) / 2 - C.CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD;
     if (ctrl.ticksToDowngrade !== undefined && ctrl.ticksToDowngrade < threshold) return;
     const factionHasActiveSafeMode = Object.values(world.structures).some(
       (s) =>
@@ -2221,7 +2277,15 @@ function resolveStructureOrPowerIntent(
   } else if (it.kind === "unclaim_controller") {
     const ctrl = world.structures[it.actorId];
     if (ctrl && ctrl.structureType === "controller" && ctrl.ownerId === it.factionId) {
-      ctrl.ownerId = undefined; ctrl.level = 0; ctrl.progress = 0;
+      ctrl.ownerId = undefined;
+      ctrl.level = 0;
+      ctrl.progress = 0;
+      ctrl.progressTotal = 0;
+      ctrl.ticksToDowngrade = undefined;
+      ctrl.safeMode = undefined;
+      ctrl.safeModeAvailable = 0;
+      ctrl.safeModeCooldown = C.SAFE_MODE_COOLDOWN - 1;
+      ctrl.isPowerEnabled = false;
     }
   } else if (it.kind === "link_transfer") {
     const src = world.structures[it.actorId];

@@ -17,7 +17,9 @@ import { createScreepsRealm } from "../engine/apiFactory.ts";
 import { computeFactionVision, resolveTick, setTestMutation } from "../engine/tickResolver.ts";
 import { createPathFinder } from "../engine/pathfinder.ts";
 import { runFuzzSuite } from "../referee/fuzzer.ts";
-import { diffRoomStates } from "../referee/converter.ts";
+import { diffRoomStates, runRefereeTickForRoom } from "../referee/converter.ts";
+import { SimDatabase } from "../db/database.ts";
+import { generateStandardRoom, loadRoomBlueprint } from "../maps/mapGenerator.ts";
 import { emitNpcIntents, INVADER_BODIES, spawnInvaderWave } from "../engine/npcAi.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { FastRealmDriver, VmSandboxDriver, runTicksWithWatchdog } from "../runtime/botDrivers.ts";
@@ -1570,6 +1572,198 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+  it("Review 3: recycle_creep+pull, fatigued SK move, zero-power attack hit-back, neutral controller, same-tick container build, and SQLite undefined diff", async () => {
+    // 1) Seeds 6 & 17: puller recycled on same tick as move + pull still lets pulled creep move (bypassing fatigue)
+    {
+      const build = () => {
+        const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+        w.factions["blue"] = createFactionState("blue", "blue");
+        ensureRoom(w, "W1N1");
+        w.structures["sp1"] = {
+          id: "sp1", structureType: "spawn", ownerId: "blue", name: "Spawn1",
+          pos: { x: 14, y: 10, roomName: "W1N1" }, hits: 5000, hitsMax: 5000, store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+        };
+        w.structures["ctrl1"] = {
+          id: "ctrl1", structureType: "controller", ownerId: "blue", level: 1,
+          pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+          progress: 0, progressTotal: C.CONTROLLER_LEVELS[1], ticksToDowngrade: C.CONTROLLER_DOWNGRADE[1], effects: [], notifyWhenAttacked: true,
+        };
+        const puller = spawnCreepRecord(w, { name: "p", ownerId: "blue", pos: { x: 15, y: 10, roomName: "W1N1" }, body: ["move", "move"] });
+        const sled = spawnCreepRecord(w, { name: "s", ownerId: "blue", pos: { x: 14, y: 11, roomName: "W1N1" }, body: ["work", "work"] });
+        return { w, puller, sled };
+      };
+      const fast = build();
+      const ref = build();
+      const intents = [
+        { factionId: "blue", kind: "pull", actorId: fast.puller.id, args: { targetId: fast.sled.id }, seq: 0 },
+        { factionId: "blue", kind: "move", actorId: fast.puller.id, args: { direction: C.RIGHT }, seq: 1 },
+        { factionId: "blue", kind: "move_follow", actorId: fast.sled.id, args: { targetId: fast.puller.id }, seq: 2 },
+        { factionId: "blue", kind: "recycle_creep", actorId: "sp1", args: { targetId: fast.puller.id }, seq: 3 },
+      ];
+      fast.w.intents.push(...intents);
+      const refObjs = await runRefereeTickForRoom(ref.w, "W1N1", intents);
+      resolveTick(fast.w);
+      assert.deepEqual(fast.sled.pos, { x: 15, y: 10, roomName: "W1N1" });
+      assert.equal(fast.sled.fatigue, 4);
+      assert.deepEqual(diffRoomStates(fast.w, refObjs, "W1N1", ref.w.time, undefined, intents), []);
+    }
+
+    // 2) Seed 26: fatigued Source Keeper still emits move and contends destination tile
+    {
+      const build = () => {
+        const w = createWorldState(1, { enableInvaders: false, enableKeepers: true, enableDecay: false });
+        w.factions["blue"] = createFactionState("blue", "blue");
+        ensureRoom(w, "W1N1");
+        w.sources["src1"] = { id: "src1", pos: { x: 11, y: 12, roomName: "W1N1" }, energy: 3000, energyCapacity: 3000, ticksToRegeneration: 300, effects: [] };
+        const sk = spawnCreepRecord(w, {
+          name: "Keeper1", ownerId: "Source Keeper", pos: { x: 13, y: 14, roomName: "W1N1" },
+          body: [...Array(17).fill("tough"), ...Array(13).fill("move"), ...Array(10).fill("attack"), ...Array(10).fill("ranged_attack")],
+        });
+        sk.fatigue = 48;
+        const bc = spawnCreepRecord(w, { name: "b", ownerId: "blue", pos: { x: 11, y: 13, roomName: "W1N1" }, body: ["work", "work", "work", "move"] });
+        return { w, sk, bc };
+      };
+      const fast = build();
+      const ref = build();
+      const intents = [
+        { factionId: "blue", kind: "move", actorId: fast.bc.id, args: { direction: C.RIGHT }, seq: 0 },
+      ];
+      fast.w.intents.push(...intents);
+      const refObjs = await runRefereeTickForRoom(ref.w, "W1N1", intents);
+      resolveTick(fast.w);
+      assert.deepEqual(fast.bc.pos, { x: 11, y: 13, roomName: "W1N1" });
+      assert.equal(fast.bc.fatigue, 0);
+      assert.deepEqual(diffRoomStates(fast.w, refObjs, "W1N1", ref.w.time, undefined, intents), []);
+    }
+
+    // 3) Seed 8: zero-power melee attack still receives automatic hit-back
+    {
+      const build = () => {
+        const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+        w.factions["blue"] = createFactionState("blue", "blue");
+        ensureRoom(w, "W1N1");
+        const zeroAtk = spawnCreepRecord(w, { name: "z", ownerId: "Source Keeper", pos: { x: 14, y: 14, roomName: "W1N1" }, body: ["ranged_attack", "move"] });
+        zeroAtk.hits = 81;
+        zeroAtk.body[0].hits = 0;
+        zeroAtk.body[1].hits = 81;
+        const defender = spawnCreepRecord(w, { name: "d", ownerId: "blue", pos: { x: 15, y: 14, roomName: "W1N1" }, body: ["attack", "move"] });
+        return { w, zeroAtk, defender };
+      };
+      const fast = build();
+      const ref = build();
+      const intents = [
+        { factionId: "Source Keeper", kind: "attack", actorId: fast.zeroAtk.id, args: { targetId: fast.defender.id }, seq: 0 },
+        { factionId: "blue", kind: "attack", actorId: fast.defender.id, args: { targetId: fast.zeroAtk.id }, seq: 1 },
+      ];
+      fast.w.intents.push(...intents);
+      const refObjs = await runRefereeTickForRoom(ref.w, "W1N1", intents);
+      resolveTick(fast.w);
+      assert.equal(fast.zeroAtk.hits, 21); // 81 - 30 (hit-back) - 30 (defender attack)
+      assert.deepEqual(diffRoomStates(fast.w, refObjs, "W1N1", ref.w.time, undefined, intents), []);
+    }
+
+    // 4) Neutral & reserved controller has ticksToDowngrade === undefined in blueprint, API wrapper, and after unclaim
+    {
+      const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+      w.factions["blue"] = createFactionState("blue", "blue");
+      const neutralBp = generateStandardRoom("W1N1", 7, undefined, 0);
+      neutralBp.structures = neutralBp.structures.filter((s) => s.structureType === "controller");
+      loadRoomBlueprint(w, neutralBp);
+      const neutralCtrl = Object.values(w.structures).find((s) => s.structureType === "controller")!;
+      assert.equal(neutralCtrl.ticksToDowngrade, undefined);
+      assert.equal(neutralCtrl.safeModeAvailable, 0);
+
+      // Reserved controller also has undefined ticksToDowngrade
+      neutralCtrl.reservation = { ownerId: "blue", username: "blue", ticksToEnd: 500 };
+      const realm = createScreepsRealm({ factionId: "blue", getWorld: () => w, emitIntent: () => {} });
+      const ctx = realm.buildTickContext({ visibleRooms: new Set(["W1N1"]), tickStartMs: 0, getNowMs: () => 0 });
+      assert.equal(ctx.Game.rooms["W1N1"].controller.ticksToDowngrade, undefined);
+
+      // Owned controller unclaim clears ticksToDowngrade and sets cooldown
+      neutralCtrl.ownerId = "blue";
+      neutralCtrl.level = 3;
+      neutralCtrl.ticksToDowngrade = 15000;
+      neutralCtrl.safeModeAvailable = 2;
+      neutralCtrl.safeMode = 100;
+      neutralCtrl.isPowerEnabled = true;
+      w.intents.push({ factionId: "blue", kind: "unclaim_controller", actorId: neutralCtrl.id, args: {}, seq: w.intentSeq++ });
+      resolveTick(w);
+      assert.equal(neutralCtrl.ownerId, undefined);
+      assert.equal(neutralCtrl.level, 0);
+      assert.equal(neutralCtrl.ticksToDowngrade, undefined);
+      assert.equal(neutralCtrl.safeMode, undefined);
+      assert.equal(neutralCtrl.safeModeAvailable, 0);
+      assert.equal(neutralCtrl.isPowerEnabled, false);
+    }
+
+    // 5) Same-tick newly built container + harvest overflow leaves container store.energy === 0 and 0 ground drop
+    {
+      const build = () => {
+        const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+        w.factions["blue"] = createFactionState("blue", "blue");
+        ensureRoom(w, "W1N1");
+        w.sources["src1"] = { id: "src1", pos: { x: 15, y: 15, roomName: "W1N1" }, energy: 3000, energyCapacity: 3000, ticksToRegeneration: 300, effects: [] };
+        w.constructionSites["cs_ct"] = {
+          id: "cs_ct", ownerId: "blue", pos: { x: 16, y: 15, roomName: "W1N1" },
+          structureType: "container", progress: 4995, progressTotal: 5000,
+        };
+        const builder = spawnCreepRecord(w, { name: "b", ownerId: "blue", pos: { x: 17, y: 15, roomName: "W1N1" }, body: ["work", "carry", "move"] });
+        builder.store.energy = 10;
+        const miner = spawnCreepRecord(w, { name: "m", ownerId: "blue", pos: { x: 16, y: 15, roomName: "W1N1" }, body: ["work", "work", "work", "work", "work"] });
+        return { w, builder, miner };
+      };
+      const fast = build();
+      const ref = build();
+      const intents = [
+        { factionId: "blue", kind: "build", actorId: fast.builder.id, args: { targetId: "cs_ct" }, seq: 0 },
+        { factionId: "blue", kind: "harvest", actorId: fast.miner.id, args: { targetId: "src1" }, seq: 1 },
+      ];
+      fast.w.intents.push(...intents);
+      const refObjs = await runRefereeTickForRoom(ref.w, "W1N1", intents);
+      resolveTick(fast.w);
+      const fastCt = Object.values(fast.w.structures).find((s) => s.structureType === "container")!;
+      assert.ok(fastCt);
+      assert.equal(fastCt.store.energy, 0);
+      assert.equal(Object.keys(fast.w.resources).length, 0);
+      assert.deepEqual(diffRoomStates(fast.w, refObjs, "W1N1", ref.w.time, undefined, intents), []);
+    }
+
+    // 6) SQLite insertRuleDiffsBatch encodes undefined fastValue/refValue without crashing
+    {
+      const dir = mkdtempSync(join(tmpdir(), "simlab-db-undef-"));
+      try {
+        const db = new SimDatabase(join(dir, "test.sqlite"));
+        const expId = db.createExperiment({ name: "undef", suite: "test", executionMode: "fast", workers: 1, config: {} });
+        const runId = db.insertRun({
+          experiment_id: expId, scenario_name: "s", variant_label: "v", room_name: "W1N1", seed: 1,
+          execution_mode: "fast", engine_mode: "fast", cpu_model_version: "v1", ticks_run: 1,
+          duration_ms: 1, ticks_per_sec: 1, bot_time_ms: 0, engine_time_ms: 1, winner: "draw",
+          outcome: "ok", termination_reason: "t", failure_diagnosis: "",
+          blue_body_cost: 0, blue_boost_cost: 0, blue_tower_energy: 0, blue_repair_energy: 0,
+          blue_energy_harvested: 0, own_energy_harvested: 0, remote_energy_harvested: 0,
+          blue_minerals_harvested: 0, blue_damage_dealt: 0, damage_taken: 0, healing_done: 0,
+          blue_structures_lost: 0, red_body_cost: 0, red_damage_dealt: 0, border_bounces: 0,
+          spawn_busy_ticks: 0, orders_count: 0, memory_bytes_last: 2, net_efficiency_score: 0,
+          rcl_reached: 0, rcl_progress: 0, avg_cpu_ms: 0, avg_model_cpu: 0, avg_wall_ms: 0, p95_cpu_ms: 0,
+          non_deterministic: 0, pathfinder_fallback: 0, rule_diffs_count: 2,
+          bot_console_json: "[]", bot_errors_json: "[]", notify_json: "[]", final_stats_json: "{}",
+        });
+        db.insertRuleDiffsBatch(runId, [
+          { roomName: "W1N1", tick: 10, objectId: "ctrl1", objectType: "controller", field: "ticksToDowngrade", fastValue: 20000, refValue: undefined, intents: [] },
+          { roomName: "W1N1", tick: 11, objectId: "ctrl1", objectType: "controller", field: "ticksToDowngrade", fastValue: undefined, refValue: 19999, intents: [] },
+        ]);
+        const rows = db.runRawReadOnlyQuery("SELECT fast_value, ref_value FROM rule_diffs ORDER BY tick ASC");
+        assert.equal(rows.length, 2);
+        assert.equal(rows[0].fast_value, "20000");
+        assert.equal(rows[0].ref_value, "undefined");
+        assert.equal(rows[1].fast_value, "undefined");
+        assert.equal(rows[1].ref_value, "19999");
+        db.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 });
 
 describe("fuzzer self-test (mutation detection)", () => {
@@ -1594,6 +1788,10 @@ describe("fuzzer self-test (mutation detection)", () => {
     "c8_nuke_no_overflow",
     "c8_nuke_keeps_safemode",
     "c8_nuke_leaves_tombstone",
+    "l4_levelup_downgrade",
+    "l4_leveldown_downgrade",
+    "l4_safemode_threshold",
+    "s7_tombstone_expire",
   ] as const) {
     it(`detects mutation: ${mut}`, async () => {
       setTestMutation(mut);
@@ -1609,7 +1807,7 @@ describe("fuzzer self-test (mutation detection)", () => {
 });
 
 describe("differential fuzzer multi-seed gate", () => {
-  const gateSeeds = [1, 2, 3, 4, 5, 7, 10, 12, 12345, 31337];
+  const gateSeeds = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 17, 26, 12345, 31337];
   for (const seed of gateSeeds) {
     it(`matches @screeps/engine@4.4.4 across 150 multi-tick cases (seed=${seed})`, async () => {
       const res = await runFuzzSuite({ cases: 150, seed, quiet: true });

@@ -222,6 +222,18 @@ export function applyBaseStampAndOverlays(
     const hitsMax = getStructureMaxHits(s.type, base.rcl);
     const hits = s.hits !== undefined ? s.hits : hitsMax;
     const storeCap = getStructureStoreCapacity(s.type, base.rcl);
+    let defaultStore: Record<string, number> | undefined;
+    if (s.store) {
+      defaultStore = { ...s.store };
+    } else if (s.type === "spawn") {
+      defaultStore = { energy: C.SPAWN_ENERGY_CAPACITY };
+    } else if (s.type === "extension") {
+      defaultStore = { energy: C.EXTENSION_ENERGY_CAPACITY[base.rcl] ?? 50 };
+    } else if (s.type === "tower") {
+      defaultStore = { energy: C.TOWER_CAPACITY };
+    } else if (storeCap > 0) {
+      defaultStore = { energy: 0 };
+    }
     placed.push({
       structureType: s.type,
       x: s.x,
@@ -229,7 +241,7 @@ export function applyBaseStampAndOverlays(
       ownerId: s.type === "road" || s.type === "container" || s.type === "constructedWall" ? undefined : ownerId,
       hits,
       hitsMax: Math.max(hitsMax, hits),
-      store: s.store ? { ...s.store } : storeCap > 0 ? { energy: 0 } : undefined,
+      store: defaultStore,
       isPublic: s.isPublic,
       name: s.type === "spawn" ? (s.name ?? `Spawn${spawnCounter++}`) : s.name,
     });

@@ -41,7 +41,13 @@ import {
   parseBaseStamp,
   parseRampartOverlay,
 } from "../maps/baseStamp.ts";
-import { applyDefenderSupply, EventScheduler } from "../runner/events.ts";
+import {
+  applyDefenderSupply,
+  EventScheduler,
+  mergeDefenderSupply,
+  parseIncomeFlag,
+  parseStockFlag,
+} from "../runner/events.ts";
 import { runMatch } from "../runner/matchRunner.ts";
 import { resolveExecutionMode, type BotDriver } from "../runtime/botDrivers.ts";
 import { runApiReport } from "../tools/apiReport.ts";
@@ -138,6 +144,7 @@ test("siege-setup 2: base stamp & rampart overlay validation (limits, walls, unk
       rcl: 4,
       structures: [
         { type: "spawn", x: 25, y: 25 },
+        { type: "extension", x: 25, y: 26 },
         { type: "storage", x: 26, y: 25 },
         { type: "tower", x: 24, y: 25 },
       ],
@@ -158,11 +165,25 @@ test("siege-setup 2: base stamp & rampart overlay validation (limits, walls, unk
     const center = applied.rooms[0];
     const spawn = center.structures.find((s) => s.structureType === "spawn")!;
     assert.equal(spawn.hits, C.SPAWN_HITS);
+    assert.equal(spawn.store?.energy, C.SPAWN_ENERGY_CAPACITY);
+    const ext = center.structures.find((s) => s.structureType === "extension")!;
+    assert.equal(ext.store?.energy, C.EXTENSION_ENERGY_CAPACITY[4]);
+    const tower = center.structures.find((s) => s.structureType === "tower")!;
+    assert.equal(tower.store?.energy, C.TOWER_CAPACITY);
     const ramp = center.structures.find((s) => s.structureType === "rampart")!;
     assert.equal(ramp.hits, 100000);
     assert.equal(ramp.hitsMax, C.RAMPART_HITS_MAX[4]);
     const wall = center.structures.find((s) => s.structureType === "constructedWall")!;
     assert.equal(wall.hits, 50000);
+
+    // Explicit store override is preserved on stamped structures
+    const customBase = parseBaseStamp({
+      room: "flat",
+      rcl: 4,
+      structures: [{ type: "tower", x: 24, y: 25, store: { energy: 123 } }],
+    });
+    const customApplied = applyBaseStampAndOverlays(pool, customBase, "blue");
+    assert.equal(customApplied.rooms[0].structures.find((s) => s.structureType === "tower")!.store?.energy, 123);
 
     // Unknown map id
     const badMap = parseBaseStamp({ room: "no-such-map", rcl: 4, structures: [{ type: "spawn", x: 25, y: 25 }] });
@@ -343,6 +364,48 @@ test("siege-setup 4: defender supply, remote income, cut_remote_income (same-tic
     closedSched.processTick(w, emptyDrivers);
   }
   assert.equal(closedSched.remoteEnergyDelivered, 0);
+
+  // Towers / spawns / extensions supply
+  const twId = w.ids.nextId();
+  w.structures[twId] = {
+    id: twId, structureType: "tower", ownerId: "blue",
+    pos: { x: 22, y: 24, roomName: "W2N2" }, hits: C.TOWER_HITS, hitsMax: C.TOWER_HITS,
+    store: { energy: 0 }, storeCapacity: C.TOWER_CAPACITY, effects: [], notifyWhenAttacked: true,
+  };
+  const exId = w.ids.nextId();
+  w.structures[exId] = {
+    id: exId, structureType: "extension", ownerId: "blue",
+    pos: { x: 23, y: 24, roomName: "W2N2" }, hits: C.EXTENSION_HITS, hitsMax: C.EXTENSION_HITS,
+    store: { energy: 0 }, storeCapacity: C.EXTENSION_ENERGY_CAPACITY[6], effects: [], notifyWhenAttacked: true,
+  };
+  const sp = Object.values(w.structures).find((s) => s.structureType === "spawn")!;
+  sp.store.energy = 0;
+  applyDefenderSupply(w, "W2N2", "blue", { towers: "full", spawns: 250, extensions: "full" });
+  assert.equal(w.structures[twId].store.energy, C.TOWER_CAPACITY);
+  assert.equal(sp.store.energy, 250);
+  assert.equal(w.structures[exId].store.energy, C.EXTENSION_ENERGY_CAPACITY[6]);
+
+  // parseStockFlag, parseIncomeFlag, mergeDefenderSupply
+  const parsed = parseStockFlag(
+    "storage.energy=500000,terminal.energy=50000,towers=full,spawn=full,extensions=full,labs=XUH2O:3000,XLHO2:3000",
+  );
+  assert.deepEqual(parsed, {
+    storage: { energy: 500000 },
+    terminal: { energy: 50000 },
+    towers: "full",
+    spawns: "full",
+    extensions: "full",
+    labs: { XUH2O: 3000, XLHO2: 3000 },
+  });
+  const parsedWithEnergy = parseStockFlag("labs=energy:2000;XGHO2:1500", parsed);
+  assert.deepEqual(parsedWithEnergy.labs, { XUH2O: 3000, XLHO2: 3000, energy: 2000, XGHO2: 1500 });
+  assert.deepEqual(parseIncomeFlag("closed"), { kind: "closed" });
+  assert.deepEqual(parseIncomeFlag("remote: 1000 every 50 ticks"), { kind: "remote", amount: 1000, interval: 50 });
+  assert.deepEqual(parseIncomeFlag("remote: 500/25 terminal"), { kind: "remote", amount: 500, interval: 25, target: "terminal" });
+  const merged = mergeDefenderSupply({ storage: { energy: 10, G: 5 } }, { storage: { energy: 20 }, income: { kind: "closed" } });
+  assert.deepEqual(merged, { storage: { energy: 20, G: 5 }, income: { kind: "closed" } });
+  assert.throws(() => parseStockFlag("unknown=1"), /Unknown --stock key/);
+  assert.throws(() => parseIncomeFlag("maybe: 10"), /Invalid --income/);
 });
 
 test("siege-setup 5: attacker spawn_wave places boosted creeps avoiding structures, reduces TTL, records cost, and waits past tick 1", async () => {
@@ -567,6 +630,7 @@ test("siege-setup 8: api-report records missing and stubbed APIs without false p
         void Game.cpu.setShardLimits;
         void Game.cpu.unlock;
         Game.cpu.halt();
+        Game.map.getRoomStatus("W2N2");
         RawMemory.setPublicSegments([1]);
         const room = Object.values(Game.rooms)[0];
         if (room) {
@@ -591,12 +655,57 @@ test("siege-setup 8: api-report records missing and stubbed APIs without false p
     assert.ok(unl && unl.kind === "missing" && unl.count === 2);
     const halt = find("Game.cpu", "halt");
     assert.ok(halt && halt.kind === "stub" && halt.count === 2);
-    const pub = find("RawMemory", "setPublicSegments");
-    assert.ok(pub && pub.kind === "stub" && pub.count === 2);
+    assert.equal(find("Game.map", "getRoomStatus"), undefined, "getRoomStatus is now implemented, not a stub");
+    assert.equal(find("RawMemory", "setPublicSegments"), undefined, "setPublicSegments is now implemented, not a stub");
     const rMiss = find("Room", "nonExistentHelper");
     assert.ok(rMiss && rMiss.kind === "missing" && rMiss.count === 2);
     assert.equal(find("Room", "storage"), undefined, "absent room.storage must not false-positive");
     assert.equal(find("Room", "terminal"), undefined, "absent room.terminal must not false-positive");
+    assert.deepEqual(rep.achievements, {
+      creepsSpawned: 0,
+      energyHarvested: 0,
+      controllerLevel: 4,
+      controllerProgress: 0,
+      roomsEntered: 0,
+      roomsEnteredList: [],
+    });
+
+    // Active bot that spawns, harvests, and walks north into neighbor room W2N3 in the 3x3 sector
+    const activeBot = join(dir, "active.js");
+    writeFileSync(
+      activeBot,
+      `
+      module.exports.loop = function() {
+        const room = Game.rooms["W2N2"];
+        if (room) {
+          const spawns = room.find(FIND_MY_SPAWNS);
+          if (spawns[0] && !spawns[0].spawning && !Game.creeps.w1) {
+            spawns[0].spawnCreep([WORK, CARRY, MOVE], "w1");
+          }
+          if (spawns[0] && !spawns[0].spawning && Game.creeps.w1 && !Game.creeps.s1) {
+            spawns[0].spawnCreep([MOVE], "s1");
+          }
+        }
+        const w1 = Game.creeps.w1;
+        if (w1) {
+          const src = w1.pos.findClosestByRange(FIND_SOURCES);
+          if (src && w1.harvest(src) === ERR_NOT_IN_RANGE) w1.moveTo(src);
+        }
+        const s1 = Game.creeps.s1;
+        if (s1 && s1.pos.roomName === "W2N2") {
+          s1.moveTo(new RoomPosition(25, 0, "W2N2"));
+        }
+      };
+      `,
+      "utf8",
+    );
+    const activeRep = runApiReport({ botPath: activeBot, ticks: 120, seed: 42, rcl: 4, mode: "vm" });
+    assert.equal(activeRep.botErrors.length, 0);
+    assert.ok(activeRep.achievements.creepsSpawned >= 2, `expected >=2 spawned, got ${activeRep.achievements.creepsSpawned}`);
+    assert.ok(activeRep.achievements.energyHarvested > 0, `expected energy harvested > 0`);
+    assert.ok(activeRep.achievements.roomsEntered >= 2, `expected scout to enter neighbor room: ${JSON.stringify(activeRep.achievements.roomsEnteredList)}`);
+    assert.ok(activeRep.achievements.roomsEnteredList.includes("W2N2"));
+    assert.ok(activeRep.achievements.roomsEnteredList.includes("W2N3"));
 
     // Verify normal realm without apiTracker does not record/wrap missing properties
     const w = createWorldState(1);
@@ -735,6 +844,199 @@ test("siege-setup 9: opponents manifest validation, clean env stripping, --offli
       () => ensureOpponentCached("fixture-bot", { manifestPath, cacheDir, offline: true, allowFileUrlForTest: true }),
       /SHA-256 mismatch/,
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("siege-setup 10: stamped run overrides suite roomName, records loadedStamp metadata, and snapshots both stamped room and attacked neighbor", async () => {
+  const dir = makeTempDir("simlab-stamp-snap-");
+  try {
+    const plain = "0".repeat(2500);
+    writeFileSync(join(dir, "flat-terrain.json"), JSON.stringify({ room: "flat", terrain: plain }), "utf8");
+    const baseFile = join(dir, "base.json");
+    writeFileSync(
+      baseFile,
+      JSON.stringify({
+        room: "flat",
+        rcl: 4,
+        structures: [
+          { type: "spawn", x: 25, y: 25 },
+          { type: "tower", x: 24, y: 25 },
+          { type: "storage", x: 26, y: 25 },
+        ],
+        meta: { controller: { x: 20, y: 20 }, sources: [{ x: 15, y: 15 }] },
+      }),
+      "utf8",
+    );
+    const overlayFile = join(dir, "ramparts.json");
+    writeFileSync(
+      overlayFile,
+      JSON.stringify({
+        room: "flat",
+        rcl: 4,
+        name: "box-overlay",
+        structures: [{ type: "rampart", x: 25, y: 25, hits: 100000 }],
+      }),
+      "utf8",
+    );
+    const snapDir = join(dir, "snaps");
+    const res = await runMatch(
+      {
+        name: "stamp-snap",
+        suite: "test",
+        variantLabel: "stamp-snap",
+        subtitle: "stamp-snap",
+        roomName: "W5N5",
+        seed: 12,
+        maxTicks: 4,
+        goal: "defense",
+        executionMode: "auto",
+        rooms: [generateStandardRoom("W5N5", 12, "blue", 4)],
+        base: baseFile,
+        ramparts: overlayFile,
+        terrainDir: dir,
+        mapPoolPath: join(dir, "missing-pool.json"),
+        factions: [
+          { id: "blue", username: "Blue", kind: "scripted", behavior: "tower_defender" },
+          { id: "red", username: "Red", kind: "scripted", behavior: "raider_pack" },
+        ],
+        creeps: [],
+        events: [
+          {
+            tick: 1,
+            kind: "spawn_wave",
+            ownerId: "red",
+            roomName: "W2N3",
+            creeps: [{ name: "nb_raider", body: ["move", "attack"], x: 25, y: 25 }],
+          },
+        ],
+      },
+      { snapshotEvery: 2, snapshotsDir: snapDir },
+    );
+
+    assert.equal(res.roomName, "W2N2");
+    assert.ok(res.loadedStamp);
+    assert.equal(res.loadedStamp!.mapId, "flat");
+    assert.equal(res.loadedStamp!.centerRoom, "W2N2");
+    assert.equal(res.loadedStamp!.rcl, 4);
+    assert.equal(res.loadedStamp!.baseFile, baseFile);
+    assert.deepEqual(res.loadedStamp!.overlayNames, ["box-overlay"]);
+    assert.equal(res.loadedStamp!.structureCounts.spawn, 1);
+    assert.equal(res.loadedStamp!.structureCounts.tower, 1);
+    assert.equal(res.loadedStamp!.structureCounts.storage, 1);
+    assert.equal(res.loadedStamp!.structureCounts.rampart, 1);
+    assert.equal(res.loadedStamp!.structureCounts.controller, 1);
+    const finalStats = JSON.parse(res.finalStatsJson);
+    assert.deepEqual(finalStats.loadedStamp, res.loadedStamp);
+
+    const snappedRooms = new Set(res.snapshots.map((s) => s.roomName));
+    assert.ok(snappedRooms.has("W2N2"), "must snapshot stamped center room W2N2");
+    assert.ok(snappedRooms.has("W2N3"), "must snapshot attacked neighbor room W2N3");
+    assert.ok(!snappedRooms.has("W5N5"), "must NOT snapshot overridden suite room W5N5");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("siege-setup 11: Game.map.getRoomStatus and isRoomAvailable handle world rooms, scenario overrides, closed out-of-world, and invalid names", () => {
+  const w = createWorldState(1);
+  w.factions["blue"] = createFactionState("blue", "Blue");
+  const bp1 = generateStandardRoom("W2N2", 1, "blue", 3);
+  const bp2 = generateStandardRoom("W2N3", 2, undefined, 0);
+  bp2.status = { status: "novice", timestamp: 123456 };
+  const bp3 = generateStandardRoom("W2N1", 3, undefined, 0);
+  bp3.status = { status: "closed", timestamp: null };
+  loadRoomBlueprint(w, bp1);
+  loadRoomBlueprint(w, bp2);
+  loadRoomBlueprint(w, bp3);
+
+  const realm = createScreepsRealm({ factionId: "blue", getWorld: () => w, emitIntent: () => {} });
+  const ctx = realm.buildTickContext({ visibleRooms: new Set(["W2N2"]), tickStartMs: 0, getNowMs: () => 0 });
+  const map = ctx.Game.map;
+
+  assert.deepEqual(map.getRoomStatus("W2N2"), { status: "normal", timestamp: null });
+  assert.equal(map.isRoomAvailable("W2N2"), true);
+  assert.deepEqual(map.getRoomStatus("W2N3"), { status: "novice", timestamp: 123456 });
+  assert.equal(map.isRoomAvailable("W2N3"), true);
+  assert.deepEqual(map.getRoomStatus("W2N1"), { status: "closed", timestamp: null });
+  assert.equal(map.isRoomAvailable("W2N1"), false);
+  assert.deepEqual(map.getRoomStatus("E50S50"), { status: "closed", timestamp: null });
+  assert.equal(map.isRoomAvailable("E50S50"), false);
+  assert.equal(map.getRoomStatus("invalid_room"), undefined);
+  assert.equal(map.isRoomAvailable("invalid_room"), false);
+});
+
+test("siege-setup 12: RawMemory public and foreign segments sync between seats and enforce visibility", async () => {
+  const dir = makeTempDir("simlab-fseg-");
+  try {
+    const botA = join(dir, "botA.js");
+    const botB = join(dir, "botB.js");
+    writeFileSync(
+      botA,
+      `
+      module.exports.loop = function() {
+        if (Game.time === 1) {
+          RawMemory.segments[99] = "ally-beacon-v1";
+          RawMemory.segments[98] = "secret-private";
+          RawMemory.setPublicSegments([99]);
+          RawMemory.setDefaultPublicSegment(99);
+        }
+        if (Game.time === 4) {
+          RawMemory.setPublicSegments([]);
+        }
+      };
+      `,
+      "utf8",
+    );
+    writeFileSync(
+      botB,
+      `
+      module.exports.loop = function() {
+        if (Game.time === 1) {
+          RawMemory.setActiveForeignSegment("SeatA");
+        } else if (Game.time === 2) {
+          Memory.t2 = RawMemory.foreignSegment;
+          RawMemory.setActiveForeignSegment("SeatA", 98);
+        } else if (Game.time === 3) {
+          Memory.t3 = RawMemory.foreignSegment;
+          RawMemory.setActiveForeignSegment("SeatA", 99);
+        } else if (Game.time === 4) {
+          Memory.t4 = RawMemory.foreignSegment;
+        } else if (Game.time === 5) {
+          Memory.t5 = RawMemory.foreignSegment;
+        }
+      };
+      `,
+      "utf8",
+    );
+
+    const res = await runMatch({
+      name: "foreign-seg",
+      suite: "test",
+      variantLabel: "fseg",
+      subtitle: "fseg",
+      roomName: "W2N2",
+      seed: 19,
+      maxTicks: 6,
+      goal: "arena",
+      executionMode: "vm",
+      rooms: [generateStandardRoom("W2N2", 19, "seatA", 3)],
+      factions: [
+        { id: "seatA", username: "SeatA", kind: "cjs", botPath: botA },
+        { id: "seatB", username: "SeatB", kind: "cjs", botPath: botB },
+      ],
+      creeps: [],
+      events: [
+        { tick: 6, seat: "seatB", console: "JSON.stringify({ t2: Memory.t2, t3: Memory.t3, t4: Memory.t4, t5: Memory.t5 })" },
+      ],
+    });
+    assert.equal(res.errors.length, 0, res.errors.join("; "));
+    const out = JSON.parse(res.consoleResults![0].value);
+    assert.deepEqual(out.t2, { username: "SeatA", id: 99, data: "ally-beacon-v1" });
+    assert.equal(out.t3, null);
+    assert.deepEqual(out.t4, { username: "SeatA", id: 99, data: "ally-beacon-v1" });
+    assert.equal(out.t5, null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

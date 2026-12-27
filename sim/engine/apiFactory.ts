@@ -698,7 +698,7 @@ export function createScreepsRealm(params: {
     level: number;
     progress: number;
     progressTotal: number;
-    ticksToDowngrade: number;
+    ticksToDowngrade?: number;
     upgradeBlocked: number;
     safeMode?: number;
     safeModeAvailable: number;
@@ -711,7 +711,7 @@ export function createScreepsRealm(params: {
       this.level = s.level ?? 0;
       this.progress = s.progress ?? 0;
       this.progressTotal = C.CONTROLLER_LEVELS[this.level] ?? 0;
-      this.ticksToDowngrade = s.ticksToDowngrade ?? C.CONTROLLER_DOWNGRADE[this.level] ?? 0;
+      this.ticksToDowngrade = this.level > 0 && s.ownerId ? (s.ticksToDowngrade ?? C.CONTROLLER_DOWNGRADE[this.level] ?? 0) : undefined;
       this.upgradeBlocked = s.upgradeBlocked ?? 0;
       this.safeMode = s.safeMode;
       this.safeModeAvailable = s.safeModeAvailable ?? 0;
@@ -2419,20 +2419,40 @@ export function createScreepsRealm(params: {
         const terrain = new RoomTerrain(roomName);
         return apiTracker ? apiTracker.wrap(terrain, "RoomTerrain") : terrain;
       },
-      getRoomStatus(_roomName: string) {
-        return { status: "normal", timestamp: null };
+      getRoomStatus(roomName: string) {
+        if (typeof roomName !== "string" || !/^(W|E)\d+(N|S)\d+$/.test(roomName)) {
+          return undefined;
+        }
+        const room = world.rooms[roomName];
+        if (!room) {
+          return { status: "closed", timestamp: null };
+        }
+        const st = room.status;
+        return { status: st?.status ?? "normal", timestamp: st?.timestamp ?? null };
       },
       getWorldSize() {
         return 202;
       },
-      isRoomAvailable(_roomName: string) {
-        return true;
+      isRoomAvailable(roomName: string) {
+        if (typeof roomName !== "string" || !/^(W|E)\d+(N|S)\d+$/.test(roomName)) {
+          return false;
+        }
+        const room = world.rooms[roomName];
+        if (!room) return false;
+        return (room.status?.status ?? "normal") !== "closed";
       },
     }, "Game.map");
 
+    const validateSegmentId = (id: unknown): number => {
+      if (typeof id !== "number" || !Number.isInteger(id) || id < 0 || id > 99) {
+        throw new Error(`Invalid segment id '${String(id)}' (expected integer 0..99)`);
+      }
+      return id;
+    };
+
     const RawMemory = wrapObj({
       segments: faction.segments,
-      foreignSegment: null,
+      foreignSegment: faction.foreignSegment ? { ...faction.foreignSegment } : null,
       interShardSegment: faction.interShardSegment,
       get() {
         if (opts.onRawMemoryGet) return opts.onRawMemoryGet();
@@ -2450,9 +2470,35 @@ export function createScreepsRealm(params: {
       setActiveSegments(ids: number[]) {
         faction.activeSegments = ids.slice(0, 10);
       },
-      setPublicSegments() {},
-      setDefaultPublicSegment() {},
-      setActiveForeignSegment() {},
+      setPublicSegments(ids: number[]) {
+        if (!Array.isArray(ids)) {
+          throw new Error("setPublicSegments expects an array of segment IDs");
+        }
+        if (ids.length > 10) {
+          throw new Error("setPublicSegments allows at most 10 segments");
+        }
+        const next: number[] = [];
+        for (let i = 0; i < ids.length; i++) {
+          const segId = validateSegmentId(ids[i]);
+          if (!next.includes(segId)) next.push(segId);
+        }
+        faction.publicSegments = next;
+      },
+      setDefaultPublicSegment(id: number | null) {
+        if (id === null || id === undefined) {
+          faction.defaultPublicSegment = null;
+          return;
+        }
+        faction.defaultPublicSegment = validateSegmentId(id);
+      },
+      setActiveForeignSegment(username: string | null, id?: number | null) {
+        if (username === null || username === undefined) {
+          faction.activeForeignSegmentRequest = null;
+          return;
+        }
+        const segId = id === undefined || id === null ? null : validateSegmentId(id);
+        faction.activeForeignSegmentRequest = { username: String(username), id: segId };
+      },
     }, "RawMemory");
 
     const InterShardMemory = wrapObj({

@@ -17,6 +17,7 @@ import { resolveTick } from "./engine/tickResolver.ts";
 import { formatExclusionsNotice } from "./referee/exclusions.ts";
 import { runApiReport } from "./tools/apiReport.ts";
 import { ensureOpponentCached, fetchAllOpponents, listOpponents } from "./tools/opponents.ts";
+import { mergeDefenderSupply, parseIncomeFlag, parseStockFlag } from "./runner/events.ts";
 import type { CpuMode } from "./engine/apiFactory.ts";
 import type { ExecutionMode } from "./runtime/botDrivers.ts";
 import type { EngineMode, FactionControllerSpec, ScenarioSpec, SweepConfigFile } from "./scenarios/types.ts";
@@ -78,6 +79,7 @@ Usage:
   npm run sim -- run <suite-or-file> --bot <path> [--opponent <path> ...]
                      [--seat name=path ...] [--base FILE] [--ramparts A,B,...]
                      [--maps POOL_JSON] [--terrain-dir DIR] [--offline]
+                     [--stock SPEC] [--income closed|"remote: N every M ticks"]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N]
@@ -183,10 +185,12 @@ async function main(): Promise<void> {
       throw new Error(`api-report --mode must be 'vm' or 'fast' (got '${modeRaw}')`);
     }
     const res = runApiReport({ botPath, ticks, seed, roomName, rcl, mode: modeRaw });
+    const ach = res.achievements;
+    const roomsLabel = ach.roomsEnteredList.length > 0 ? ` (${ach.roomsEnteredList.join(", ")})` : "";
     outputJsonOrTable(
       asJson,
       res,
-      `${res.table}\n\nTicks: ${res.ticksRun} | Seed: ${res.seed} | Entries: ${res.entries.length} | Bot errors: ${res.botErrors.length}`,
+      `${res.table}\n\nAchievements: creepsSpawned=${ach.creepsSpawned} | energyHarvested=${ach.energyHarvested} | controllerLevel=${ach.controllerLevel} (progress=${ach.controllerProgress}) | roomsEntered=${ach.roomsEntered}${roomsLabel}\nTicks: ${res.ticksRun} | Seed: ${res.seed} | Entries: ${res.entries.length} | Bot errors: ${res.botErrors.length}`,
     );
     return;
   }
@@ -274,6 +278,15 @@ async function main(): Promise<void> {
     const mapsFlag = strFlag(flags, "maps");
     const terrainDirFlag = strFlag(flags, "terrain-dir");
     const offlineFlag = Boolean(flags.offline);
+    const stockFlags = multiFlags.stock ?? [];
+    const incomeFlag = strFlag(flags, "income");
+    let cliSupply = undefined;
+    for (const rawStock of stockFlags) {
+      cliSupply = parseStockFlag(rawStock, cliSupply);
+    }
+    if (incomeFlag !== undefined) {
+      cliSupply = { ...(cliSupply ?? {}), income: parseIncomeFlag(incomeFlag) };
+    }
     const rawSeats = multiFlags.seat ?? [];
     const parsedSeats: Array<{ id: string; botPath: string; isOpponent: boolean }> = [];
     for (const s of rawSeats) {
@@ -317,6 +330,7 @@ async function main(): Promise<void> {
       useScriptedBaseline,
     });
     const scenarios: ScenarioSpec[] = loadedScenarios.map((sc) => {
+      const mergedSupply = mergeDefenderSupply(sc.supply, cliSupply);
       const next: ScenarioSpec = {
         ...sc,
         ...(baseFlag ? { base: baseFlag } : {}),
@@ -324,6 +338,7 @@ async function main(): Promise<void> {
         ...(mapsFlag ? { mapPoolPath: mapsFlag } : {}),
         ...(terrainDirFlag ? { terrainDir: terrainDirFlag } : {}),
         ...(offlineFlag ? { offline: offlineFlag } : {}),
+        ...(mergedSupply ? { supply: mergedSupply } : {}),
       };
       if (parsedSeats.length > 0) {
         const factions: FactionControllerSpec[] = next.factions.map((f) => ({ ...f }));
@@ -446,14 +461,19 @@ async function main(): Promise<void> {
             netEfficiencyScore: r.netEfficiencyScore,
             failureDiagnosis: r.failureDiagnosis,
             snapshots: r.snapshots.map((s) => s.pngPath),
+            ...(r.loadedStamp ? { loadedStamp: r.loadedStamp } : {}),
           })),
       };
       db.finalizeExperiment(experimentId, summary);
 
+      const firstStamp = results.find((r) => r.loadedStamp)?.loadedStamp;
+      const stampLine = firstStamp
+        ? `\nLoaded base: mapId=${firstStamp.mapId} (${firstStamp.centerRoom}, RCL ${firstStamp.rcl}) | base=${firstStamp.baseFile} | overlays=${firstStamp.overlayNames.join(",") || "none"} | counts=${JSON.stringify(firstStamp.structureCounts)}`
+        : "";
       outputJsonOrTable(
         asJson,
         summary,
-        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}`,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}`,
       );
 
       if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0)) {

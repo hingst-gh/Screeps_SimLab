@@ -154,6 +154,10 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
     const { observedRoomsNextTick, ...rest } = f;
     factions[k] = {
       ...deepClone(rest),
+      publicSegments: Array.isArray(rest.publicSegments) ? [...rest.publicSegments] : [],
+      defaultPublicSegment: rest.defaultPublicSegment ?? null,
+      activeForeignSegmentRequest: rest.activeForeignSegmentRequest ? { ...rest.activeForeignSegmentRequest } : null,
+      foreignSegment: rest.foreignSegment ? { ...rest.foreignSegment } : null,
       observedRoomsNextTick: new Set(observedRoomsNextTick ?? []),
     };
   }

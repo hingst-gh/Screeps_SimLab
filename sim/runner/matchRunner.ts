@@ -8,10 +8,12 @@ import {
   calcBodyCost,
   createFactionState,
   createWorldState,
+  isFriendly,
   spawnCreepRecord,
   type WorldState,
 } from "../engine/worldState.ts";
-import { resolveTick } from "../engine/tickResolver.ts";
+import { getRoomLinearDistance } from "../engine/coords.ts";
+import { resolveForeignSegments, resolveTick } from "../engine/tickResolver.ts";
 import { CPU_MODEL_VERSION } from "../engine/cpuModel.ts";
 import { isUsingPathfinderFallback } from "../engine/pathfinder.ts";
 import {
@@ -56,6 +58,16 @@ export interface SavedSnapshot {
   label: string;
   pngPath: string;
   svgPath: string;
+}
+
+export interface StampedLoadInfo {
+  mapId: string;
+  centerRoom: string;
+  rcl: number;
+  baseFile: string;
+  overlayNames: string[];
+  overlayFiles: string[];
+  structureCounts: Record<string, number>;
 }
 
 export interface MatchResult {
@@ -115,6 +127,7 @@ export interface MatchResult {
   attackerSupplyCost?: AttackerSupplyCost;
   remoteEnergyDelivered?: number;
   consoleResults?: ConsoleEventResult[];
+  loadedStamp?: StampedLoadInfo;
 }
 
 export interface RunMatchOptions {
@@ -271,6 +284,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   }
 
   let effectiveRoomName = spec.roomName;
+  let loadedStamp: StampedLoadInfo | undefined;
   const needsPool = Boolean(spec.base || spec.mapId || spec.factions.some((f) => f.basePath));
   const pool: LoadedMapPool | null = needsPool
     ? loadMapPool(spec.mapPoolPath ?? DEFAULT_MAP_POOL_PATH, spec.terrainDir)
@@ -288,9 +302,23 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     for (const bp of applied.rooms) {
       loadRoomBlueprint(world, bp);
     }
-    if (!effectiveRoomName || spec.rooms.length === 0) {
-      effectiveRoomName = applied.centerRoom;
-    }
+    effectiveRoomName = applied.centerRoom;
+    const rawCounts: Record<string, number> = { ...applied.counts };
+    const hasCenterCtrl = Object.values(world.structures).some(
+      (s) => s.pos.roomName === applied.centerRoom && s.structureType === "controller",
+    );
+    if (hasCenterCtrl && rawCounts.controller === undefined) rawCounts.controller = 1;
+    const sortedCounts: Record<string, number> = {};
+    for (const key of Object.keys(rawCounts).sort()) sortedCounts[key] = rawCounts[key];
+    loadedStamp = {
+      mapId: applied.mapId,
+      centerRoom: applied.centerRoom,
+      rcl: applied.rcl,
+      baseFile: spec.base,
+      overlayNames: [...applied.appliedOverlayNames],
+      overlayFiles: [...rampartPaths],
+      structureCounts: sortedCounts,
+    };
     if (applied.memory && !seededMemoryByFaction.has(defenderId)) {
       seededMemoryByFaction.set(defenderId, applied.memory);
     }
@@ -309,7 +337,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         }
       }
     }
-  } else if (spec.mapId && spec.rooms.length === 0 && pool) {
+  } else if (spec.mapId && pool) {
     const resolved = resolveMapFromPool(pool, spec.mapId);
     for (const bp of resolved.rooms) {
       loadRoomBlueprint(world, bp);
@@ -348,6 +376,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
   }
 
+  if (spec.roomStatus) {
+    for (const [rn, st] of Object.entries(spec.roomStatus)) {
+      const r = world.rooms[rn];
+      if (r) r.status = { status: st.status, timestamp: st.timestamp ?? null };
+    }
+  }
+
   const scheduler = new EventScheduler({
     defaultRoomName: effectiveRoomName,
     events: spec.events,
@@ -364,11 +399,31 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     scheduler.addIncomeFromSupply(f.id, targetRoom, f.supply);
   }
 
+  const findOpenTileNear = (rn: string, x: number, y: number): { x: number; y: number } => {
+    const room = world.rooms[rn];
+    if (!room || (room.terrain[y * 50 + x] & 1) === 0) return { x, y };
+    for (let rad = 1; rad <= 10; rad++) {
+      for (let dy = -rad; dy <= rad; dy++) {
+        for (let dx = -rad; dx <= rad; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== rad) continue;
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
+          if ((room.terrain[ny * 50 + nx] & 1) === 0) return { x: nx, y: ny };
+        }
+      }
+    }
+    return { x, y };
+  };
+
   for (const cs of spec.creeps) {
+    const remap = !world.rooms[cs.roomName] && cs.roomName === spec.roomName && Boolean(world.rooms[effectiveRoomName]);
+    const targetRn = remap ? effectiveRoomName : cs.roomName;
+    const posXY = remap ? findOpenTileNear(targetRn, cs.x, cs.y) : { x: cs.x, y: cs.y };
     spawnCreepRecord(world, {
       name: cs.name,
       ownerId: cs.ownerId,
-      pos: { x: cs.x, y: cs.y, roomName: cs.roomName },
+      pos: { x: posXY.x, y: posXY.y, roomName: targetRn },
       body: cs.body,
       boosts: cs.boosts,
       roleHint: cs.roleHint,
@@ -451,24 +506,47 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const totalRuns = opts.totalRuns ?? 1;
   let engineTimeMs = 0;
 
-  const saveSnap = (label: string) => {
+  const renderAndSaveRoom = (roomName: string, snapLabel: string) => {
     if (!opts.snapshotsDir) return;
     if (!existsSync(opts.snapshotsDir)) mkdirSync(opts.snapshotsDir, { recursive: true });
-    const frame = extractCameraFrame(world, effectiveRoomName, {
+    const frame = extractCameraFrame(world, roomName, {
       workerId,
       runIndex,
       totalRuns,
-      title: `Worker ${workerId}: you are BLUE, ${spec.name}`,
+      title: `Worker ${workerId}: you are BLUE, ${spec.name} (${roomName})`,
       subtitle: spec.subtitle,
       maxTicks: spec.maxTicks,
       hasAlly: spec.hasAlly,
     });
-    const safeName = `${spec.suite}_${effectiveRoomName}_s${spec.seed}_t${world.time}_${label}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeName = `${spec.suite}_${roomName}_s${spec.seed}_t${world.time}_${snapLabel}`.replace(/[^a-zA-Z0-9_-]/g, "_");
     const pngPath = resolve(join(opts.snapshotsDir, `${safeName}.png`));
     const svgPath = resolve(join(opts.snapshotsDir, `${safeName}.svg`));
     writeFileSync(pngPath, renderRoomPng(frame, 10));
     writeFileSync(svgPath, renderRoomSvg(frame, 10), "utf8");
-    snapshots.push({ tick: world.time, roomName: effectiveRoomName, label, pngPath, svgPath });
+    snapshots.push({ tick: world.time, roomName, label: snapLabel, pngPath, svgPath });
+  };
+
+  const saveSnap = (label: string) => {
+    if (!opts.snapshotsDir) return;
+    renderAndSaveRoom(effectiveRoomName, label);
+    const attackedNeighbors = new Set<string>();
+    const isAdj = (rn: string) => rn !== effectiveRoomName && Boolean(world.rooms[rn]) && getRoomLinearDistance(effectiveRoomName, rn) === 1;
+    for (const c of Object.values(world.creeps)) {
+      if (isAdj(c.pos.roomName) && !isFriendly(world, defenderId, c.ownerId)) {
+        attackedNeighbors.add(c.pos.roomName);
+      }
+    }
+    for (const b of world.lastBeams) {
+      if (isAdj(b.roomName) && (b.kind === "attack" || b.kind === "ranged" || b.kind === "tower_attack" || b.kind === "dismantle")) {
+        attackedNeighbors.add(b.roomName);
+      }
+    }
+    for (const n of Object.values(world.nukes)) {
+      if (isAdj(n.pos.roomName)) attackedNeighbors.add(n.pos.roomName);
+    }
+    for (const rn of Array.from(attackedNeighbors).sort()) {
+      renderAndSaveRoom(rn, `${label}_${rn}`);
+    }
   };
 
   const afterTickBookkeeping = (t: number): boolean => {
@@ -690,6 +768,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           }
           if (allInterRoom.length > 0) applyInterRoomMoves(world, allInterRoom);
           for (const f of Object.values(world.factions)) f.rawMemorySetThisTick = false;
+          resolveForeignSegments(world);
         } else {
           const doShadow = shadowEvery > 0 && world.time % shadowEvery === 0;
           let shadowData: { clone: WorldState; preCreepsByRoom: Map<string, Set<string>> } | null = null;
@@ -893,6 +972,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       remoteEnergyDelivered: scheduler.remoteEnergyDelivered,
       consoleResults: scheduler.consoleResults,
       flagsPlaced: scheduler.flagsPlaced,
+      ...(loadedStamp ? { loadedStamp } : {}),
     }),
     timeseries,
     snapshots,
@@ -900,5 +980,6 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     attackerSupplyCost: scheduler.attackerSupplyCost,
     remoteEnergyDelivered: scheduler.remoteEnergyDelivered,
     consoleResults: scheduler.consoleResults,
+    ...(loadedStamp ? { loadedStamp } : {}),
   };
 }

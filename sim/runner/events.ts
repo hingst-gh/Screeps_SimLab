@@ -109,6 +109,48 @@ export function applyDefenderSupply(
     fillStructureStore(terminal, supply.terminal, C.TERMINAL_CAPACITY, `terminal(${roomName})`);
   }
 
+  if (supply.towers !== undefined) {
+    const towers = structs.filter((s) => s.structureType === "tower");
+    if (towers.length === 0) {
+      throw new Error(`Defender supply specifies towers for '${ownerId}' in '${roomName}', but no tower exists`);
+    }
+    const amt = supply.towers === "full" ? C.TOWER_CAPACITY : validateNonNegativeInt(supply.towers, `towers(${roomName})`);
+    if (amt > C.TOWER_CAPACITY) {
+      throw new Error(`Supply 'towers(${roomName})' ${amt} exceeds TOWER_CAPACITY (${C.TOWER_CAPACITY})`);
+    }
+    for (const tw of towers) tw.store = { ...tw.store, energy: amt };
+  }
+
+  if (supply.spawns !== undefined) {
+    const spawns = structs.filter((s) => s.structureType === "spawn");
+    if (spawns.length === 0) {
+      throw new Error(`Defender supply specifies spawns for '${ownerId}' in '${roomName}', but no spawn exists`);
+    }
+    const amt = supply.spawns === "full" ? C.SPAWN_ENERGY_CAPACITY : validateNonNegativeInt(supply.spawns, `spawns(${roomName})`);
+    if (amt > C.SPAWN_ENERGY_CAPACITY) {
+      throw new Error(`Supply 'spawns(${roomName})' ${amt} exceeds SPAWN_ENERGY_CAPACITY (${C.SPAWN_ENERGY_CAPACITY})`);
+    }
+    for (const sp of spawns) sp.store = { ...sp.store, energy: amt };
+  }
+
+  if (supply.extensions !== undefined) {
+    const exts = structs.filter((s) => s.structureType === "extension");
+    if (exts.length === 0) {
+      throw new Error(`Defender supply specifies extensions for '${ownerId}' in '${roomName}', but no extension exists`);
+    }
+    if (supply.extensions === "full") {
+      for (const ex of exts) ex.store = { ...ex.store, energy: ex.storeCapacity };
+    } else {
+      const amt = validateNonNegativeInt(supply.extensions, `extensions(${roomName})`);
+      for (const ex of exts) {
+        if (amt > ex.storeCapacity) {
+          throw new Error(`Supply 'extensions(${roomName})' ${amt} exceeds extension capacity (${ex.storeCapacity})`);
+        }
+        ex.store = { ...ex.store, energy: amt };
+      }
+    }
+  }
+
   if (supply.labs) {
     const labs = structs
       .filter((s) => s.structureType === "lab")
@@ -169,6 +211,155 @@ export function applyDefenderSupply(
       }
     }
   }
+}
+
+function parseFullOrNonNegInt(raw: string, label: string): "full" | number {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "full") return "full";
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --stock value '${raw}' for '${label}' (expected 'full' or non-negative integer)`);
+  }
+  return validateNonNegativeInt(Number(trimmed), label);
+}
+
+function parseLabPair(pair: string, target: Record<string, number>): void {
+  const trimmed = pair.trim();
+  if (!trimmed) return;
+  if (trimmed.toLowerCase() === "full") {
+    target.energy = C.LAB_ENERGY_CAPACITY;
+    return;
+  }
+  const colon = trimmed.indexOf(":");
+  if (colon <= 0 || colon === trimmed.length - 1) {
+    throw new Error(`Invalid lab stock entry '${trimmed}' (expected RESOURCE:AMOUNT or 'full')`);
+  }
+  const res = trimmed.slice(0, colon).trim();
+  const amtRaw = trimmed.slice(colon + 1).trim();
+  if (!/^\d+$/.test(amtRaw)) {
+    throw new Error(`Invalid lab stock amount '${amtRaw}' for '${res}'`);
+  }
+  target[res] = validateNonNegativeInt(Number(amtRaw), `labs.${res}`);
+}
+
+export function parseStockFlag(raw: string, existing?: DefenderSupplySpec): DefenderSupplySpec {
+  const out: DefenderSupplySpec = {
+    ...(existing ?? {}),
+    ...(existing?.storage ? { storage: { ...existing.storage } } : {}),
+    ...(existing?.terminal ? { terminal: { ...existing.terminal } } : {}),
+    ...(existing?.labs
+      ? { labs: Array.isArray(existing.labs) ? existing.labs.map((l) => ({ ...l })) : { ...existing.labs } }
+      : {}),
+  };
+  const ensureLabMap = (): Record<string, number> => {
+    if (!out.labs || Array.isArray(out.labs)) out.labs = {};
+    return out.labs;
+  };
+
+  const tokens = raw.split(",").map((t) => t.trim()).filter(Boolean);
+  let lastKey = "";
+  for (const tok of tokens) {
+    const eq = tok.indexOf("=");
+    if (eq < 0) {
+      if (lastKey === "labs" && tok.includes(":")) {
+        parseLabPair(tok, ensureLabMap());
+        continue;
+      }
+      throw new Error(`Invalid --stock entry '${tok}' (expected key=value)`);
+    }
+    const key = tok.slice(0, eq).trim();
+    const val = tok.slice(eq + 1).trim();
+    if (!key || !val) {
+      throw new Error(`Invalid --stock entry '${tok}' (empty key or value)`);
+    }
+
+    if (key.startsWith("storage.")) {
+      const res = key.slice("storage.".length).trim();
+      if (!res || !/^\d+$/.test(val)) {
+        throw new Error(`Invalid --stock storage entry '${tok}' (expected storage.<resource>=<int>)`);
+      }
+      out.storage = { ...(out.storage ?? {}), [res]: validateNonNegativeInt(Number(val), key) };
+      lastKey = "storage";
+    } else if (key.startsWith("terminal.")) {
+      const res = key.slice("terminal.".length).trim();
+      if (!res || !/^\d+$/.test(val)) {
+        throw new Error(`Invalid --stock terminal entry '${tok}' (expected terminal.<resource>=<int>)`);
+      }
+      out.terminal = { ...(out.terminal ?? {}), [res]: validateNonNegativeInt(Number(val), key) };
+      lastKey = "terminal";
+    } else if (key === "towers" || key === "tower") {
+      out.towers = parseFullOrNonNegInt(val, key);
+      lastKey = "towers";
+    } else if (key === "spawns" || key === "spawn") {
+      out.spawns = parseFullOrNonNegInt(val, key);
+      lastKey = "spawns";
+    } else if (key === "extensions" || key === "extension") {
+      out.extensions = parseFullOrNonNegInt(val, key);
+      lastKey = "extensions";
+    } else if (key === "labs" || key === "lab") {
+      const labMap = ensureLabMap();
+      for (const part of val.split(";")) {
+        parseLabPair(part, labMap);
+      }
+      lastKey = "labs";
+    } else if (key.startsWith("labs.") || key.startsWith("lab.")) {
+      const res = key.slice(key.indexOf(".") + 1).trim();
+      if (!res || !/^\d+$/.test(val)) {
+        throw new Error(`Invalid --stock lab entry '${tok}' (expected labs.<resource>=<int>)`);
+      }
+      const labMap = ensureLabMap();
+      labMap[res] = validateNonNegativeInt(Number(val), key);
+      lastKey = "labs";
+    } else {
+      throw new Error(`Unknown --stock key '${key}'`);
+    }
+  }
+  return out;
+}
+
+export function parseIncomeFlag(raw: string): NonNullable<DefenderSupplySpec["income"]> {
+  const trimmed = raw.trim();
+  if (/^closed$/i.test(trimmed)) {
+    return { kind: "closed" };
+  }
+  const m = trimmed.match(/^remote\s*:\s*(\d+)\s*(?:every\s+|\/)\s*(\d+)(?:\s+ticks?)?(?:\s+(?:to\s+)?(storage|terminal))?$/i);
+  if (!m) {
+    throw new Error(
+      `Invalid --income value '${raw}' (expected 'closed' or 'remote: N every M ticks' [storage|terminal])`,
+    );
+  }
+  const amount = Number(m[1]);
+  const interval = Number(m[2]);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error(`--income amount must be > 0 (got ${m[1]})`);
+  }
+  if (!Number.isInteger(interval) || interval <= 0) {
+    throw new Error(`--income interval must be a positive integer (got ${m[2]})`);
+  }
+  const target = m[3] ? (m[3].toLowerCase() as "storage" | "terminal") : undefined;
+  return { kind: "remote", amount: Math.floor(amount), interval, ...(target ? { target } : {}) };
+}
+
+export function mergeDefenderSupply(
+  base?: DefenderSupplySpec,
+  override?: DefenderSupplySpec,
+): DefenderSupplySpec | undefined {
+  if (!base && !override) return undefined;
+  if (!base) return override;
+  if (!override) return base;
+  const mergedLabs =
+    override.labs !== undefined
+      ? Array.isArray(override.labs) || !base.labs || Array.isArray(base.labs)
+        ? override.labs
+        : { ...base.labs, ...override.labs }
+      : base.labs;
+  return {
+    ...base,
+    ...override,
+    ...(base.storage || override.storage ? { storage: { ...(base.storage ?? {}), ...(override.storage ?? {}) } } : {}),
+    ...(base.terminal || override.terminal ? { terminal: { ...(base.terminal ?? {}), ...(override.terminal ?? {}) } } : {}),
+    ...(mergedLabs !== undefined ? { labs: mergedLabs } : {}),
+    ...(override.income !== undefined ? { income: override.income } : base.income !== undefined ? { income: base.income } : {}),
+  };
 }
 
 function getEdgeCandidates(
