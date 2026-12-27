@@ -9,7 +9,11 @@ import { fileURLToPath } from "node:url";
 import { encodeTerrain } from "../maps/mapGenerator.ts";
 import { computeFactionVision } from "../engine/tickResolver.ts";
 import type { CpuMode } from "../engine/apiFactory.ts";
-import type { WorldState } from "../engine/worldState.ts";
+import {
+  DEFAULT_CONSOLE_CHAR_LIMIT,
+  DEFAULT_CONSOLE_LINE_LIMIT,
+  type WorldState,
+} from "../engine/worldState.ts";
 import { buildCleanChildEnv } from "../tools/opponents.ts";
 import { resolveBotEntry, type BotDriver, type TickRunResult } from "./botDrivers.ts";
 import type { ContainmentProbe } from "./containment.ts";
@@ -52,6 +56,8 @@ export class IsolatedSeatDriver implements BotDriver {
   private pendingReset = false;
   private lastCpuMode: CpuMode;
   private worldRef: WorldState;
+  private consoleMaxLines: number;
+  private consoleMaxChars: number;
 
   constructor(opts: {
     factionId: string;
@@ -63,11 +69,15 @@ export class IsolatedSeatDriver implements BotDriver {
     timeoutMs?: number;
     cpuMode?: CpuMode;
     globalResetAtTicks?: number[];
+    consoleMaxLines?: number;
+    consoleMaxChars?: number;
   }) {
     this.factionId = opts.factionId;
     this.worldRef = opts.world;
     this.containment = opts.containment;
     this.lastCpuMode = opts.cpuMode ?? "model";
+    this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
+    this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
 
     const { botDir } = resolveBotEntry(opts.botPath);
     const absBotPath = resolve(opts.botPath);
@@ -166,6 +176,8 @@ export class IsolatedSeatDriver implements BotDriver {
       timeoutMs: opts.timeoutMs,
       cpuMode: this.lastCpuMode,
       globalResetAtTicks: opts.globalResetAtTicks,
+      consoleMaxLines: this.consoleMaxLines,
+      consoleMaxChars: this.consoleMaxChars,
     }).then(() => {});
   }
 
@@ -200,6 +212,19 @@ export class IsolatedSeatDriver implements BotDriver {
         harvestedEnergyTotal: r.harvestedEnergyTotal,
         eventLog: r.eventLog,
         ...(includeTerrain ? { terrainEncoded: encodeTerrain(r.terrain) } : {}),
+      });
+    }
+    for (const rn in world.rooms) {
+      if (visible.has(rn) || this.sentTerrains.has(rn)) continue;
+      const r = world.rooms[rn];
+      this.sentTerrains.add(rn);
+      rooms.push({
+        name: r.name,
+        roomType: r.roomType,
+        status: r.status,
+        harvestedEnergyTotal: 0,
+        eventLog: [],
+        terrainEncoded: encodeTerrain(r.terrain),
       });
     }
     const fac = world.factions[this.factionId];
@@ -271,8 +296,12 @@ export class IsolatedSeatDriver implements BotDriver {
     fac.ledger.memoryBytesLast = out.memoryBytesLast ?? fac.ledger.memoryBytesLast;
     if (Array.isArray(out.botConsoleLogs)) {
       for (const l of out.botConsoleLogs) {
-        if (fac.botConsoleLogs.length < 500) fac.botConsoleLogs.push(l);
+        if (fac.botConsoleLogs.length < this.consoleMaxLines) fac.botConsoleLogs.push(l);
+        else fac.botConsoleDropped++;
       }
+    }
+    if (typeof out.botConsoleDroppedDelta === "number" && out.botConsoleDroppedDelta > 0) {
+      fac.botConsoleDropped += out.botConsoleDroppedDelta;
     }
     if (Array.isArray(out.botErrors)) {
       for (const e of out.botErrors) {
@@ -327,6 +356,21 @@ export class IsolatedSeatDriver implements BotDriver {
 
   flushMemory(world: WorldState = this.worldRef): string {
     return world.factions[this.factionId]?.rawMemory ?? "";
+  }
+
+  readMemoryPath(path: string, world: WorldState = this.worldRef): any {
+    const raw = world.factions[this.factionId]?.rawMemory;
+    if (!raw || !path) return undefined;
+    try {
+      let cur: any = JSON.parse(raw);
+      for (const part of path.split(".")) {
+        if (cur == null || typeof cur !== "object") return undefined;
+        cur = cur[part];
+      }
+      return cur;
+    } catch {
+      return undefined;
+    }
   }
 
   dispose(): void {

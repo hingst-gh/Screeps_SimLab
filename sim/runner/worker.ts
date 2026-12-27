@@ -14,6 +14,7 @@ process.on("message", async (msg: any) => {
         totalRuns: msg.totalRuns,
         snapshotEvery: msg.snapshotEvery,
         snapshotsDir: msg.snapshotsDir,
+        record: msg.record,
         liveFrameInterval: msg.live ? (msg.liveFrameInterval ?? 3) : undefined,
         onCameraFrame: msg.live
           ? (frame) => {

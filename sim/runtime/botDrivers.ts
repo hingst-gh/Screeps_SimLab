@@ -13,7 +13,11 @@ import { computeFactionVision } from "../engine/tickResolver.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { posRange } from "../engine/coords.ts";
 import { createPrng } from "../engine/prng.ts";
-import type { WorldState } from "../engine/worldState.ts";
+import {
+  DEFAULT_CONSOLE_CHAR_LIMIT,
+  DEFAULT_CONSOLE_LINE_LIMIT,
+  type WorldState,
+} from "../engine/worldState.ts";
 
 const require = createRequire(import.meta.url);
 const realLodash = require("lodash");
@@ -80,8 +84,26 @@ export interface BotDriver {
   evalConsole?(code: string, world: WorldState): { ok: boolean; value?: any; error?: string } | Promise<{ ok: boolean; value?: any; error?: string }>;
   resetGlobal?(world: WorldState): void;
   flushMemory?(world?: WorldState): string;
+  readMemoryPath?(path: string, world: WorldState): any;
   inspectGlobal?(expr: string): any;
   dispose?(): void;
+}
+
+function getDotValue(root: any, path: string): any {
+  if (!path || root == null || typeof root !== "object") return undefined;
+  const parts = path.split(".");
+  let cur: any = root;
+  for (let i = 0; i < parts.length; i++) {
+    if (cur == null || typeof cur !== "object") return undefined;
+    cur = cur[parts[i]];
+  }
+  if (cur === undefined) return undefined;
+  try {
+    const j = JSON.stringify(cur);
+    return j === undefined ? undefined : JSON.parse(j);
+  } catch {
+    return undefined;
+  }
 }
 
 function hashString(str: string): number {
@@ -105,13 +127,25 @@ function formatLogArg(a: any): string {
   }
 }
 
-function makeCapturedConsole(getWorld: () => WorldState, factionId: string, mirrorToStdout: boolean) {
+function makeCapturedConsole(
+  getWorld: () => WorldState,
+  factionId: string,
+  mirrorToStdout: boolean,
+  opts?: { maxLines?: number; maxChars?: number },
+) {
+  const maxLines = opts?.maxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
+  const maxChars = opts?.maxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
   const push = (level: string, args: any[]) => {
     const world = getWorld();
     const faction = world.factions[factionId];
     const text = args.map(formatLogArg).join(" ");
-    if (faction && faction.botConsoleLogs.length < 500) {
-      faction.botConsoleLogs.push({ tick: world.time, level, text: text.slice(0, 2000) });
+    if (faction) {
+      if (faction.botConsoleLogs.length < maxLines) {
+        const clipped = maxChars > 0 && text.length > maxChars ? text.slice(0, maxChars) : text;
+        faction.botConsoleLogs.push({ tick: world.time, level, text: clipped });
+      } else {
+        faction.botConsoleDropped++;
+      }
     }
     if (mirrorToStdout) {
       (console as any)[level]?.(`[${factionId}@t${world.time}]`, ...args);
@@ -355,6 +389,8 @@ export class FastRealmDriver implements BotDriver {
   private bundleEvaluated = false;
   private pendingReset = false;
   private lastResetTick = -1;
+  private consoleMaxLines: number;
+  private consoleMaxChars: number;
 
   constructor(opts: {
     factionId: string;
@@ -365,6 +401,8 @@ export class FastRealmDriver implements BotDriver {
     quiet?: boolean;
     cpuMode?: CpuMode;
     globalResetAtTicks?: number[];
+    consoleMaxLines?: number;
+    consoleMaxChars?: number;
     apiTracker?: ApiTrackerLike;
   }) {
     this.factionId = opts.factionId;
@@ -375,6 +413,8 @@ export class FastRealmDriver implements BotDriver {
     this.weights = opts.weights;
     this.quiet = opts.quiet ?? true;
     this.cpuMode = opts.cpuMode ?? "model";
+    this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
+    this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
     this.origMathRandom = Math.random;
     this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0);
     this.globalResetTicks = new Set(opts.globalResetAtTicks ?? []);
@@ -443,7 +483,10 @@ export class FastRealmDriver implements BotDriver {
   private evaluateBundle(): void {
     const botDir = this.botDir;
     const code = readFileSync(this.botPath, "utf8");
-    const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet);
+    const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet, {
+      maxLines: this.consoleMaxLines,
+      maxChars: this.consoleMaxChars,
+    });
     const evalFile = (filePath: string, mod: { exports: any }, reqFn: (id: string) => any) => {
       const fileCode = readFileSync(filePath, "utf8");
       const fn = new Function(
@@ -486,6 +529,17 @@ export class FastRealmDriver implements BotDriver {
       this.memoryDirty = false;
     }
     return faction.rawMemory ?? "";
+  }
+
+  readMemoryPath(path: string, world: WorldState = this.worldRef): any {
+    if (this.cachedMemory !== null) return getDotValue(this.cachedMemory, path);
+    const raw = world.factions[this.factionId]?.rawMemory;
+    if (!raw) return undefined;
+    try {
+      return getDotValue(JSON.parse(raw), path);
+    } catch {
+      return undefined;
+    }
   }
 
   resetGlobal(world: WorldState): void {
@@ -707,6 +761,8 @@ export class VmSandboxDriver implements BotDriver {
   private bundleEvaluated = false;
   private pendingReset = false;
   private lastResetTick = -1;
+  private consoleMaxLines: number;
+  private consoleMaxChars: number;
 
   constructor(opts: {
     factionId: string;
@@ -718,6 +774,8 @@ export class VmSandboxDriver implements BotDriver {
     timeoutMs?: number;
     cpuMode?: CpuMode;
     globalResetAtTicks?: number[];
+    consoleMaxLines?: number;
+    consoleMaxChars?: number;
     apiTracker?: ApiTrackerLike;
   }) {
     this.factionId = opts.factionId;
@@ -729,6 +787,8 @@ export class VmSandboxDriver implements BotDriver {
     this.quiet = opts.quiet ?? true;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_WATCHDOG_MS;
     this.cpuMode = opts.cpuMode ?? "model";
+    this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
+    this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
     this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0);
     this.globalResetTicks = new Set(opts.globalResetAtTicks ?? []);
     this.loopScript = new vm.Script("__sim_loop()", { filename: `${opts.factionId}:loop` });
@@ -754,7 +814,10 @@ export class VmSandboxDriver implements BotDriver {
   }
 
   private initSandbox(): void {
-    const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet);
+    const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet, {
+      maxLines: this.consoleMaxLines,
+      maxChars: this.consoleMaxChars,
+    });
     const sandboxObj: Record<string, any> = {
       ...this.realm.globals,
       _: realLodash,
@@ -835,6 +898,17 @@ export class VmSandboxDriver implements BotDriver {
       this.memoryDirty = false;
     }
     return faction.rawMemory ?? "";
+  }
+
+  readMemoryPath(path: string, world: WorldState = this.worldRef): any {
+    if (this.cachedMemory !== null) return getDotValue(this.cachedMemory, path);
+    const raw = world.factions[this.factionId]?.rawMemory;
+    if (!raw) return undefined;
+    try {
+      return getDotValue(JSON.parse(raw), path);
+    } catch {
+      return undefined;
+    }
   }
 
   resetGlobal(world: WorldState): void {

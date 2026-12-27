@@ -106,6 +106,25 @@ function getExitTiles(world: WorldState, roomName: string, exitFind: number): Ar
   return out;
 }
 
+function oppositeExitDir(dir: 1 | 3 | 5 | 7): 1 | 3 | 5 | 7 {
+  if (dir === 1) return 5;
+  if (dir === 5) return 1;
+  if (dir === 3) return 7;
+  return 3;
+}
+
+function hasTerrainExit(terrain: Uint8Array, dir: 1 | 3 | 5 | 7): boolean {
+  for (let k = 1; k <= 48; k++) {
+    const idx =
+      dir === 1 ? k :
+      dir === 5 ? 49 * 50 + k :
+      dir === 3 ? k * 50 + 49 :
+      k * 50;
+    if ((terrain[idx] & 1) === 0) return true;
+  }
+  return false;
+}
+
 export interface ApiTrackerLike {
   wrap<T extends object>(obj: T, label: string): T;
   record(target: string, member: string, kind: "missing" | "stub"): void;
@@ -132,8 +151,93 @@ export function createScreepsRealm(params: {
   let modelCpuThisTick = 0;
   let tickLimitExceeded = false;
   const tickIdx = new SpatialIndex();
-  const describeExitsCache = new Map<string, Record<string, string> | null>();
+  const describeExitsCache = new Map<string, { terrain: Uint8Array; roomCount: number; res: Record<string, string> | null }>();
   const exitTilesCache = new Map<string, Array<{ x: number; y: number }>>();
+
+  const describeExitsImpl = (roomName: string): Record<string, string> | null => {
+    if (typeof roomName !== "string" || !/^(W|E)\d+(N|S)\d+$/.test(roomName)) {
+      return null;
+    }
+    const world = getWorld();
+    const room = world.rooms[roomName];
+    if (!room) return null;
+    const roomCount = Object.keys(world.rooms).length;
+    const cached = describeExitsCache.get(roomName);
+    if (cached && cached.terrain === room.terrain && cached.roomCount === roomCount) {
+      return cached.res ? { ...cached.res } : null;
+    }
+    const exits: Record<string, string> = {};
+    for (const dir of [1, 3, 5, 7] as const) {
+      if (!hasTerrainExit(room.terrain, dir)) continue;
+      const adj = getAdjacentRoomName(roomName, dir);
+      if (!adj) continue;
+      const adjRoom = world.rooms[adj];
+      if (!adjRoom) continue;
+      if ((adjRoom.status?.status ?? "normal") === "closed") continue;
+      if (!hasTerrainExit(adjRoom.terrain, oppositeExitDir(dir))) continue;
+      exits[String(dir)] = adj;
+    }
+    describeExitsCache.set(roomName, { terrain: room.terrain, roomCount, res: exits });
+    return { ...exits };
+  };
+
+  const findRouteImpl = (
+    fromRoom: string | { name: string },
+    toRoom: string | { name: string },
+    opts?: { routeCallback?: (rn: string, from: string) => number },
+  ): Array<{ exit: number; room: string }> | number => {
+    const start = typeof fromRoom === "string" ? fromRoom : fromRoom.name;
+    const goal = typeof toRoom === "string" ? toRoom : toRoom.name;
+    if (start === goal) return [];
+    const world = getWorld();
+    if (!world.rooms[start] || !world.rooms[goal]) return C.ERR_NO_PATH;
+    const dist = new Map<string, number>([[start, 0]]);
+    const prev = new Map<string, { room: string; exit: number }>();
+    const visited = new Set<string>();
+    const queue: Array<{ room: string; cost: number }> = [{ room: start, cost: 0 }];
+    while (queue.length > 0) {
+      queue.sort((a, b) => a.cost - b.cost);
+      const cur = queue.shift()!;
+      if (visited.has(cur.room)) continue;
+      visited.add(cur.room);
+      if (cur.room === goal) {
+        const route: Array<{ exit: number; room: string }> = [];
+        let r = goal;
+        while (r !== start) {
+          const p = prev.get(r)!;
+          route.push({ exit: p.exit, room: r });
+          r = p.room;
+        }
+        route.reverse();
+        return route;
+      }
+      const exits = describeExitsImpl(cur.room);
+      if (!exits) continue;
+      for (const [dirStr, next] of Object.entries(exits)) {
+        if (!next || visited.has(next)) continue;
+        const cb = opts?.routeCallback ? opts.routeCallback(next, cur.room) : 1;
+        if (cb === Infinity) continue;
+        const nc = cur.cost + (typeof cb === "number" ? cb : 1);
+        if (nc < (dist.get(next) ?? Infinity)) {
+          dist.set(next, nc);
+          prev.set(next, { room: cur.room, exit: Number(dirStr) });
+          queue.push({ room: next, cost: nc });
+        }
+      }
+    }
+    return C.ERR_NO_PATH;
+  };
+
+  const findExitImpl = (
+    fromRoom: string | { name: string },
+    toRoom: string | { name: string },
+    opts?: { routeCallback?: (rn: string, from: string) => number },
+  ): number => {
+    const route = findRouteImpl(fromRoom, toRoom, opts);
+    if (!Array.isArray(route)) return route;
+    if (route.length === 0) return C.ERR_INVALID_ARGS;
+    return route[0].exit;
+  };
 
   // Dynamic object cache rebuilt each tick so identity matches within a tick.
   let wrappedObjects = new Map<string, any>();
@@ -1801,11 +1905,7 @@ export function createScreepsRealm(params: {
     }
 
     findExitTo(room: string | Room): number {
-      const target = typeof room === "string" ? room : room.name;
-      for (const dir of [1, 3, 5, 7]) {
-        if (getAdjacentRoomName(this.name, dir) === target) return dir;
-      }
-      return C.ERR_NO_PATH;
+      return findExitImpl(this.name, room);
     }
 
     find(type: number, opts?: { filter?: any }): any[] {
@@ -2380,65 +2480,13 @@ export function createScreepsRealm(params: {
     // 6. Game.map
     const map = wrapObj({
       describeExits(roomName: string) {
-        if (describeExitsCache.has(roomName)) {
-          const cached = describeExitsCache.get(roomName)!;
-          return cached ? { ...cached } : null;
-        }
-        const exits: Record<string, string> = {};
-        for (const dir of [1, 3, 5, 7]) {
-          const adj = getAdjacentRoomName(roomName, dir);
-          if (adj && world.rooms[adj]) exits[String(dir)] = adj;
-        }
-        const res = Object.keys(exits).length > 0 ? exits : null;
-        describeExitsCache.set(roomName, res);
-        return res ? { ...res } : null;
+        return describeExitsImpl(roomName);
       },
-      findExit(fromRoom: string | Room, toRoom: string | Room) {
-        const a = typeof fromRoom === "string" ? fromRoom : fromRoom.name;
-        const b = typeof toRoom === "string" ? toRoom : toRoom.name;
-        for (const dir of [1, 3, 5, 7]) {
-          if (getAdjacentRoomName(a, dir) === b) return dir;
-        }
-        return C.ERR_NO_PATH;
+      findExit(fromRoom: string | Room, toRoom: string | Room, opts?: { routeCallback?: (rn: string, from: string) => number }) {
+        return findExitImpl(fromRoom, toRoom, opts);
       },
       findRoute(fromRoom: string | Room, toRoom: string | Room, opts?: { routeCallback?: (rn: string, from: string) => number }) {
-        const start = typeof fromRoom === "string" ? fromRoom : fromRoom.name;
-        const goal = typeof toRoom === "string" ? toRoom : toRoom.name;
-        if (start === goal) return [];
-        const dist = new Map<string, number>([[start, 0]]);
-        const prev = new Map<string, { room: string; exit: number }>();
-        const visited = new Set<string>();
-        const queue: Array<{ room: string; cost: number }> = [{ room: start, cost: 0 }];
-        while (queue.length > 0) {
-          queue.sort((a, b) => a.cost - b.cost);
-          const cur = queue.shift()!;
-          if (visited.has(cur.room)) continue;
-          visited.add(cur.room);
-          if (cur.room === goal) {
-            const route: Array<{ exit: number; room: string }> = [];
-            let r = goal;
-            while (r !== start) {
-              const p = prev.get(r)!;
-              route.push({ exit: p.exit, room: r });
-              r = p.room;
-            }
-            route.reverse();
-            return route;
-          }
-          for (const dir of [1, 3, 5, 7]) {
-            const next = getAdjacentRoomName(cur.room, dir);
-            if (!next || !world.rooms[next] || visited.has(next)) continue;
-            const cb = opts?.routeCallback ? opts.routeCallback(next, cur.room) : 1;
-            if (cb === Infinity) continue;
-            const nc = cur.cost + (typeof cb === "number" ? cb : 1);
-            if (nc < (dist.get(next) ?? Infinity)) {
-              dist.set(next, nc);
-              prev.set(next, { room: cur.room, exit: dir });
-              queue.push({ room: next, cost: nc });
-            }
-          }
-        }
-        return C.ERR_NO_PATH;
+        return findRouteImpl(fromRoom, toRoom, opts);
       },
       getRoomLinearDistance,
       getRoomTerrain(roomName: string) {

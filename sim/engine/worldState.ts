@@ -63,6 +63,9 @@ export interface BotErrorRecord {
   stack?: string;
 }
 
+export const DEFAULT_CONSOLE_LINE_LIMIT = 2000;
+export const DEFAULT_CONSOLE_CHAR_LIMIT = 16384;
+
 export interface FactionState {
   id: string;
   username: string;
@@ -84,6 +87,7 @@ export interface FactionState {
   interShardSegment: string;
   observedRoomsNextTick: Set<string>;
   botConsoleLogs: Array<{ tick: number; level: string; text: string }>;
+  botConsoleDropped: number;
   botErrors: BotErrorRecord[];
   notifyCalls: Array<{ tick: number; message: string; groupInterval?: number }>;
   nonDeterministic: boolean;
@@ -295,13 +299,29 @@ export interface RoomEventEntry {
   data: Record<string, any>;
 }
 
+export type CombatBeamKind =
+  | "attack"
+  | "ranged"
+  | "ranged_mass"
+  | "heal"
+  | "ranged_heal"
+  | "repair"
+  | "dismantle"
+  | "tower_attack"
+  | "tower_heal"
+  | "tower_repair"
+  | "build";
+
 export interface CombatBeam {
   roomName: string;
+  fromId?: string;
+  toId?: string;
   fromX: number;
   fromY: number;
   toX: number;
   toY: number;
-  kind: "attack" | "ranged" | "heal" | "repair" | "dismantle" | "tower_attack" | "tower_heal" | "tower_repair" | "build";
+  kind: CombatBeamKind;
+  amount?: number;
   color?: string;
 }
 
@@ -429,6 +449,7 @@ export function createFactionState(
     interShardSegment: "",
     observedRoomsNextTick: new Set(),
     botConsoleLogs: [],
+    botConsoleDropped: 0,
     botErrors: [],
     notifyCalls: [],
     nonDeterministic: false,

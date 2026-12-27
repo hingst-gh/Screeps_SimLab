@@ -93,6 +93,7 @@ function cloneWorldState(w: ReturnType<typeof createWorldState>) {
       foreignSegment: f.foreignSegment ? { ...f.foreignSegment } : null,
       observedRoomsNextTick: new Set(),
       botConsoleLogs: [],
+      botConsoleDropped: 0,
       botErrors: [],
       notifyCalls: [],
       ledger: { ...f.ledger },

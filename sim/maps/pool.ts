@@ -166,18 +166,19 @@ export function loadMapPool(
 export function resolveMapFromPool(
   pool: LoadedMapPool,
   mapId: string,
-  opts?: { sources?: Array<{ x: number; y: number }>; controller?: { x: number; y: number } },
+  opts?: { centerRoom?: string; sources?: Array<{ x: number; y: number }>; controller?: { x: number; y: number } },
 ): { entry: MapPoolEntry; centerRoom: string; rooms: RoomBlueprint[] } {
   const entry = pool.byId.get(mapId);
   if (!entry) {
     throw new Error(`Unknown map id '${mapId}' (not registered in map pool)`);
   }
+  const centerRoom = opts?.centerRoom ?? entry.centerRoom;
   if (entry.source === "terrain-file") {
     if (!entry.terrainFile) {
       throw new Error(`Map '${mapId}' is source=terrain-file but has no terrainFile path`);
     }
     const loaded = loadTerrainFile(entry.terrainFile, {
-      centerRoom: entry.centerRoom,
+      centerRoom,
       seed: entry.seed,
       sources: opts?.sources,
       controller: opts?.controller,
@@ -185,7 +186,7 @@ export function resolveMapFromPool(
     return { entry, centerRoom: loaded.centerRoom, rooms: loaded.rooms };
   }
   const seed = entry.seed ?? 1;
-  const centerBp = generateShapedRoom(entry.centerRoom, seed, entry.tags);
+  const centerBp = generateShapedRoom(centerRoom, seed, entry.tags);
   if (opts?.sources && opts.sources.length > 0) {
     centerBp.sources = opts.sources.map((p) => ({ x: p.x, y: p.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY }));
   }
@@ -196,5 +197,5 @@ export function resolveMapFromPool(
     ];
   }
   const rooms = generate3x3FromCenterBlueprint(centerBp, seed);
-  return { entry, centerRoom: entry.centerRoom, rooms };
+  return { entry, centerRoom, rooms };
 }

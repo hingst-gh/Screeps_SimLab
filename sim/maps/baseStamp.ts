@@ -159,7 +159,7 @@ export function applyBaseStampAndOverlays(
   base: BaseStampFile,
   ownerId: string,
   overlays: RampartOverlayFile[] = [],
-  opts?: { skipBaseWallsAndRamparts?: boolean },
+  opts?: { skipBaseWallsAndRamparts?: boolean; centerRoom?: string },
 ): AppliedBaseResult {
   const metaSources = Array.isArray(base.meta?.sources)
     ? base.meta!.sources.filter((p: any) => p && Number.isInteger(p.x) && Number.isInteger(p.y)).map((p: any) => ({ x: p.x, y: p.y }))
@@ -170,7 +170,11 @@ export function applyBaseStampAndOverlays(
       : undefined;
 
   // Resolve map from pool (throws clearly if unknown)
-  const resolved = resolveMapFromPool(pool, base.room, { sources: metaSources, controller: metaCtrl });
+  const resolved = resolveMapFromPool(pool, base.room, {
+    centerRoom: opts?.centerRoom,
+    sources: metaSources,
+    controller: metaCtrl,
+  });
   const centerBp = {
     ...resolved.rooms[0],
     sources: [...resolved.rooms[0].sources],

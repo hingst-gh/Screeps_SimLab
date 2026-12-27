@@ -405,7 +405,70 @@ export function generateMultiRoomSector(centerRoom: string, seed: number): RoomB
   return out;
 }
 
-export function loadRoomBlueprint(world: WorldState, bp: RoomBlueprint): void {
+export interface TerrainStitchReport {
+  roomA: string;
+  dirA: "top" | "right" | "bottom" | "left";
+  roomB: string;
+  dirB: "top" | "right" | "bottom" | "left";
+  closedInA: number;
+  closedInB: number;
+  openRemaining: number;
+  message: string;
+}
+
+export function clearRoomObjects(world: WorldState, roomName: string): void {
+  for (const id in world.structures) {
+    if (world.structures[id].pos.roomName === roomName) delete world.structures[id];
+  }
+  for (const id in world.sources) {
+    if (world.sources[id].pos.roomName === roomName) delete world.sources[id];
+  }
+  for (const id in world.minerals) {
+    if (world.minerals[id].pos.roomName === roomName) delete world.minerals[id];
+  }
+  for (const id in world.deposits) {
+    if (world.deposits[id].pos.roomName === roomName) delete world.deposits[id];
+  }
+  for (const id in world.creeps) {
+    if (world.creeps[id].pos.roomName === roomName) delete world.creeps[id];
+  }
+  for (const id in world.powerCreeps) {
+    if (world.powerCreeps[id].pos?.roomName === roomName) delete world.powerCreeps[id];
+  }
+  for (const id in world.resources) {
+    if (world.resources[id].pos.roomName === roomName) delete world.resources[id];
+  }
+  for (const id in world.tombstones) {
+    if (world.tombstones[id].pos.roomName === roomName) delete world.tombstones[id];
+  }
+  for (const id in world.ruins) {
+    if (world.ruins[id].pos.roomName === roomName) delete world.ruins[id];
+  }
+  for (const id in world.constructionSites) {
+    if (world.constructionSites[id].pos.roomName === roomName) delete world.constructionSites[id];
+  }
+  for (const id in world.flags) {
+    if (world.flags[id].pos.roomName === roomName) delete world.flags[id];
+  }
+  for (const id in world.nukes) {
+    if (world.nukes[id].pos.roomName === roomName) delete world.nukes[id];
+  }
+  const room = world.rooms[roomName];
+  if (room) {
+    room.eventLog = [];
+    room.visuals = {};
+    room.harvestedEnergyTotal = 0;
+  }
+}
+
+export function loadRoomBlueprint(
+  world: WorldState,
+  bp: RoomBlueprint,
+  opts?: { clearExisting?: boolean },
+): void {
+  if ((opts?.clearExisting ?? true) && world.rooms[bp.roomName]) {
+    clearRoomObjects(world, bp.roomName);
+  }
   const terrain = decodeTerrain(bp.terrainEncoded);
   const room = ensureRoom(world, bp.roomName, terrain);
   room.roomType = bp.roomType ?? classifyRoomType(bp.roomName);
@@ -490,6 +553,15 @@ export function loadRoomBlueprint(world: WorldState, bp: RoomBlueprint): void {
                 ? C.POWER_BANK_DECAY
                 : undefined,
     };
+  }
+
+  let ctrlCount = 0;
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.pos.roomName === bp.roomName && s.structureType === "controller") ctrlCount++;
+  }
+  if (ctrlCount > 1) {
+    throw new Error(`Room '${bp.roomName}' has ${ctrlCount} controllers (expected at most 1)`);
   }
 }
 
@@ -731,16 +803,71 @@ export function generateShapedRoom(
   };
 }
 
+export function createMatchedNeighborBlueprint(
+  roomName: string,
+  seed: number,
+  adjTerrains: {
+    top?: Uint8Array;
+    right?: Uint8Array;
+    bottom?: Uint8Array;
+    left?: Uint8Array;
+  } = {},
+): RoomBlueprint {
+  const rng = createPrng(seed >>> 0);
+  const t = new Uint8Array(2500);
+
+  for (let k = 0; k < 50; k++) {
+    const isEdge = k < 12 || k > 37 ? 1 : 0;
+    t[0 * 50 + k] = adjTerrains.top ? (adjTerrains.top[49 * 50 + k] & 1) : isEdge;
+    t[49 * 50 + k] = adjTerrains.bottom ? (adjTerrains.bottom[0 * 50 + k] & 1) : isEdge;
+    t[k * 50 + 0] = adjTerrains.left ? (adjTerrains.left[k * 50 + 49] & 1) : isEdge;
+    t[k * 50 + 49] = adjTerrains.right ? (adjTerrains.right[k * 50 + 0] & 1) : isEdge;
+  }
+
+  // Keep staging aprons open and add light natural swamp cover away from center
+  for (let y = 2; y <= 47; y++) {
+    for (let x = 2; x <= 47; x++) {
+      if (x >= 15 && x <= 34 && y >= 15 && y <= 34) continue;
+      if (x <= 3 || x >= 46 || y <= 3 || y >= 46) continue;
+      if (rng() < 0.04) t[y * 50 + x] = 2;
+    }
+  }
+
+  const s1 = findWalkableNear(t, 16, 16);
+  const s2 = findWalkableNear(t, 34, 34);
+  const ctrl = findWalkableNear(t, 25, 25);
+  const min = findWalkableNear(t, 40, 10);
+  return {
+    roomName,
+    roomType: classifyRoomType(roomName),
+    terrainEncoded: encodeTerrain(t),
+    sources: [
+      { x: s1.x, y: s1.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY },
+      { x: s2.x, y: s2.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY },
+    ],
+    minerals: [
+      {
+        x: min.x,
+        y: min.y,
+        mineralType: MINERALS[Math.floor(rng() * MINERALS.length)],
+        mineralAmount: C.MINERAL_DENSITY[C.DENSITY_MODERATE] ?? 35000,
+        density: C.DENSITY_MODERATE,
+      },
+    ],
+    structures: [{ structureType: "controller", x: ctrl.x, y: ctrl.y, level: 0 }],
+  };
+}
+
 export function generate3x3FromCenterBlueprint(
   centerBp: RoomBlueprint,
   seed: number,
 ): RoomBlueprint[] {
   const ct = decodeTerrain(centerBp.terrainEncoded);
-  const dirs: Array<{ dx: number; dy: number; dir?: number }> = [
-    { dx: 0, dy: -1, dir: 1 },
-    { dx: 1, dy: 0, dir: 3 },
-    { dx: 0, dy: 1, dir: 5 },
-    { dx: -1, dy: 0, dir: 7 },
+  const dirs: Array<{ dx: number; dy: number }> = [
+    { dx: 0, dy: -1 },
+    { dx: 1, dy: 0 },
+    { dx: 0, dy: 1 },
+    { dx: -1, dy: 0 },
     { dx: 1, dy: -1 },
     { dx: 1, dy: 1 },
     { dx: -1, dy: 1 },
@@ -771,58 +898,117 @@ export function generate3x3FromCenterBlueprint(
   for (let i = 0; i < dirs.length; i++) {
     const { dx, dy } = dirs[i];
     const rn = nameGrid.get(`${dx},${dy}`)!;
-    const rng = createPrng((seed + (i + 1) * 7919) >>> 0);
-    const t = new Uint8Array(2500);
-
-    // Align borders strictly with any already-generated adjacent room
-    const topNb = terrains.get(`${dx},${dy - 1}`);
-    const rightNb = terrains.get(`${dx + 1},${dy}`);
-    const bottomNb = terrains.get(`${dx},${dy + 1}`);
-    const leftNb = terrains.get(`${dx - 1},${dy}`);
-
-    for (let k = 0; k < 50; k++) {
-      const isEdge = k < 12 || k > 37;
-      t[0 * 50 + k] = topNb ? (topNb[49 * 50 + k] & 1) : (isEdge ? 1 : 0);
-      t[49 * 50 + k] = bottomNb ? (bottomNb[0 * 50 + k] & 1) : (isEdge ? 1 : 0);
-      t[k * 50 + 0] = leftNb ? (leftNb[k * 50 + 49] & 1) : (isEdge ? 1 : 0);
-      t[k * 50 + 49] = rightNb ? (rightNb[k * 50 + 0] & 1) : (isEdge ? 1 : 0);
-    }
-
-    // Keep staging aprons open and add light natural rock cover away from center
-    for (let y = 2; y <= 47; y++) {
-      for (let x = 2; x <= 47; x++) {
-        if (x >= 15 && x <= 34 && y >= 15 && y <= 34) continue;
-        if (x <= 3 || x >= 46 || y <= 3 || y >= 46) continue;
-        if (rng() < 0.04) t[y * 50 + x] = 2;
-      }
-    }
-    terrains.set(`${dx},${dy}`, t);
-
-    const s1 = findWalkableNear(t, 16, 16);
-    const s2 = findWalkableNear(t, 34, 34);
-    const ctrl = findWalkableNear(t, 25, 25);
-    const min = findWalkableNear(t, 40, 10);
-    result.push({
-      roomName: rn,
-      roomType: classifyRoomType(rn),
-      terrainEncoded: encodeTerrain(t),
-      sources: [
-        { x: s1.x, y: s1.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY },
-        { x: s2.x, y: s2.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY },
-      ],
-      minerals: [
-        {
-          x: min.x,
-          y: min.y,
-          mineralType: MINERALS[Math.floor(rng() * MINERALS.length)],
-          mineralAmount: C.MINERAL_DENSITY[C.DENSITY_MODERATE] ?? 35000,
-          density: C.DENSITY_MODERATE,
-        },
-      ],
-      structures: [{ structureType: "controller", x: ctrl.x, y: ctrl.y, level: 0 }],
+    const bp = createMatchedNeighborBlueprint(rn, (seed + (i + 1) * 7919) >>> 0, {
+      top: terrains.get(`${dx},${dy - 1}`),
+      right: terrains.get(`${dx + 1},${dy}`),
+      bottom: terrains.get(`${dx},${dy + 1}`),
+      left: terrains.get(`${dx - 1},${dy}`),
     });
+    terrains.set(`${dx},${dy}`, decodeTerrain(bp.terrainEncoded));
+    result.push(bp);
   }
   return result;
+}
+
+export function stitchAdjacentPinnedRooms(
+  world: WorldState,
+  pinnedRooms: Iterable<string>,
+  stampedRooms?: ReadonlySet<string>,
+): TerrainStitchReport[] {
+  const sorted = Array.from(new Set(pinnedRooms)).sort();
+  const pinnedSet = new Set(sorted);
+  const reports: TerrainStitchReport[] = [];
+
+  for (const roomA of sorted) {
+    const tA = world.rooms[roomA]?.terrain;
+    if (!tA) continue;
+    for (const dir of [3, 5] as const) {
+      const roomB = getAdjacentRoomName(roomA, dir);
+      if (!roomB || !pinnedSet.has(roomB)) continue;
+      if (stampedRooms && !stampedRooms.has(roomA) && !stampedRooms.has(roomB)) continue;
+      const tB = world.rooms[roomB]?.terrain;
+      if (!tB) continue;
+
+      let closedInA = 0;
+      let closedInB = 0;
+      let openRemaining = 0;
+      for (let k = 1; k <= 48; k++) {
+        const idxA = dir === 3 ? k * 50 + 49 : 49 * 50 + k;
+        const idxB = dir === 3 ? k * 50 + 0 : 0 * 50 + k;
+        const walkA = (tA[idxA] & 1) === 0;
+        const walkB = (tB[idxB] & 1) === 0;
+        if (walkA && walkB) {
+          openRemaining++;
+        } else if (walkA !== walkB) {
+          tA[idxA] = 1;
+          tB[idxB] = 1;
+          if (walkA) closedInA++;
+          else closedInB++;
+        }
+      }
+      if (closedInA > 0 || closedInB > 0) {
+        const dirA = dir === 3 ? "right" : "bottom";
+        const dirB = dir === 3 ? "left" : "top";
+        reports.push({
+          roomA,
+          dirA,
+          roomB,
+          dirB,
+          closedInA,
+          closedInB,
+          openRemaining,
+          message: `Stitched shared edge ${roomA} (${dirA}) <-> ${roomB} (${dirB}): closed ${closedInA} tile(s) in ${roomA}, closed ${closedInB} tile(s) in ${roomB} (${openRemaining} open exit tile(s) remaining)`,
+        });
+      }
+    }
+  }
+  return reports;
+}
+
+export function validateWorldIntegrity(world: WorldState): void {
+  const ctrlCounts = new Map<string, number>();
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.structureType !== "controller") continue;
+    const rn = s.pos.roomName;
+    const next = (ctrlCounts.get(rn) ?? 0) + 1;
+    ctrlCounts.set(rn, next);
+    if (next > 1) {
+      throw new Error(`World integrity error: room '${rn}' has ${next} controllers (expected at most 1)`);
+    }
+  }
+
+  const roomNames = Object.keys(world.rooms).sort();
+  for (const roomA of roomNames) {
+    const tA = world.rooms[roomA].terrain;
+    for (const dir of [3, 5] as const) {
+      const roomB = getAdjacentRoomName(roomA, dir);
+      if (!roomB || !world.rooms[roomB]) continue;
+      const tB = world.rooms[roomB].terrain;
+      let mismatches = 0;
+      let firstDetail = "";
+      for (let k = 1; k <= 48; k++) {
+        const idxA = dir === 3 ? k * 50 + 49 : 49 * 50 + k;
+        const idxB = dir === 3 ? k * 50 + 0 : 0 * 50 + k;
+        const wallA = (tA[idxA] & 1) !== 0;
+        const wallB = (tB[idxB] & 1) !== 0;
+        if (wallA !== wallB) {
+          mismatches++;
+          if (!firstDetail) {
+            const coord = dir === 3 ? `(49,${k}) vs (0,${k})` : `(${k},49) vs (${k},0)`;
+            firstDetail = `${coord} (${wallA ? "wall" : "open"} vs ${wallB ? "wall" : "open"})`;
+          }
+        }
+      }
+      if (mismatches > 0) {
+        const dirA = dir === 3 ? "right" : "bottom";
+        const dirB = dir === 3 ? "left" : "top";
+        throw new Error(
+          `World integrity error: exit mismatch between ${roomA} (${dirA}) and ${roomB} (${dirB}) — ${mismatches} tile(s) disagree, first at ${firstDetail}`,
+        );
+      }
+    }
+  }
 }
 
 export function mirrorRoomBlueprint(

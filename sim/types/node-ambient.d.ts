@@ -95,6 +95,9 @@ declare module "node:fs" {
   export function rmSync(path: string, opts?: { recursive?: boolean; force?: boolean }): void;
   export function statSync(path: string): { isDirectory(): boolean; isFile(): boolean; size: number };
   export function copyFileSync(src: string, dest: string): void;
+  export function openSync(path: string, flags: string, mode?: number): number;
+  export function writeSync(fd: number, data: string, position?: number | null, encoding?: string): number;
+  export function closeSync(fd: number): void;
 }
 
 declare module "node:path" {
@@ -136,7 +139,7 @@ declare module "node:child_process" {
     env?: Record<string, string | undefined>;
     encoding?: "utf8";
     timeout?: number;
-    stdio?: "pipe" | "ignore" | "inherit";
+    stdio?: "pipe" | "ignore" | "inherit" | Array<"pipe" | "ignore" | "inherit">;
   }
   export interface SpawnSyncResult {
     status: number | null;

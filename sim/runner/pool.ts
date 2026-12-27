@@ -5,8 +5,10 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { availableParallelism } from "node:os";
+import { dirname, extname, basename, join } from "node:path";
 import type { ScenarioSpec } from "../scenarios/types.ts";
 import type { MatchResult } from "./matchRunner.ts";
+import type { RecordOptions } from "./recorder.ts";
 import type { CameraFrame } from "../visuals/renderer.ts";
 import type { SimDatabase } from "../db/database.ts";
 
@@ -19,6 +21,7 @@ export interface PoolRunOptions {
   liveFrameInterval?: number;
   snapshotEvery?: number;
   snapshotsDir?: string;
+  record?: RecordOptions;
   quiet?: boolean;
   onCameraFrame?: (frame: CameraFrame) => void;
   onProgress?: (done: number, total: number, ratePerMin: number, workers: number, etaText: string) => void;
@@ -128,6 +131,9 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
       entry_x: r.entryX ?? null,
       entry_y: r.entryY ?? null,
       entry_reason: r.entryReason ?? null,
+      console_results_json: JSON.stringify(r.consoleResults ?? []),
+      bot_console_by_seat_json: JSON.stringify(r.botConsoleLogsBySeat ?? {}),
+      seat_stats_json: JSON.stringify(r.seatStats ?? {}),
     });
     opts.db.insertTimeseriesBatch(runId, r.timeseries);
     if (r.ruleDiffs.length > 0) {
@@ -168,6 +174,16 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
         return;
       }
       const idx = nextIdx++;
+      let runRecord: RecordOptions | undefined;
+      if (opts.record) {
+        if (total === 1) {
+          runRecord = opts.record;
+        } else {
+          const ext = extname(opts.record.path) || ".jsonl";
+          const base = basename(opts.record.path, extname(opts.record.path));
+          runRecord = { ...opts.record, path: join(dirname(opts.record.path), `${base}.run${idx + 1}${ext}`) };
+        }
+      }
       w.send({
         type: "run",
         jobId: idx,
@@ -178,6 +194,7 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
         liveFrameInterval: opts.liveFrameInterval ?? 3,
         snapshotEvery: opts.snapshotEvery,
         snapshotsDir: opts.snapshotsDir,
+        record: runRecord,
       });
     };
 

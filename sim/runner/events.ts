@@ -919,7 +919,7 @@ export class EventScheduler {
           seat: ev.seat,
           code: ev.console,
           ok: syncRes.ok,
-          value: syncRes.value,
+          value: sanitizeConsoleValue(syncRes.value),
           error: syncRes.error,
         });
         if (!syncRes.ok) {
@@ -1055,11 +1055,25 @@ export class EventScheduler {
         seat: ev.seat,
         code: ev.console,
         ok: res.ok,
-        value: res.value,
+        value: sanitizeConsoleValue(res.value),
         error: res.error,
       });
       if (!res.ok) errors.push(`t=${world.time} console [${ev.seat}]: ${res.error ?? "unknown error"}`);
     }
     return errors;
+  }
+}
+
+function sanitizeConsoleValue(val: any): any {
+  if (val === undefined || val === null) return val;
+  const t = typeof val;
+  if (t === "string" || t === "number" || t === "boolean") return val;
+  if (t === "bigint") return val.toString();
+  if (t === "function" || t === "symbol") return String(val);
+  try {
+    const json = JSON.stringify(val);
+    return json === undefined ? String(val) : JSON.parse(json);
+  } catch {
+    return String(val);
   }
 }

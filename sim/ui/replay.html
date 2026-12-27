@@ -1,0 +1,1055 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Screeps Sim Lab — Replay Viewer</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #0e131a;
+    --card: #121821;
+    --border: #232d3b;
+    --text: #e2e8f0;
+    --muted: #8b9bb0;
+    --blue: #38bdf8;
+    --red: #ef4444;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --purple: #a855f7;
+    --orange: #f97316;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; white-space: nowrap; }
+  .meta { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  button, select, label.file-btn {
+    background: #18202c;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  button:hover, select:hover, label.file-btn:hover { background: #222e3f; }
+  button.active { border-color: var(--blue); color: var(--blue); }
+  label.file-btn input { display: none; }
+  .main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 360px;
+    min-height: 0;
+  }
+  .viewport {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .room-tabs {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+    min-height: 28px;
+  }
+  .canvas-area {
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    min-height: 0;
+    position: relative;
+  }
+  .canvas-box {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    max-height: 100%;
+    max-width: 100%;
+  }
+  .canvas-label {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: ui-monospace, monospace;
+  }
+  canvas.room-canvas {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #1c242f;
+    image-rendering: pixelated;
+    cursor: crosshair;
+    max-width: 100%;
+    max-height: calc(100vh - 210px);
+    aspect-ratio: 1 / 1;
+  }
+  .controls-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    flex-shrink: 0;
+  }
+  .controls-bar input[type="range"] {
+    flex: 1;
+    accent-color: var(--blue);
+  }
+  .tick-label {
+    font-size: 12px;
+    font-family: ui-monospace, monospace;
+    min-width: 110px;
+    text-align: right;
+    color: var(--text);
+  }
+  .sidebar {
+    border-left: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px;
+    gap: 10px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .card h2 {
+    margin: 0 0 6px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .mono { font-family: ui-monospace, monospace; font-size: 11px; }
+  .ctrl-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.04);
+    font-size: 11px;
+    font-family: ui-monospace, monospace;
+  }
+  .ctrl-row:last-child { border-bottom: none; }
+  .creep-group { margin-bottom: 6px; }
+  .creep-group-hdr {
+    font-size: 11px;
+    font-weight: 700;
+    margin-bottom: 3px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .creep-item {
+    padding: 4px 6px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    margin-bottom: 3px;
+    background: rgba(255,255,255,0.02);
+  }
+  .creep-item:hover { background: rgba(255,255,255,0.06); }
+  .creep-item.selected { border-color: var(--amber); background: rgba(245,158,11,0.1); }
+  .creep-top { display: flex; justify-content: space-between; font-size: 11px; font-family: ui-monospace, monospace; }
+  .hp-bar { height: 4px; background: #1e293b; border-radius: 2px; overflow: hidden; margin: 2px 0; }
+  .hp-fill { height: 100%; }
+  .creep-sub { font-size: 10px; color: var(--muted); font-family: ui-monospace, monospace; word-break: break-word; }
+  #wallChart {
+    width: 100%;
+    height: 110px;
+    background: #0d131b;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    display: block;
+    margin-top: 6px;
+  }
+  .hover-details {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text);
+    max-height: 170px;
+    overflow-y: auto;
+  }
+  .mem-box {
+    font-family: ui-monospace, monospace;
+    font-size: 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: #0d131b;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 5px;
+    max-height: 130px;
+    overflow-y: auto;
+    margin-top: 4px;
+  }
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(11,15,20,0.88);
+    border: 2px dashed var(--blue);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--blue);
+    z-index: 100;
+    pointer-events: none;
+  }
+  .drop-overlay.show { display: flex; }
+  .empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+    padding: 40px 28px;
+    color: var(--muted);
+    text-align: center;
+    max-width: 480px;
+  }
+  .empty-state h2 { margin: 0; color: var(--text); font-size: 16px; }
+  .muted { color: var(--muted); }
+  .badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="drop-overlay" id="dropOverlay">Drop replay JSONL file to load</div>
+<header>
+  <div class="brand">
+    <h1>Replay Viewer</h1>
+    <span class="meta" id="matchMeta">No replay loaded</span>
+  </div>
+  <div class="toolbar">
+    <label class="file-btn">Load Replay<input type="file" id="fileInput" accept=".jsonl,.ndjson,.json,.txt" /></label>
+    <button id="sideBySideBtn" title="Show two rooms side by side" disabled>2-Room View</button>
+    <span class="meta" id="endMeta"></span>
+  </div>
+</header>
+<div class="main">
+  <div class="viewport">
+    <div class="room-tabs" id="roomTabs"></div>
+    <div class="canvas-area" id="canvasArea">
+      <div class="empty-state" id="emptyState">
+        <h2>Drop a replay file here</h2>
+        <div class="mono">Generated via: npm run sim -- run ... --record match.jsonl</div>
+        <div class="muted" style="font-size:12px;">Zero network requests. Files stay completely local in your browser.</div>
+        <label class="file-btn">Choose File<input type="file" id="fileInputEmpty" accept=".jsonl,.ndjson,.json,.txt" /></label>
+      </div>
+    </div>
+    <div class="controls-bar">
+      <button id="stepBack10Btn" title="Shift+Left">-10</button>
+      <button id="stepBackBtn" title="Left">-1</button>
+      <button id="playPauseBtn" title="Space">Play</button>
+      <button id="stepFwdBtn" title="Right">+1</button>
+      <button id="stepFwd10Btn" title="Shift+Right">+10</button>
+      <select id="speedSelect" title="Playback speed">
+        <option value="1">1 t/s</option>
+        <option value="2">2 t/s</option>
+        <option value="5">5 t/s</option>
+        <option value="10" selected>10 t/s</option>
+        <option value="25">25 t/s</option>
+        <option value="60">60 t/s</option>
+      </select>
+      <input type="range" id="tickSlider" min="0" max="0" value="0" disabled />
+      <span class="tick-label" id="tickLabel">t=0 (0/0)</span>
+    </div>
+  </div>
+  <aside class="sidebar">
+    <div class="card">
+      <h2>Controllers</h2>
+      <div id="controllersBox" class="muted mono">-</div>
+    </div>
+    <div class="card">
+      <h2>Hover Inspector <span class="badge" id="hoverCoord">-</span></h2>
+      <div class="hover-details" id="hoverBox">Move cursor over a room tile.</div>
+    </div>
+    <div class="card">
+      <h2>Wall / Rampart Under Attack <span class="badge" id="wallHitsBadge">-</span></h2>
+      <select id="wallSelect" style="width:100%;" disabled></select>
+      <canvas id="wallChart" width="330" height="110"></canvas>
+      <div class="mono muted" id="wallChartNote" style="margin-top:4px;">No damaged barriers yet.</div>
+    </div>
+    <div class="card" id="memoryCard" style="display:none;">
+      <h2>Bot Memory</h2>
+      <div id="memoryBox"></div>
+    </div>
+    <div class="card">
+      <h2>Creeps <span class="badge" id="creepCountBadge">0</span></h2>
+      <div id="creepsBox" class="muted mono">-</div>
+    </div>
+  </aside>
+</div>
+<script>
+"use strict";
+const KEYFRAME_INTERVAL = 100;
+const TILE_SIZE = 10;
+
+const state = {
+  header: null,
+  frames: [],
+  end: null,
+  keyframes: [],
+  frameIndex: 0,
+  playing: false,
+  timer: null,
+  speed: 10,
+  selectedRoom: null,
+  secondRoom: null,
+  sideBySide: false,
+  selectedCreepId: null,
+  selectedWallId: null,
+  wallSeries: new Map(),
+  wallMeta: new Map(),
+  hitWallByFrame: [],
+  hoverTile: null,
+  lastStructures: new Map(),
+};
+
+const el = (id) => document.getElementById(id);
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function ownerColor(owner) {
+  if (!owner) return "#94a3b8";
+  if (owner === "blue" || (state.header && owner === state.header.defenderId)) return "#38bdf8";
+  if (owner === "green") return "#22c55e";
+  if (owner === "Source Keeper") return "#f97316";
+  if (owner === "red" || owner === "Invader") return "#ef4444";
+  let h = 0;
+  for (let i = 0; i < owner.length; i++) h = (h * 31 + owner.charCodeAt(i)) | 0;
+  const palette = ["#f43f5e", "#f59e0b", "#a855f7", "#14b8a6", "#ec4899"];
+  return palette[Math.abs(h) % palette.length];
+}
+
+function actionColor(kind) {
+  if (!kind) return "#f87171";
+  if (kind.indexOf("heal") >= 0) return "#4ade80";
+  if (kind.indexOf("repair") >= 0 || kind === "build") return "#fbbf24";
+  if (kind === "dismantle") return "#fb923c";
+  if (kind === "ranged_mass") return "#c084fc";
+  return "#f87171";
+}
+
+function creepBadge(body) {
+  if (!body) return "?";
+  if (body.power) return "P";
+  const a = body.attack || 0;
+  const r = body.ranged_attack || 0;
+  const h = body.heal || 0;
+  const w = body.work || 0;
+  const c = body.carry || 0;
+  if (body.claim) return "L";
+  if (h > 0 && a === 0 && r === 0 && w === 0) return "H";
+  if (w > 0 && a === 0 && c === 0) return "D";
+  if (r > 0 && r >= a) return "R";
+  if (a > 0) return "A";
+  if (w > 0 && c > 0) return "M";
+  if (w > 0) return "W";
+  if (c > 0) return "C";
+  return "O";
+}
+
+function fmtBody(body) {
+  if (!body) return "";
+  return Object.entries(body)
+    .filter((kv) => kv[1] > 0)
+    .map((kv) => kv[1] + kv[0].slice(0, 1).toUpperCase())
+    .join(" ");
+}
+
+function fmtNum(n) {
+  if (typeof n !== "number") return String(n);
+  if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+  if (n >= 1000) return (n / 1000).toFixed(1) + "K";
+  return String(Math.round(n));
+}
+
+function parseReplayText(text) {
+  const lines = text.split(/\r?\n/);
+  let header = null;
+  const frames = [];
+  let end = null;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].trim();
+    if (!raw) continue;
+    const obj = JSON.parse(raw);
+    if (obj.type === "header") header = obj;
+    else if (obj.type === "frame") frames.push(obj);
+    else if (obj.type === "end") end = obj;
+  }
+  if (!header) throw new Error("Missing header record (expected type: \"header\" on line 1).");
+  if (frames.length === 0) throw new Error("Replay contains zero frame records.");
+  return { header, frames, end };
+}
+
+function buildIndices() {
+  state.keyframes = [];
+  state.wallSeries = new Map();
+  state.wallMeta = new Map();
+  state.hitWallByFrame = new Array(state.frames.length).fill(null);
+
+  const cur = new Map();
+  const prevWallHits = new Map();
+  for (let fi = 0; fi < state.frames.length; fi++) {
+    const f = state.frames[fi];
+    for (let i = 0; i < f.structures.length; i++) {
+      const s = f.structures[i];
+      cur.set(s.id, s);
+      if (s.type === "rampart" || s.type === "constructedWall") {
+        const prev = prevWallHits.get(s.id);
+        prevWallHits.set(s.id, s.hits);
+        if (prev !== undefined && s.hits !== prev) {
+          if (!state.wallSeries.has(s.id)) {
+            state.wallSeries.set(s.id, [{ tick: state.frames[Math.max(0, fi - 1)].tick, hits: prev }]);
+            state.wallMeta.set(s.id, { type: s.type, room: s.room, x: s.x, y: s.y, owner: s.owner, minHits: Math.min(prev, s.hits) });
+          }
+          state.wallSeries.get(s.id).push({ tick: f.tick, hits: s.hits });
+          const wm = state.wallMeta.get(s.id);
+          if (s.hits < wm.minHits) wm.minHits = s.hits;
+        }
+      }
+    }
+    for (let i = 0; i < f.structuresRemoved.length; i++) {
+      const rid = f.structuresRemoved[i];
+      const existing = cur.get(rid);
+      if (existing && (existing.type === "rampart" || existing.type === "constructedWall")) {
+        if (!state.wallSeries.has(rid)) {
+          state.wallSeries.set(rid, [{ tick: f.tick, hits: 0 }]);
+          state.wallMeta.set(rid, { type: existing.type, room: existing.room, x: existing.x, y: existing.y, owner: existing.owner, minHits: 0 });
+        } else {
+          state.wallSeries.get(rid).push({ tick: f.tick, hits: 0 });
+          state.wallMeta.get(rid).minHits = 0;
+        }
+      }
+      cur.delete(rid);
+    }
+    let bestWall = null;
+    let bestDmg = 0;
+    for (let i = 0; i < f.actions.length; i++) {
+      const a = f.actions[i];
+      if (!a.toId || !a.amount) continue;
+      if (a.kind === "attack" || a.kind === "ranged" || a.kind === "ranged_mass" || a.kind === "dismantle") {
+        const s = cur.get(a.toId);
+        if (s && (s.type === "rampart" || s.type === "constructedWall") && a.amount > bestDmg) {
+          bestDmg = a.amount;
+          bestWall = s.id;
+        }
+      }
+    }
+    state.hitWallByFrame[fi] = bestWall;
+    if (fi % KEYFRAME_INTERVAL === 0) {
+      const snap = new Map();
+      cur.forEach((v, k) => snap.set(k, v));
+      state.keyframes.push({ fi, snap });
+    }
+  }
+
+  const wallSel = el("wallSelect");
+  wallSel.innerHTML = "";
+  const sortedWalls = Array.from(state.wallMeta.entries()).sort((a, b) => a[1].minHits - b[1].minHits);
+  if (sortedWalls.length === 0) {
+    wallSel.disabled = true;
+    const opt = document.createElement("option");
+    opt.textContent = "(no barriers damaged)";
+    wallSel.appendChild(opt);
+    state.selectedWallId = null;
+  } else {
+    wallSel.disabled = false;
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "__auto__";
+    autoOpt.textContent = "Auto (wall currently hit)";
+    wallSel.appendChild(autoOpt);
+    for (const [id, wm] of sortedWalls) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = wm.type + " " + wm.room + " (" + wm.x + "," + wm.y + ") min=" + fmtNum(wm.minHits);
+      wallSel.appendChild(opt);
+    }
+    wallSel.value = "__auto__";
+    state.selectedWallId = "__auto__";
+  }
+}
+
+function getStructuresAtFrame(fi) {
+  let kf = state.keyframes[0];
+  for (let i = 1; i < state.keyframes.length; i++) {
+    if (state.keyframes[i].fi <= fi) kf = state.keyframes[i];
+    else break;
+  }
+  const map = new Map();
+  if (kf) kf.snap.forEach((v, k) => map.set(k, v));
+  const start = kf ? kf.fi + 1 : 0;
+  for (let i = start; i <= fi; i++) {
+    const f = state.frames[i];
+    for (let j = 0; j < f.structures.length; j++) {
+      const s = f.structures[j];
+      map.set(s.id, s);
+    }
+    for (let j = 0; j < f.structuresRemoved.length; j++) {
+      map.delete(f.structuresRemoved[j]);
+    }
+  }
+  state.lastStructures = map;
+  return map;
+}
+
+function loadReplayObj(parsed, fileName) {
+  stopPlayback();
+  state.header = parsed.header;
+  state.frames = parsed.frames;
+  state.end = parsed.end;
+  state.frameIndex = 0;
+  state.selectedCreepId = null;
+  state.hoverTile = null;
+  const rooms = parsed.header.rooms && parsed.header.rooms.length > 0 ? parsed.header.rooms : [parsed.header.defaultRoom];
+  state.selectedRoom = rooms.includes(parsed.header.defaultRoom) ? parsed.header.defaultRoom : rooms[0];
+  state.secondRoom = rooms.find((r) => r !== state.selectedRoom) || null;
+  state.sideBySide = false;
+
+  buildIndices();
+
+  const seatTxt = (parsed.header.seats || [])
+    .map((s) => s.id + (s.botHash ? ":" + s.botHash.slice(0, 8) : ""))
+    .join(", ");
+  el("matchMeta").textContent = (fileName ? fileName + " | " : "") + parsed.header.scenario +
+    " | seed=" + parsed.header.seed + " | commit=" + parsed.header.commit +
+    (seatTxt ? " | seats=" + seatTxt : "");
+  el("endMeta").textContent = parsed.end
+    ? "winner=" + parsed.end.winner + " (" + parsed.end.outcome + ", t=" + parsed.end.tick + ")"
+    : "";
+
+  const slider = el("tickSlider");
+  slider.min = "0";
+  slider.max = String(Math.max(0, parsed.frames.length - 1));
+  slider.value = "0";
+  slider.disabled = false;
+
+  const sideBtn = el("sideBySideBtn");
+  sideBtn.disabled = rooms.length < 2;
+  sideBtn.classList.remove("active");
+
+  const empty = el("emptyState");
+  if (empty) empty.style.display = "none";
+  ensureCanvases();
+  renderCurrent();
+}
+
+function ensureCanvases() {
+  const area = el("canvasArea");
+  area.querySelectorAll(".canvas-box").forEach((n) => n.remove());
+  const list = state.sideBySide && state.secondRoom ? [state.selectedRoom, state.secondRoom] : [state.selectedRoom];
+  for (let i = 0; i < list.length; i++) {
+    const rn = list[i];
+    if (!rn) continue;
+    const box = document.createElement("div");
+    box.className = "canvas-box";
+    const lbl = document.createElement("div");
+    lbl.className = "canvas-label";
+    lbl.id = "clabel-" + i;
+    lbl.textContent = rn;
+    const canvas = document.createElement("canvas");
+    canvas.width = 500;
+    canvas.height = 500;
+    canvas.className = "room-canvas";
+    canvas.dataset.room = rn;
+    canvas.addEventListener("mousemove", onCanvasHover);
+    canvas.addEventListener("mouseleave", () => {
+      state.hoverTile = null;
+      updateHoverBox();
+    });
+    box.appendChild(lbl);
+    box.appendChild(canvas);
+    area.appendChild(box);
+  }
+}
+
+function onCanvasHover(ev) {
+  const canvas = ev.currentTarget;
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.floor(((ev.clientX - rect.left) / rect.width) * 50);
+  const y = Math.floor(((ev.clientY - rect.top) / rect.height) * 50);
+  if (x < 0 || x >= 50 || y < 0 || y >= 50) return;
+  state.hoverTile = { room: canvas.dataset.room, x, y };
+  updateHoverBox();
+}
+
+function renderRoomCanvas(canvas, rn, frame, structsMap) {
+  const ctx = canvas.getContext("2d");
+  const ts = TILE_SIZE;
+  ctx.fillStyle = "#1c242f";
+  ctx.fillRect(0, 0, 500, 500);
+
+  const terrain = state.header.terrain && state.header.terrain[rn];
+  if (terrain) {
+    for (let y = 0; y < 50; y++) {
+      for (let x = 0; x < 50; x++) {
+        const ch = terrain.charCodeAt(y * 50 + x) - 48;
+        if (ch & 1) { ctx.fillStyle = "#0c1015"; ctx.fillRect(x * ts, y * ts, ts, ts); }
+        else if (ch & 2) { ctx.fillStyle = "#233329"; ctx.fillRect(x * ts, y * ts, ts, ts); }
+      }
+    }
+  }
+
+  const sources = (state.header.sources && state.header.sources[rn]) || [];
+  for (let i = 0; i < sources.length; i++) {
+    ctx.fillStyle = "#f59e0b";
+    ctx.beginPath();
+    ctx.arc((sources[i].x + 0.5) * ts, (sources[i].y + 0.5) * ts, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const minerals = (state.header.minerals && state.header.minerals[rn]) || [];
+  for (let i = 0; i < minerals.length; i++) {
+    ctx.fillStyle = "#cbd5e1";
+    ctx.beginPath();
+    ctx.arc((minerals[i].x + 0.5) * ts, (minerals[i].y + 0.5) * ts, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const activeWall = state.hitWallByFrame[state.frameIndex];
+  structsMap.forEach((s) => {
+    if (s.room !== rn) return;
+    const px = s.x * ts;
+    const py = s.y * ts;
+    const col = ownerColor(s.owner);
+    if (s.type === "road") {
+      ctx.fillStyle = "rgba(100,116,139,0.45)";
+      ctx.fillRect(px + 2, py + 2, 6, 6);
+    } else if (s.type === "constructedWall") {
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(px, py, ts, ts);
+    } else if (s.type === "rampart") {
+      ctx.fillStyle = s.pub ? "rgba(34,197,94,0.22)" : col + "33";
+      ctx.fillRect(px, py, ts, ts);
+      ctx.strokeStyle = s.id === activeWall ? "#facc15" : (s.pub ? "#22c55e" : col);
+      ctx.lineWidth = s.id === activeWall ? 1.8 : 1;
+      ctx.strokeRect(px + 0.5, py + 0.5, ts - 1, ts - 1);
+    } else if (s.type === "spawn") {
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(px + 5, py + 5, 4.4, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 1; ctx.stroke();
+    } else if (s.type === "controller") {
+      ctx.fillStyle = col;
+      ctx.fillRect(px + 2, py + 2, 6, 6);
+      ctx.strokeStyle = "#e2e8f0"; ctx.lineWidth = 0.8; ctx.strokeRect(px + 1.5, py + 1.5, 7, 7);
+    } else if (s.type === "tower" || s.type === "storage" || s.type === "terminal") {
+      ctx.fillStyle = col;
+      ctx.fillRect(px + 1, py + 1, 8, 8);
+      if (s.type === "tower") {
+        ctx.fillStyle = "#0b0f14";
+        ctx.fillRect(px + 3.5, py + 3.5, 3, 3);
+      }
+    } else {
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(px + 5, py + 5, 2.7, 0, Math.PI * 2); ctx.fill();
+    }
+  });
+
+  // Action beams
+  for (let i = 0; i < frame.actions.length; i++) {
+    const a = frame.actions[i];
+    if (a.room !== rn) continue;
+    ctx.strokeStyle = actionColor(a.kind);
+    ctx.lineWidth = a.kind.indexOf("tower") >= 0 ? 1.8 : 1.3;
+    ctx.beginPath();
+    ctx.moveTo((a.fromX + 0.5) * ts, (a.fromY + 0.5) * ts);
+    ctx.lineTo((a.toX + 0.5) * ts, (a.toY + 0.5) * ts);
+    ctx.stroke();
+  }
+
+  // Creeps
+  ctx.font = "bold 7px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i < frame.creeps.length; i++) {
+    const c = frame.creeps[i];
+    if (c.room !== rn) continue;
+    const cx = (c.x + 0.5) * ts;
+    const cy = (c.y + 0.5) * ts;
+    const col = ownerColor(c.owner);
+    const hasBoost = c.boosts && Object.keys(c.boosts).length > 0;
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.arc(cx, cy, c.pc ? 4.8 : 4.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = c.id === state.selectedCreepId ? "#facc15" : (hasBoost ? "#e879f9" : "#fff");
+    ctx.lineWidth = c.id === state.selectedCreepId ? 1.8 : 0.9;
+    ctx.stroke();
+    ctx.fillStyle = "#0b0f14";
+    ctx.fillText(creepBadge(c.body), cx, cy + 0.5);
+    if (c.hits < c.hitsMax) {
+      const frac = Math.max(0, Math.min(1, c.hits / Math.max(1, c.hitsMax)));
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(c.x * ts, c.y * ts - 2, ts, 2);
+      ctx.fillStyle = frac > 0.5 ? "#22c55e" : frac > 0.25 ? "#f59e0b" : "#ef4444";
+      ctx.fillRect(c.x * ts, c.y * ts - 2, ts * frac, 2);
+    }
+    if (c.say) {
+      ctx.fillStyle = "rgba(15,23,42,0.85)";
+      const tw = Math.min(70, Math.max(20, c.say.length * 4.5 + 4));
+      ctx.fillRect(cx - tw / 2, c.y * ts - 11, tw, 8);
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "6px monospace";
+      ctx.fillText(c.say.slice(0, 12), cx, c.y * ts - 7);
+      ctx.font = "bold 7px monospace";
+    }
+  }
+
+  if (state.hoverTile && state.hoverTile.room === rn) {
+    ctx.strokeStyle = "rgba(250,204,21,0.9)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(state.hoverTile.x * ts + 0.5, state.hoverTile.y * ts + 0.5, ts - 1, ts - 1);
+  }
+}
+
+function renderRoomTabs(frame) {
+  const tabs = el("roomTabs");
+  tabs.innerHTML = "";
+  const rooms = state.header.rooms && state.header.rooms.length > 0 ? state.header.rooms : [state.header.defaultRoom];
+  const counts = {};
+  for (let i = 0; i < frame.creeps.length; i++) {
+    const r = frame.creeps[i].room;
+    counts[r] = (counts[r] || 0) + 1;
+  }
+  for (let i = 0; i < rooms.length; i++) {
+    const rn = rooms[i];
+    const btn = document.createElement("button");
+    const cnt = counts[rn] || 0;
+    btn.textContent = rn + (cnt > 0 ? " (" + cnt + ")" : "");
+    if (rn === state.selectedRoom || (state.sideBySide && rn === state.secondRoom)) btn.classList.add("active");
+    btn.onclick = () => {
+      if (state.sideBySide && rn !== state.selectedRoom) state.secondRoom = state.selectedRoom;
+      state.selectedRoom = rn;
+      ensureCanvases();
+      renderCurrent();
+    };
+    tabs.appendChild(btn);
+  }
+}
+
+function renderControllers(frame) {
+  const box = el("controllersBox");
+  const keys = Object.keys(frame.controllers || {}).sort();
+  if (keys.length === 0) {
+    box.textContent = "-";
+    return;
+  }
+  box.innerHTML = keys.map((rn) => {
+    const c = frame.controllers[rn];
+    const sm = c.safeMode > 0 ? "SM=" + c.safeMode : "SM=0";
+    return '<div class="ctrl-row"><span>' + esc(rn) + '</span><span style="color:' + ownerColor(c.owner) + '">' +
+      esc(c.owner || "neutral") + ' RCL' + c.level + '</span><span>' + sm + '</span></div>';
+  }).join("");
+}
+
+function renderCreeps(frame) {
+  el("creepCountBadge").textContent = String(frame.creeps.length);
+  const box = el("creepsBox");
+  if (frame.creeps.length === 0) {
+    box.textContent = "No live creeps.";
+    return;
+  }
+  const byOwner = new Map();
+  for (let i = 0; i < frame.creeps.length; i++) {
+    const c = frame.creeps[i];
+    if (!byOwner.has(c.owner)) byOwner.set(c.owner, []);
+    byOwner.get(c.owner).push(c);
+  }
+  const owners = Array.from(byOwner.keys()).sort();
+  box.innerHTML = "";
+  for (const owner of owners) {
+    const grp = document.createElement("div");
+    grp.className = "creep-group";
+    const list = byOwner.get(owner).sort((a, b) => a.name.localeCompare(b.name));
+    const hdr = document.createElement("div");
+    hdr.className = "creep-group-hdr";
+    hdr.innerHTML = '<span style="color:' + ownerColor(owner) + '">' + esc(owner) + '</span><span class="muted">' + list.length + '</span>';
+    grp.appendChild(hdr);
+    for (const c of list) {
+      const item = document.createElement("div");
+      item.className = "creep-item" + (c.id === state.selectedCreepId ? " selected" : "");
+      const frac = Math.max(0, Math.min(100, Math.round((c.hits / Math.max(1, c.hitsMax)) * 100)));
+      const boostTxt = c.boosts && Object.keys(c.boosts).length > 0 ? " [" + Object.values(c.boosts).join(",") + "]" : "";
+      item.innerHTML =
+        '<div class="creep-top"><span>' + esc(c.name) + '</span><span>' + fmtNum(c.hits) + '/' + fmtNum(c.hitsMax) + '</span></div>' +
+        '<div class="hp-bar"><div class="hp-fill" style="width:' + frac + '%;background:' + (frac > 50 ? "#22c55e" : frac > 25 ? "#f59e0b" : "#ef4444") + '"></div></div>' +
+        '<div class="creep-sub">' + esc(c.room) + ' (' + c.x + ',' + c.y + ') | ' + esc(fmtBody(c.body)) + esc(boostTxt) +
+        (c.fatigue > 0 ? ' | fat=' + c.fatigue : '') + (c.say ? ' | "' + esc(c.say) + '"' : '') + '</div>';
+      item.onclick = () => {
+        state.selectedCreepId = c.id;
+        if (state.selectedRoom !== c.room) {
+          state.selectedRoom = c.room;
+          ensureCanvases();
+        }
+        renderCurrent();
+      };
+      grp.appendChild(item);
+    }
+    box.appendChild(grp);
+  }
+}
+
+function renderWallChart(frame) {
+  const canvas = el("wallChart");
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#0d131b";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  let wallId = state.selectedWallId;
+  if (wallId === "__auto__") {
+    wallId = state.hitWallByFrame[state.frameIndex] || Array.from(state.wallSeries.keys())[0] || null;
+  }
+  const series = wallId ? state.wallSeries.get(wallId) : null;
+  const meta = wallId ? state.wallMeta.get(wallId) : null;
+  if (!series || series.length === 0 || !meta) {
+    el("wallHitsBadge").textContent = "-";
+    el("wallChartNote").textContent = "No damaged barriers in replay.";
+    return;
+  }
+
+  const tMin = state.frames[0].tick;
+  const tMax = Math.max(tMin + 1, state.frames[state.frames.length - 1].tick);
+  let maxHits = 1;
+  for (let i = 0; i < series.length; i++) if (series[i].hits > maxHits) maxHits = series[i].hits;
+  const curObj = state.lastStructures.get(wallId);
+  const curHits = curObj ? curObj.hits : 0;
+  el("wallHitsBadge").textContent = fmtNum(curHits);
+  el("wallChartNote").textContent = meta.type + " " + meta.room + " (" + meta.x + "," + meta.y + ") | min=" + fmtNum(meta.minHits) + " max=" + fmtNum(maxHits);
+
+  const pad = 8;
+  const w = canvas.width - pad * 2;
+  const h = canvas.height - pad * 2;
+  ctx.strokeStyle = "#1e293b";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad, pad + h);
+  ctx.lineTo(pad + w, pad + h);
+  ctx.stroke();
+
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  for (let i = 0; i < series.length; i++) {
+    const px = pad + ((series[i].tick - tMin) / (tMax - tMin)) * w;
+    const py = pad + h - (series[i].hits / maxHits) * h;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+
+  // Current tick cursor
+  const cx = pad + ((frame.tick - tMin) / (tMax - tMin)) * w;
+  ctx.strokeStyle = "#facc15";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx, pad);
+  ctx.lineTo(cx, pad + h);
+  ctx.stroke();
+}
+
+function renderMemory(frame) {
+  const card = el("memoryCard");
+  if (!frame.memory || Object.keys(frame.memory).length === 0) {
+    card.style.display = "none";
+    return;
+  }
+  card.style.display = "";
+  const box = el("memoryBox");
+  box.innerHTML = Object.entries(frame.memory).map((kv) =>
+    '<div class="mono" style="color:' + ownerColor(kv[0]) + '">' + esc(kv[0]) + '</div>' +
+    '<div class="mem-box">' + esc(JSON.stringify(kv[1], null, 2)) + '</div>'
+  ).join("");
+}
+
+function updateHoverBox() {
+  const ht = state.hoverTile;
+  if (!ht || !state.frames[state.frameIndex]) {
+    el("hoverCoord").textContent = "-";
+    el("hoverBox").textContent = "Move cursor over a room tile.";
+    return;
+  }
+  const frame = state.frames[state.frameIndex];
+  el("hoverCoord").textContent = ht.room + " (" + ht.x + "," + ht.y + ")";
+  const lines = [];
+  const tStr = state.header.terrain && state.header.terrain[ht.room];
+  if (tStr) {
+    const mask = tStr.charCodeAt(ht.y * 50 + ht.x) - 48;
+    lines.push("terrain: " + ((mask & 1) ? "wall" : (mask & 2) ? "swamp" : "plain"));
+  }
+  state.lastStructures.forEach((s) => {
+    if (s.room === ht.room && s.x === ht.x && s.y === ht.y) {
+      lines.push("struct: " + s.type + " [" + (s.owner || "neutral") + "] " + fmtNum(s.hits) + "/" + fmtNum(s.hitsMax) + (s.energy > 0 ? " E=" + fmtNum(s.energy) : ""));
+    }
+  });
+  for (let i = 0; i < frame.creeps.length; i++) {
+    const c = frame.creeps[i];
+    if (c.room === ht.room && c.x === ht.x && c.y === ht.y) {
+      lines.push("creep: " + c.name + " [" + c.owner + "] " + fmtNum(c.hits) + "/" + fmtNum(c.hitsMax));
+      lines.push("  body: " + fmtBody(c.body) + (Object.keys(c.boosts || {}).length ? " boosts=" + JSON.stringify(c.boosts) : ""));
+      if (c.fatigue > 0 || c.say) lines.push("  fat=" + c.fatigue + (c.say ? ' say="' + c.say + '"' : ""));
+    }
+  }
+  const acts = frame.actions.filter((a) => a.room === ht.room && ((a.fromX === ht.x && a.fromY === ht.y) || (a.toX === ht.x && a.toY === ht.y)));
+  for (let i = 0; i < acts.length; i++) {
+    const a = acts[i];
+    lines.push("act: " + a.kind + " (" + a.fromX + "," + a.fromY + ")->(" + a.toX + "," + a.toY + ")" + (a.amount !== undefined ? " amt=" + a.amount : ""));
+  }
+  el("hoverBox").textContent = lines.join("\n");
+}
+
+function renderCurrent() {
+  if (!state.header || state.frames.length === 0) return;
+  const frame = state.frames[state.frameIndex];
+  const structs = getStructuresAtFrame(state.frameIndex);
+
+  el("tickSlider").value = String(state.frameIndex);
+  el("tickLabel").textContent = "t=" + frame.tick + " (" + (state.frameIndex + 1) + "/" + state.frames.length + ")";
+  renderRoomTabs(frame);
+  const canvases = el("canvasArea").querySelectorAll("canvas.room-canvas");
+  canvases.forEach((canvas, idx) => {
+    const rn = canvas.dataset.room;
+    renderRoomCanvas(canvas, rn, frame, structs);
+    const lbl = el("clabel-" + idx);
+    if (lbl) lbl.textContent = rn + " | actions=" + frame.actions.filter((a) => a.room === rn).length;
+  });
+  renderControllers(frame);
+  renderCreeps(frame);
+  renderWallChart(frame);
+  renderMemory(frame);
+  updateHoverBox();
+}
+
+function stopPlayback() {
+  state.playing = false;
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  el("playPauseBtn").textContent = "Play";
+}
+
+function startPlayback() {
+  if (state.frames.length === 0) return;
+  if (state.frameIndex >= state.frames.length - 1) state.frameIndex = 0;
+  stopPlayback();
+  state.playing = true;
+  el("playPauseBtn").textContent = "Pause";
+  const intervalMs = Math.max(16, Math.round(1000 / state.speed));
+  state.timer = setInterval(() => {
+    if (state.frameIndex < state.frames.length - 1) {
+      state.frameIndex++;
+      renderCurrent();
+    } else {
+      stopPlayback();
+    }
+  }, intervalMs);
+}
+
+function stepFrame(delta) {
+  if (state.frames.length === 0) return;
+  stopPlayback();
+  state.frameIndex = Math.max(0, Math.min(state.frames.length - 1, state.frameIndex + delta));
+  renderCurrent();
+}
+
+function handleFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const parsed = parseReplayText(String(reader.result || ""));
+      loadReplayObj(parsed, file.name);
+    } catch (err) {
+      alert("Failed to load replay: " + (err && err.message ? err.message : String(err)));
+    }
+  };
+  reader.readAsText(file);
+}
+
+el("fileInput").addEventListener("change", (ev) => handleFile(ev.target.files[0]));
+el("fileInputEmpty").addEventListener("change", (ev) => handleFile(ev.target.files[0]));
+el("playPauseBtn").addEventListener("click", () => (state.playing ? stopPlayback() : startPlayback()));
+el("stepBackBtn").addEventListener("click", () => stepFrame(-1));
+el("stepFwdBtn").addEventListener("click", () => stepFrame(1));
+el("stepBack10Btn").addEventListener("click", () => stepFrame(-10));
+el("stepFwd10Btn").addEventListener("click", () => stepFrame(10));
+el("speedSelect").addEventListener("change", (ev) => {
+  state.speed = Number(ev.target.value) || 10;
+  if (state.playing) startPlayback();
+});
+el("tickSlider").addEventListener("input", (ev) => {
+  stopPlayback();
+  state.frameIndex = Number(ev.target.value) || 0;
+  renderCurrent();
+});
+el("wallSelect").addEventListener("change", (ev) => {
+  state.selectedWallId = ev.target.value;
+  renderCurrent();
+});
+el("sideBySideBtn").addEventListener("click", () => {
+  if (!state.secondRoom) return;
+  state.sideBySide = !state.sideBySide;
+  el("sideBySideBtn").classList.toggle("active", state.sideBySide);
+  ensureCanvases();
+  renderCurrent();
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT")) return;
+  if (ev.code === "Space") { ev.preventDefault(); state.playing ? stopPlayback() : startPlayback(); }
+  else if (ev.code === "ArrowLeft") { ev.preventDefault(); stepFrame(ev.shiftKey ? -10 : -1); }
+  else if (ev.code === "ArrowRight") { ev.preventDefault(); stepFrame(ev.shiftKey ? 10 : 1); }
+});
+
+window.addEventListener("dragover", (ev) => { ev.preventDefault(); el("dropOverlay").classList.add("show"); });
+window.addEventListener("dragleave", (ev) => { if (ev.target === document.documentElement || ev.target === document.body) el("dropOverlay").classList.remove("show"); });
+window.addEventListener("drop", (ev) => {
+  ev.preventDefault();
+  el("dropOverlay").classList.remove("show");
+  if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0]) handleFile(ev.dataTransfer.files[0]);
+});
+</script>
+</body>
+</html>

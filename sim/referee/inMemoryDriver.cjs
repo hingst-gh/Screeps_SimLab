@@ -101,6 +101,7 @@ function bulk() {
 
 function resetWorld(objects) {
   world.objects = {};
+  world.lastEventLog = [];
   // Keep world.nextId monotonically increasing so newly spawned objects across ticks
   // in --engine reference never collide on ID "n1".
   if (objects) {
@@ -144,7 +145,15 @@ module.exports = {
     return { inc() {}, save() {} };
   },
   mapViewSave() {},
-  saveRoomEventLog() {},
+  saveRoomEventLog(_roomName, eventLog) {
+    try {
+      if (typeof eventLog === "string") world.lastEventLog = JSON.parse(eventLog);
+      else if (Array.isArray(eventLog)) world.lastEventLog = eventLog;
+      else world.lastEventLog = [];
+    } catch {
+      world.lastEventLog = [];
+    }
+  },
   activateRoom() {},
   saveRoomInfo() {},
   roomsStatsSave() {},

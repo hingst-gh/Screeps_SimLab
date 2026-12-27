@@ -25,6 +25,7 @@ let world: WorldState | null = null;
 let driver: VmSandboxDriver | null = null;
 let factionId = "red";
 let lastConsoleLen = 0;
+let lastConsoleDropped = 0;
 let lastErrorLen = 0;
 let lastNotifyLen = 0;
 
@@ -107,9 +108,11 @@ function syncWorldSnapshot(w: WorldState, msg: any): void {
 function collectFactionOut(w: WorldState) {
   const fac = w.factions[factionId];
   const newLogs = fac.botConsoleLogs.slice(lastConsoleLen);
+  const droppedDelta = Math.max(0, fac.botConsoleDropped - lastConsoleDropped);
   const newErrors = fac.botErrors.slice(lastErrorLen);
   const newNotifies = fac.notifyCalls.slice(lastNotifyLen);
   lastConsoleLen = fac.botConsoleLogs.length;
+  lastConsoleDropped = fac.botConsoleDropped;
   lastErrorLen = fac.botErrors.length;
   lastNotifyLen = fac.notifyCalls.length;
   return {
@@ -127,6 +130,7 @@ function collectFactionOut(w: WorldState) {
     ordersCount: fac.ledger.ordersCount,
     nonDeterministic: fac.nonDeterministic,
     botConsoleLogs: newLogs,
+    botConsoleDroppedDelta: droppedDelta,
     botErrors: newErrors,
     notifyCalls: newNotifies,
   };
@@ -157,8 +161,11 @@ function handleMessage(msg: any): void {
         timeoutMs: msg.timeoutMs,
         cpuMode: msg.cpuMode,
         globalResetAtTicks: msg.globalResetAtTicks,
+        consoleMaxLines: msg.consoleMaxLines,
+        consoleMaxChars: msg.consoleMaxChars,
       });
       lastConsoleLen = 0;
+      lastConsoleDropped = 0;
       lastErrorLen = 0;
       lastNotifyLen = 0;
       sendMsg({ type: "ready", id: msg.id });

@@ -86,6 +86,9 @@ export interface RunInsert {
   entry_x?: number | null;
   entry_y?: number | null;
   entry_reason?: string | null;
+  console_results_json?: string;
+  bot_console_by_seat_json?: string;
+  seat_stats_json?: string;
 }
 
 const ALLOWED_SORT_COLS = new Set([
@@ -217,6 +220,9 @@ export class SimDatabase {
         entry_x INTEGER,
         entry_y INTEGER,
         entry_reason TEXT,
+        console_results_json TEXT NOT NULL DEFAULT '[]',
+        bot_console_by_seat_json TEXT NOT NULL DEFAULT '{}',
+        seat_stats_json TEXT NOT NULL DEFAULT '{}',
         FOREIGN KEY (experiment_id) REFERENCES experiments(id)
       );
 
@@ -299,6 +305,9 @@ export class SimDatabase {
       ["entry_x", "INTEGER"],
       ["entry_y", "INTEGER"],
       ["entry_reason", "TEXT"],
+      ["console_results_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["bot_console_by_seat_json", "TEXT NOT NULL DEFAULT '{}'"],
+      ["seat_stats_json", "TEXT NOT NULL DEFAULT '{}'"],
     ];
     for (const [col, spec] of additions) {
       if (!existingCols.has(col)) {
@@ -358,7 +367,8 @@ export class SimDatabase {
         breach_tick, core_lost_tick, lowest_rampart_hits, spawn_energy_spent, safe_modes_used,
         attacker_losses, attacker_cost_json, defender_cpu_avg, defender_cpu_max,
         match_key, map_id, shape_tags_json, is_holdout,
-        safe_mode_ticks, first_rampart_lost_tick, entry_x, entry_y, entry_reason
+        safe_mode_ticks, first_rampart_lost_tick, entry_x, entry_y, entry_reason,
+        console_results_json, bot_console_by_seat_json, seat_stats_json
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
@@ -374,7 +384,8 @@ export class SimDatabase {
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?,
+        ?, ?, ?
       )
     `);
     const res = stmt.run(
@@ -395,6 +406,7 @@ export class SimDatabase {
       run.match_key ?? null, run.map_id ?? null, run.shape_tags_json ?? "[]", run.is_holdout ?? 0,
       run.safe_mode_ticks ?? 0, run.first_rampart_lost_tick ?? null,
       run.entry_x ?? null, run.entry_y ?? null, run.entry_reason ?? null,
+      run.console_results_json ?? "[]", run.bot_console_by_seat_json ?? "{}", run.seat_stats_json ?? "{}",
     );
     return Number(res.lastInsertRowid);
   }

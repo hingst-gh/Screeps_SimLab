@@ -139,6 +139,7 @@ export interface FactionControllerSpec {
   gpl?: number | { level: number; progress?: number; progressTotal?: number };
   initialSegments?: Record<number | string, string>;
   safeModes?: number;
+  recordMemoryPath?: string;
   isOpponent?: boolean;
 }
 
@@ -180,6 +181,10 @@ export interface ScenarioSpec {
   reinforcements?: WaveReinforcementSpec[];
   supply?: DefenderSupplySpec;
   safeModes?: number;
+  consoleMaxLines?: number;
+  consoleMaxChars?: number;
+  defenseQuietTicks?: number;
+  recordMemoryPath?: string;
   roomStatus?: Record<string, RoomStatusInfo>;
   offline?: boolean;
   disableEarlyStop?: boolean;

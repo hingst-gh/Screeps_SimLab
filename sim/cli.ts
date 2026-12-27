@@ -89,6 +89,8 @@ Usage:
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N]
                      [--live] [--port 4321] [--snapshot-every N] [--snapshots-dir PATH]
+                     [--console-max-lines N] [--console-max-chars N] [--quiet-ticks N]
+                     [--record FILE] [--record-rooms A,B] [--record-from N] [--record-to N] [--record-memory-path PATH]
                      [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
   npm run siege -- [--profile routine|full] [--base FILE] [--ramparts A,B,...] [--attacks A,B,...]
                    [--pool DIR] [--maps POOL_JSON] [--terrain-dir DIR] [--map-ids A,B] [--holdout]
@@ -431,6 +433,17 @@ async function main(): Promise<void> {
     const offlineFlag = Boolean(flags.offline);
     const unsafeOpponents = Boolean(flags["unsafe-opponents"]);
     const safeModesFlag = numFlag(flags, "safe-modes");
+    const consoleMaxLinesFlag = numFlag(flags, "console-max-lines");
+    const consoleMaxCharsFlag = numFlag(flags, "console-max-chars");
+    const quietTicksFlag = numFlag(flags, "quiet-ticks");
+    const recordPathFlag = strFlag(flags, "record");
+    const recordRoomsFlag = (multiFlags["record-rooms"] ?? [])
+      .flatMap((v) => v.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const recordFromFlag = numFlag(flags, "record-from");
+    const recordToFlag = numFlag(flags, "record-to");
+    const recordMemoryPathFlag = strFlag(flags, "record-memory-path");
     const stockFlags = multiFlags.stock ?? [];
     const incomeFlag = strFlag(flags, "income");
     let cliSupply = undefined;
@@ -495,6 +508,10 @@ async function main(): Promise<void> {
         ...(offlineFlag ? { offline: offlineFlag } : {}),
         ...(unsafeOpponents ? { unsafeOpponents: true } : {}),
         ...(safeModesFlag !== undefined ? { safeModes: safeModesFlag } : {}),
+        ...(consoleMaxLinesFlag !== undefined ? { consoleMaxLines: consoleMaxLinesFlag } : {}),
+        ...(consoleMaxCharsFlag !== undefined ? { consoleMaxChars: consoleMaxCharsFlag } : {}),
+        ...(quietTicksFlag !== undefined ? { defenseQuietTicks: quietTicksFlag } : {}),
+        ...(recordMemoryPathFlag ? { recordMemoryPath: recordMemoryPathFlag } : {}),
         ...(mergedSupply ? { supply: mergedSupply } : {}),
       };
       if (parsedSeats.length > 0) {
@@ -553,6 +570,15 @@ async function main(): Promise<void> {
         live,
         snapshotEvery,
         snapshotsDir: snapshotEvery ? snapshotsDir : resolve(snapshotsDir),
+        record: recordPathFlag
+          ? {
+              path: recordPathFlag,
+              rooms: recordRoomsFlag.length > 0 ? recordRoomsFlag : undefined,
+              fromTick: recordFromFlag,
+              toTick: recordToFlag,
+              memoryPath: recordMemoryPathFlag,
+            }
+          : undefined,
         quiet: asJson,
         onCameraFrame: liveServer ? (f) => liveServer.pushFrame(f) : undefined,
         onProgress: liveServer
@@ -599,6 +625,7 @@ async function main(): Promise<void> {
             cpuModelVersion: r.cpuModelVersion,
             winner: r.winner,
             outcome: r.outcome,
+            terminationReason: r.terminationReason,
             ticksRun: r.ticksRun,
             ticksPerSec: r.ticksPerSec,
             botTimeMs: r.botTimeMs,
@@ -614,11 +641,16 @@ async function main(): Promise<void> {
             pathfinderFallback: r.pathfinderFallback,
             ruleDiffsCount: r.ruleDiffsCount,
             botErrorsCount: r.botErrors.length,
+            botConsoleDropped: r.botConsoleDropped ?? 0,
+            consoleResults: r.consoleResults ?? [],
+            seatStats: r.seatStats,
             firstErrors: r.botErrors.slice(0, 10),
             netEfficiencyScore: r.netEfficiencyScore,
             failureDiagnosis: r.failureDiagnosis,
             snapshots: r.snapshots.map((s) => s.pngPath),
             ...(r.loadedStamp ? { loadedStamp: r.loadedStamp } : {}),
+            ...(r.terrainStitches && r.terrainStitches.length > 0 ? { terrainStitches: r.terrainStitches } : {}),
+            ...(r.recordPath ? { recordPath: r.recordPath } : {}),
           })),
       };
       db.finalizeExperiment(experimentId, summary);
@@ -627,10 +659,14 @@ async function main(): Promise<void> {
       const stampLine = firstStamp
         ? `\nLoaded base: mapId=${firstStamp.mapId} (${firstStamp.centerRoom}, RCL ${firstStamp.rcl}) | base=${firstStamp.baseFile} | overlays=${firstStamp.overlayNames.join(",") || "none"} | counts=${JSON.stringify(firstStamp.structureCounts)}`
         : "";
+      const stitches = results.flatMap((r) => r.terrainStitches ?? []);
+      const stitchLine = stitches.length > 0 ? `\n${stitches.map((s) => `Terrain stitch: ${s.message}`).join("\n")}` : "";
+      const recPaths = results.map((r) => r.recordPath).filter(Boolean) as string[];
+      const recLine = recPaths.length > 0 ? `\nRecorded replay: ${recPaths.join(", ")}` : "";
       outputJsonOrTable(
         asJson,
         summary,
-        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}`,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}`,
       );
 
       if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0)) {

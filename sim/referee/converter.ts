@@ -16,6 +16,8 @@ import {
   type RuinState,
   type NukeState,
   type ConstructionSiteState,
+  type CombatBeam,
+  type CombatBeamKind,
 } from "../engine/worldState.ts";
 import { loadReferenceEngine } from "./loadEngine.ts";
 
@@ -669,6 +671,80 @@ export async function runRefereeTickForRoom(
   eng.driver.resetWorld(payload.roomObjects);
   await eng.processRoom(roomName, payload);
   return eng.driver.world.objects;
+}
+
+export function getLastRefereeEventLog(): any[] {
+  const eng = loadReferenceEngine();
+  const log = (eng.driver as any)?.world?.lastEventLog;
+  return Array.isArray(log) ? log : [];
+}
+
+export function extractRefereeBeams(
+  world: WorldState,
+  roomName: string,
+  preObjMeta: Map<string, { x: number; y: number; type: string }>,
+  eventLog: any[],
+): CombatBeam[] {
+  const out: CombatBeam[] = [];
+  const lookup = (id: string | undefined): { x: number; y: number; type: string } | undefined => {
+    if (!id) return undefined;
+    const pre = preObjMeta.get(id);
+    if (pre) return pre;
+    const c = world.creeps[id];
+    if (c) return { x: c.pos.x, y: c.pos.y, type: "creep" };
+    const pc = world.powerCreeps[id];
+    if (pc && pc.pos) return { x: pc.pos.x, y: pc.pos.y, type: "powerCreep" };
+    const s = world.structures[id];
+    if (s) return { x: s.pos.x, y: s.pos.y, type: s.structureType };
+    const cs = world.constructionSites[id];
+    if (cs) return { x: cs.pos.x, y: cs.pos.y, type: "constructionSite" };
+    return undefined;
+  };
+  for (let i = 0; i < eventLog.length; i++) {
+    const ev = eventLog[i];
+    if (!ev || !ev.objectId) continue;
+    const data = ev.data ?? {};
+    const targetId: string | undefined = data.targetId;
+    const from = lookup(ev.objectId);
+    const to = lookup(targetId);
+    if (!from || !to) continue;
+
+    let kind: CombatBeamKind | null = null;
+    let amount: number | undefined;
+    if (ev.event === C.EVENT_ATTACK) {
+      amount = typeof data.damage === "number" ? data.damage : undefined;
+      if (from.type === "tower") kind = "tower_attack";
+      else if (data.attackType === C.EVENT_ATTACK_TYPE_DISMANTLE) kind = "dismantle";
+      else if (data.attackType === C.EVENT_ATTACK_TYPE_RANGED_MASS) kind = "ranged_mass";
+      else if (data.attackType === C.EVENT_ATTACK_TYPE_RANGED) kind = "ranged";
+      else kind = "attack";
+    } else if (ev.event === C.EVENT_HEAL) {
+      amount = typeof data.amount === "number" ? data.amount : undefined;
+      if (from.type === "tower") kind = "tower_heal";
+      else if (data.healType === C.EVENT_HEAL_TYPE_RANGED) kind = "ranged_heal";
+      else kind = "heal";
+    } else if (ev.event === C.EVENT_REPAIR) {
+      amount = typeof data.amount === "number" ? data.amount : undefined;
+      kind = from.type === "tower" ? "tower_repair" : "repair";
+    } else if (ev.event === C.EVENT_BUILD) {
+      amount = typeof data.amount === "number" ? data.amount : undefined;
+      kind = "build";
+    }
+    if (kind) {
+      out.push({
+        roomName,
+        fromId: ev.objectId,
+        toId: targetId,
+        fromX: from.x,
+        fromY: from.y,
+        toX: to.x,
+        toY: to.y,
+        kind,
+        amount,
+      });
+    }
+  }
+  return out;
 }
 
 function parseRoomXY(roomName: string): [number, number] | null {
