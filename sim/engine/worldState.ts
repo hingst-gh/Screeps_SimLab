@@ -1,7 +1,7 @@
 // sim/engine/worldState.ts — Authoritative simulation state & helper math.
 
 import { SCREEPS_CONSTANTS as C } from "./constants.ts";
-import { createPrng, IdGenerator } from "./prng.ts";
+import { createPrng, IdGenerator, type PrngFn } from "./prng.ts";
 import { classifyRoomType } from "./coords.ts";
 
 export interface PosData {
@@ -329,7 +329,7 @@ export interface WorldConfig {
 export interface WorldState {
   time: number;
   seed: number;
-  rng: () => number;
+  rng: PrngFn;
   ids: IdGenerator;
   config: WorldConfig;
   factions: Record<string, FactionState>;

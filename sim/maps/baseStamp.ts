@@ -1,0 +1,287 @@
+// sim/maps/baseStamp.ts — Base stamp and rampart overlay loader/validator (Sections 2.1, 2.2, 10).
+
+import { readFileSync, existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
+import { getStructureMaxHits, getStructureStoreCapacity } from "../engine/worldState.ts";
+import type { BlueprintStructure, RoomBlueprint } from "./mapGenerator.ts";
+import { decodeTerrain } from "./mapGenerator.ts";
+import type { LoadedMapPool } from "./pool.ts";
+import { resolveMapFromPool } from "./pool.ts";
+
+export interface BaseStampStructureInput {
+  type: string;
+  x: number;
+  y: number;
+  hits?: number;
+  store?: Record<string, number>;
+  isPublic?: boolean;
+  name?: string;
+}
+
+export interface BaseStampFile {
+  room: string;
+  rcl: number;
+  structures: BaseStampStructureInput[];
+  memory?: Record<string, any>;
+  segments?: Record<string | number, string>;
+  controllerProgress?: number;
+  meta?: Record<string, any>;
+}
+
+export interface RampartOverlayStructureInput {
+  type: "rampart" | "constructedWall";
+  x: number;
+  y: number;
+  hits?: number;
+  isPublic?: boolean;
+}
+
+export interface RampartOverlayFile {
+  room: string;
+  rcl?: number;
+  name: string;
+  structures: RampartOverlayStructureInput[];
+  meta?: Record<string, any>;
+}
+
+export interface AppliedBaseResult {
+  mapId: string;
+  centerRoom: string;
+  rcl: number;
+  rooms: RoomBlueprint[];
+  memory?: Record<string, any>;
+  segments?: Record<string | number, string>;
+  appliedOverlayNames: string[];
+  counts: Record<string, number>;
+}
+
+function validateCoord(x: unknown, y: unknown, label: string): void {
+  if (!Number.isInteger(x) || !Number.isInteger(y) || (x as number) < 1 || (x as number) > 48 || (y as number) < 1 || (y as number) > 48) {
+    throw new Error(`${label}: invalid coordinate (${String(x)}, ${String(y)}); expected integers in 1..48`);
+  }
+}
+
+export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
+  if (!raw || typeof raw !== "object") {
+    throw new Error(`${sourceLabel}: expected JSON object`);
+  }
+  if (typeof raw.room !== "string" || !raw.room.trim()) {
+    throw new Error(`${sourceLabel}: missing valid 'room' map id`);
+  }
+  if (!Number.isInteger(raw.rcl) || raw.rcl < 1 || raw.rcl > 8) {
+    throw new Error(`${sourceLabel}: invalid 'rcl' (${String(raw.rcl)}); expected integer 1..8`);
+  }
+  if (!Array.isArray(raw.structures)) {
+    throw new Error(`${sourceLabel}: missing 'structures' array`);
+  }
+  const structures: BaseStampStructureInput[] = raw.structures.map((s: any, idx: number) => {
+    if (!s || typeof s.type !== "string" || !s.type) {
+      throw new Error(`${sourceLabel}: structure[${idx}] missing valid 'type'`);
+    }
+    validateCoord(s.x, s.y, `${sourceLabel}.structures[${idx}] (${s.type})`);
+    return {
+      type: s.type,
+      x: s.x,
+      y: s.y,
+      hits: typeof s.hits === "number" ? s.hits : undefined,
+      store: s.store && typeof s.store === "object" ? { ...s.store } : undefined,
+      isPublic: typeof s.isPublic === "boolean" ? s.isPublic : undefined,
+      name: typeof s.name === "string" ? s.name : undefined,
+    };
+  });
+  return {
+    room: raw.room,
+    rcl: raw.rcl,
+    structures,
+    memory: raw.memory && typeof raw.memory === "object" ? raw.memory : undefined,
+    segments: raw.segments && typeof raw.segments === "object" ? raw.segments : undefined,
+    controllerProgress: typeof raw.controllerProgress === "number" ? raw.controllerProgress : undefined,
+    meta: raw.meta && typeof raw.meta === "object" ? raw.meta : undefined,
+  };
+}
+
+export function loadBaseStamp(filePath: string): BaseStampFile {
+  const abs = resolve(filePath);
+  if (!existsSync(abs)) {
+    throw new Error(`Base stamp file not found: ${abs}`);
+  }
+  const raw = JSON.parse(readFileSync(abs, "utf8"));
+  return parseBaseStamp(raw, abs);
+}
+
+export function parseRampartOverlay(raw: any, sourceLabel = "overlay"): RampartOverlayFile {
+  if (!raw || typeof raw !== "object") {
+    throw new Error(`${sourceLabel}: expected JSON object`);
+  }
+  if (typeof raw.room !== "string" || !raw.room.trim()) {
+    throw new Error(`${sourceLabel}: missing valid 'room' map id`);
+  }
+  if (typeof raw.name !== "string" || !raw.name.trim()) {
+    throw new Error(`${sourceLabel}: missing valid 'name'`);
+  }
+  if (!Array.isArray(raw.structures)) {
+    throw new Error(`${sourceLabel}: missing 'structures' array`);
+  }
+  const structures: RampartOverlayStructureInput[] = raw.structures.map((s: any, idx: number) => {
+    if (!s || (s.type !== "rampart" && s.type !== "constructedWall")) {
+      throw new Error(`${sourceLabel}: structure[${idx}] has invalid overlay type '${String(s?.type)}' (expected 'rampart' or 'constructedWall')`);
+    }
+    validateCoord(s.x, s.y, `${sourceLabel}.structures[${idx}] (${s.type})`);
+    return {
+      type: s.type,
+      x: s.x,
+      y: s.y,
+      hits: typeof s.hits === "number" ? s.hits : undefined,
+      isPublic: typeof s.isPublic === "boolean" ? s.isPublic : undefined,
+    };
+  });
+  return {
+    room: raw.room,
+    rcl: typeof raw.rcl === "number" ? raw.rcl : undefined,
+    name: raw.name,
+    structures,
+    meta: raw.meta && typeof raw.meta === "object" ? raw.meta : undefined,
+  };
+}
+
+export function loadRampartOverlay(filePath: string): RampartOverlayFile {
+  const abs = resolve(filePath);
+  if (!existsSync(abs)) {
+    throw new Error(`Rampart overlay file not found: ${abs}`);
+  }
+  const raw = JSON.parse(readFileSync(abs, "utf8"));
+  return parseRampartOverlay(raw, abs);
+}
+
+export function applyBaseStampAndOverlays(
+  pool: LoadedMapPool,
+  base: BaseStampFile,
+  ownerId: string,
+  overlays: RampartOverlayFile[] = [],
+  opts?: { skipBaseWallsAndRamparts?: boolean },
+): AppliedBaseResult {
+  const metaSources = Array.isArray(base.meta?.sources)
+    ? base.meta!.sources.filter((p: any) => p && Number.isInteger(p.x) && Number.isInteger(p.y)).map((p: any) => ({ x: p.x, y: p.y }))
+    : undefined;
+  const metaCtrl =
+    base.meta?.controller && Number.isInteger(base.meta.controller.x) && Number.isInteger(base.meta.controller.y)
+      ? { x: base.meta.controller.x, y: base.meta.controller.y }
+      : undefined;
+
+  // Resolve map from pool (throws clearly if unknown)
+  const resolved = resolveMapFromPool(pool, base.room, { sources: metaSources, controller: metaCtrl });
+  const centerBp = {
+    ...resolved.rooms[0],
+    sources: [...resolved.rooms[0].sources],
+    minerals: [...resolved.rooms[0].minerals],
+    structures: resolved.rooms[0].structures.map((s) => ({ ...s })),
+  };
+  const terrain = decodeTerrain(centerBp.terrainEncoded);
+
+  const counts: Record<string, number> = {};
+  const skipWalls = opts?.skipBaseWallsAndRamparts ?? overlays.length > 0;
+  const placed: BlueprintStructure[] = [];
+
+  // Preserve or create controller at RCL = base.rcl owned by ownerId
+  let ctrlStruct = centerBp.structures.find((s) => s.structureType === "controller");
+  if (!ctrlStruct && metaCtrl) {
+    ctrlStruct = { structureType: "controller", x: metaCtrl.x, y: metaCtrl.y, ownerId, level: base.rcl };
+    centerBp.structures.push(ctrlStruct);
+  } else if (ctrlStruct) {
+    ctrlStruct.ownerId = ownerId;
+    ctrlStruct.level = base.rcl;
+  }
+  const baseCtrlPos = ctrlStruct ? { x: ctrlStruct.x, y: ctrlStruct.y } : undefined;
+  if (ctrlStruct) placed.push(ctrlStruct);
+
+  let spawnCounter = 1;
+  for (let i = 0; i < base.structures.length; i++) {
+    const s = base.structures[i];
+    if (s.type === "controller") {
+      if (!baseCtrlPos) {
+        placed.push({ structureType: "controller", x: s.x, y: s.y, ownerId, level: base.rcl });
+      }
+      continue;
+    }
+    if (skipWalls && (s.type === "rampart" || s.type === "constructedWall")) continue;
+    if (!(s.type in C.CONTROLLER_STRUCTURES) && !C.CONSTRUCTION_COST[s.type]) {
+      throw new Error(`Base stamp '${base.room}': unknown structure type '${s.type}'`);
+    }
+    const tile = terrain[s.y * 50 + s.x];
+    if ((tile & 1) !== 0 && s.type !== "road" && s.type !== "extractor") {
+      throw new Error(`Base stamp '${base.room}': ${s.type} at (${s.x}, ${s.y}) lands on a natural wall tile`);
+    }
+    counts[s.type] = (counts[s.type] ?? 0) + 1;
+    const limit = C.CONTROLLER_STRUCTURES[s.type]?.[base.rcl];
+    if (limit !== undefined && counts[s.type] > limit) {
+      throw new Error(
+        `Base stamp '${base.room}': structure '${s.type}' count ${counts[s.type]} exceeds CONTROLLER_STRUCTURES[${s.type}][${base.rcl}] = ${limit}`,
+      );
+    }
+    const hitsMax = getStructureMaxHits(s.type, base.rcl);
+    const hits = s.hits !== undefined ? s.hits : hitsMax;
+    const storeCap = getStructureStoreCapacity(s.type, base.rcl);
+    placed.push({
+      structureType: s.type,
+      x: s.x,
+      y: s.y,
+      ownerId: s.type === "road" || s.type === "container" || s.type === "constructedWall" ? undefined : ownerId,
+      hits,
+      hitsMax: Math.max(hitsMax, hits),
+      store: s.store ? { ...s.store } : storeCap > 0 ? { energy: 0 } : undefined,
+      isPublic: s.isPublic,
+      name: s.type === "spawn" ? (s.name ?? `Spawn${spawnCounter++}`) : s.name,
+    });
+  }
+
+  const appliedOverlayNames: string[] = [];
+  for (const overlay of overlays) {
+    if (overlay.room !== base.room) {
+      throw new Error(`Overlay '${overlay.name}' targets room '${overlay.room}', expected '${base.room}'`);
+    }
+    const maxWallHits = getStructureMaxHits("constructedWall", base.rcl);
+    const maxRampHits = getStructureMaxHits("rampart", base.rcl);
+    for (let i = 0; i < overlay.structures.length; i++) {
+      const s = overlay.structures[i];
+      const tile = terrain[s.y * 50 + s.x];
+      if ((tile & 1) !== 0) {
+        throw new Error(`Overlay '${overlay.name}' (${overlay.room}): ${s.type} at (${s.x}, ${s.y}) lands on a natural wall tile`);
+      }
+      counts[s.type] = (counts[s.type] ?? 0) + 1;
+      const limit = C.CONTROLLER_STRUCTURES[s.type]?.[base.rcl];
+      if (limit !== undefined && counts[s.type] > limit) {
+        throw new Error(
+          `Overlay '${overlay.name}' (${overlay.room}): structure '${s.type}' count ${counts[s.type]} exceeds limit ${limit} at RCL ${base.rcl}`,
+        );
+      }
+      const hitsMax = s.type === "rampart" ? maxRampHits : maxWallHits;
+      const hits = s.hits !== undefined ? s.hits : hitsMax;
+      if (hits > hitsMax) {
+        throw new Error(`Overlay '${overlay.name}' (${overlay.room}): ${s.type} at (${s.x}, ${s.y}) hits ${hits} exceeds max ${hitsMax} for RCL ${base.rcl}`);
+      }
+      placed.push({
+        structureType: s.type,
+        x: s.x,
+        y: s.y,
+        ownerId: s.type === "rampart" ? ownerId : undefined,
+        hits,
+        hitsMax,
+        isPublic: s.type === "rampart" ? Boolean(s.isPublic) : undefined,
+      });
+    }
+    appliedOverlayNames.push(overlay.name);
+  }
+
+  centerBp.structures = placed;
+  return {
+    mapId: base.room,
+    centerRoom: resolved.centerRoom,
+    rcl: base.rcl,
+    rooms: [centerBp, ...resolved.rooms.slice(1)],
+    memory: base.memory,
+    segments: base.segments,
+    appliedOverlayNames,
+    counts,
+  };
+}

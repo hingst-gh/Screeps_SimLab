@@ -106,12 +106,18 @@ function getExitTiles(world: WorldState, roomName: string, exitFind: number): Ar
   return out;
 }
 
+export interface ApiTrackerLike {
+  wrap<T extends object>(obj: T, label: string): T;
+  record(target: string, member: string, kind: "missing" | "stub"): void;
+}
+
 export function createScreepsRealm(params: {
   factionId: string;
   getWorld: () => WorldState;
   emitIntent: (intent: Omit<IntentRecord, "seq">) => void;
+  apiTracker?: ApiTrackerLike;
 }): ScreepsRealm {
-  const { factionId, getWorld, emitIntent } = params;
+  const { factionId, getWorld, emitIntent, apiTracker } = params;
 
   let currentMemory: Record<string, any> | null = null;
   let memoryAccessedThisTick = false;
@@ -995,6 +1001,7 @@ export function createScreepsRealm(params: {
     constructor(s: StructureState, room: any) {
       super(s, room);
       this.level = s.level ?? 0;
+      this.ticksToDeploy = undefined;
       this.ticksToDecay = s.ticksToDecay;
     }
   }
@@ -1733,7 +1740,11 @@ export function createScreepsRealm(params: {
 
     constructor(name: string) {
       this.name = name;
-      this.visual = new RoomVisual(name);
+      this.controller = undefined;
+      this.storage = undefined;
+      this.terminal = undefined;
+      const visual = new RoomVisual(name);
+      this.visual = apiTracker ? apiTracker.wrap(visual, "RoomVisual") : visual;
     }
 
     get memory() {
@@ -1749,7 +1760,8 @@ export function createScreepsRealm(params: {
     }
 
     getTerrain(): RoomTerrain {
-      return new RoomTerrain(this.name);
+      const terrain = new RoomTerrain(this.name);
+      return apiTracker ? apiTracker.wrap(terrain, "RoomTerrain") : terrain;
     }
 
     getPositionAt(x: number, y: number): RoomPosition | null {
@@ -2150,7 +2162,7 @@ export function createScreepsRealm(params: {
     ConstructionSite,
     Flag,
     Nuke,
-    PathFinder,
+    PathFinder: apiTracker ? apiTracker.wrap(PathFinder, "PathFinder") : PathFinder,
   };
   installConstants(globals);
 
@@ -2183,45 +2195,52 @@ export function createScreepsRealm(params: {
     intentCountThisTick = 0;
     intentCpuThisTick = 0;
 
+    const wrapObj = <T extends object>(o: T, label?: string): T =>
+      apiTracker ? apiTracker.wrap(o, label ?? o.constructor?.name ?? "RoomObject") : o;
+
     // 1. Wrap visible rooms
+    const rawRooms = new Map<string, Room>();
     const roomsObj: Record<string, Room> = {};
     for (const rn of currentVisibleRooms) {
       if (!world.rooms[rn]) continue;
-      const room = new Room(rn);
-      wrappedRooms.set(rn, room);
-      roomsObj[rn] = room;
+      const rawRoom = new Room(rn);
+      const roomProxy = wrapObj(rawRoom, "Room");
+      rawRooms.set(rn, rawRoom);
+      wrappedRooms.set(rn, roomProxy);
+      roomsObj[rn] = roomProxy;
     }
 
     // 2. Wrap structures via SpatialIndex (O(visible) instead of scanning entire world)
     const structuresObj: Record<string, Structure> = {};
     const spawnsObj: Record<string, StructureSpawn> = {};
-    for (const [rn, room] of wrappedRooms.entries()) {
+    for (const [rn, roomProxy] of wrappedRooms.entries()) {
+      const rawRoom = rawRooms.get(rn)!;
       const structs = tickIdx.structuresByRoom.get(rn);
       if (!structs) continue;
       // Controller first so extension capacity reads RCL cleanly
       for (let i = 0; i < structs.length; i++) {
         const s = structs[i];
         if (s.structureType !== "controller") continue;
-        const w = wrapStructure(s, room) as StructureController;
+        const w = wrapObj(wrapStructure(s, roomProxy)) as StructureController;
         wrappedObjects.set(s.id, w);
         structuresObj[s.id] = w;
-        room.controller = w;
+        rawRoom.controller = w;
       }
       for (let i = 0; i < structs.length; i++) {
         const s = structs[i];
         if (s.structureType === "controller") continue;
-        const w = wrapStructure(s, room);
+        const w = wrapObj(wrapStructure(s, roomProxy));
         wrappedObjects.set(s.id, w);
         if (s.ownerId === factionId) structuresObj[s.id] = w;
-        if (s.structureType === "storage") room.storage = w as StructureStorage;
-        if (s.structureType === "terminal") room.terminal = w as StructureTerminal;
+        if (s.structureType === "storage") rawRoom.storage = w as StructureStorage;
+        if (s.structureType === "terminal") rawRoom.terminal = w as StructureTerminal;
         if (s.structureType === "spawn" && s.ownerId === factionId) {
           spawnsObj[(w as StructureSpawn).name] = w as StructureSpawn;
         }
       }
-      const stats = getRoomEnergyStats(world, rn, room.controller?.my ? factionId : undefined);
-      room.energyAvailable = stats.energyAvailable;
-      room.energyCapacityAvailable = stats.energyCapacityAvailable;
+      const stats = getRoomEnergyStats(world, rn, rawRoom.controller?.my ? factionId : undefined);
+      rawRoom.energyAvailable = stats.energyAvailable;
+      rawRoom.energyCapacityAvailable = stats.energyCapacityAvailable;
     }
 
     // 3. Wrap creeps & powerCreeps
@@ -2229,7 +2248,7 @@ export function createScreepsRealm(params: {
     for (const c of Object.values(world.creeps)) {
       if (!currentVisibleRooms.has(c.pos.roomName) && c.ownerId !== factionId) continue;
       const room = wrappedRooms.get(c.pos.roomName);
-      const w = new Creep(c, room);
+      const w = wrapObj(new Creep(c, room), "Creep");
       wrappedObjects.set(c.id, w);
       if (c.ownerId === factionId) creepsObj[c.name] = w;
     }
@@ -2238,7 +2257,7 @@ export function createScreepsRealm(params: {
       const vis = pc.pos ? currentVisibleRooms.has(pc.pos.roomName) : pc.ownerId === factionId;
       if (!vis && pc.ownerId !== factionId) continue;
       const room = pc.pos ? wrappedRooms.get(pc.pos.roomName) : undefined;
-      const w = new PowerCreep(pc, room);
+      const w = wrapObj(new PowerCreep(pc, room), "PowerCreep");
       wrappedObjects.set(pc.id, w);
       if (pc.ownerId === factionId) powerCreepsObj[pc.name] = w;
     }
@@ -2246,45 +2265,45 @@ export function createScreepsRealm(params: {
     // 4. Wrap world objects in visible rooms
     for (const s of Object.values(world.sources)) {
       if (!currentVisibleRooms.has(s.pos.roomName)) continue;
-      wrappedObjects.set(s.id, new Source(s, wrappedRooms.get(s.pos.roomName)));
+      wrappedObjects.set(s.id, wrapObj(new Source(s, wrappedRooms.get(s.pos.roomName)), "Source"));
     }
     for (const m of Object.values(world.minerals)) {
       if (!currentVisibleRooms.has(m.pos.roomName)) continue;
-      wrappedObjects.set(m.id, new Mineral(m, wrappedRooms.get(m.pos.roomName)));
+      wrappedObjects.set(m.id, wrapObj(new Mineral(m, wrappedRooms.get(m.pos.roomName)), "Mineral"));
     }
     for (const d of Object.values(world.deposits)) {
       if (!currentVisibleRooms.has(d.pos.roomName)) continue;
-      wrappedObjects.set(d.id, new Deposit(d, wrappedRooms.get(d.pos.roomName)));
+      wrappedObjects.set(d.id, wrapObj(new Deposit(d, wrappedRooms.get(d.pos.roomName)), "Deposit"));
     }
     for (const r of Object.values(world.resources)) {
       if (!currentVisibleRooms.has(r.pos.roomName)) continue;
-      wrappedObjects.set(r.id, new Resource(r, wrappedRooms.get(r.pos.roomName)));
+      wrappedObjects.set(r.id, wrapObj(new Resource(r, wrappedRooms.get(r.pos.roomName)), "Resource"));
     }
     for (const t of Object.values(world.tombstones)) {
       if (!currentVisibleRooms.has(t.pos.roomName)) continue;
-      wrappedObjects.set(t.id, new Tombstone(t, wrappedRooms.get(t.pos.roomName)));
+      wrappedObjects.set(t.id, wrapObj(new Tombstone(t, wrappedRooms.get(t.pos.roomName)), "Tombstone"));
     }
     for (const ru of Object.values(world.ruins)) {
       if (!currentVisibleRooms.has(ru.pos.roomName)) continue;
-      wrappedObjects.set(ru.id, new Ruin(ru, wrappedRooms.get(ru.pos.roomName)));
+      wrappedObjects.set(ru.id, wrapObj(new Ruin(ru, wrappedRooms.get(ru.pos.roomName)), "Ruin"));
     }
     const sitesObj: Record<string, ConstructionSite> = {};
     for (const cs of Object.values(world.constructionSites)) {
       if (!currentVisibleRooms.has(cs.pos.roomName)) continue;
-      const w = new ConstructionSite(cs, wrappedRooms.get(cs.pos.roomName));
+      const w = wrapObj(new ConstructionSite(cs, wrappedRooms.get(cs.pos.roomName)), "ConstructionSite");
       wrappedObjects.set(cs.id, w);
       if (cs.ownerId === factionId) sitesObj[cs.id] = w;
     }
     const flagsObj: Record<string, Flag> = {};
     for (const f of Object.values(world.flags)) {
       if (f.ownerId !== factionId) continue;
-      const w = new Flag(f, wrappedRooms.get(f.pos.roomName));
+      const w = wrapObj(new Flag(f, wrappedRooms.get(f.pos.roomName)), "Flag");
       wrappedObjects.set(f.id, w);
       flagsObj[f.name] = w;
     }
     for (const n of Object.values(world.nukes)) {
       if (!currentVisibleRooms.has(n.pos.roomName)) continue;
-      wrappedObjects.set(n.id, new Nuke(n, wrappedRooms.get(n.pos.roomName)));
+      wrappedObjects.set(n.id, wrapObj(new Nuke(n, wrappedRooms.get(n.pos.roomName)), "Nuke"));
     }
 
     // 5. Game.market
@@ -2292,7 +2311,7 @@ export function createScreepsRealm(params: {
     for (const o of Object.values(world.marketOrders)) {
       if (o.ownerId === factionId) myOrders[o.id] = { ...o };
     }
-    const market = {
+    const market = wrapObj({
       credits: faction.credits,
       orders: myOrders,
       incomingTransactions: world.transactions.filter((t) => t.recipient?.username === faction.username),
@@ -2330,10 +2349,10 @@ export function createScreepsRealm(params: {
       getHistory() {
         return [];
       },
-    };
+    }, "Game.market");
 
     // 6. Game.map
-    const map = {
+    const map = wrapObj({
       describeExits(roomName: string) {
         if (describeExitsCache.has(roomName)) {
           const cached = describeExitsCache.get(roomName)!;
@@ -2397,7 +2416,8 @@ export function createScreepsRealm(params: {
       },
       getRoomLinearDistance,
       getRoomTerrain(roomName: string) {
-        return new RoomTerrain(roomName);
+        const terrain = new RoomTerrain(roomName);
+        return apiTracker ? apiTracker.wrap(terrain, "RoomTerrain") : terrain;
       },
       getRoomStatus(_roomName: string) {
         return { status: "normal", timestamp: null };
@@ -2408,9 +2428,9 @@ export function createScreepsRealm(params: {
       isRoomAvailable(_roomName: string) {
         return true;
       },
-    };
+    }, "Game.map");
 
-    const RawMemory = {
+    const RawMemory = wrapObj({
       segments: faction.segments,
       foreignSegment: null,
       interShardSegment: faction.interShardSegment,
@@ -2433,15 +2453,33 @@ export function createScreepsRealm(params: {
       setPublicSegments() {},
       setDefaultPublicSegment() {},
       setActiveForeignSegment() {},
-    };
+    }, "RawMemory");
 
-    const InterShardMemory = {
+    const InterShardMemory = wrapObj({
       getLocal: () => faction.interShardSegment,
       setLocal: (val: string) => { faction.interShardSegment = String(val); },
       getRemote: () => null,
-    };
+    }, "InterShardMemory");
 
-    currentGame = {
+    const cpu = wrapObj({
+      limit: faction.cpuLimit,
+      tickLimit: currentTickLimit,
+      bucket: faction.cpuBucket,
+      shardLimits: { simlab: faction.cpuLimit },
+      getUsed: () =>
+        currentCpuMode === "model"
+          ? modelCpuThisTick
+          : Math.max(0, currentGetNowMs() - currentTickStartMs) + intentCpuThisTick,
+      getHeapStatistics: () => ({
+        total_heap_size: process.memoryUsage().heapTotal,
+        used_heap_size: process.memoryUsage().heapUsed,
+        heap_size_limit: 512 * 1024 * 1024,
+      }),
+      generatePixel: () => (faction.cpuBucket >= 10000 ? ((faction.cpuBucket -= 10000), C.OK) : C.ERR_NOT_ENOUGH_RESOURCES),
+      halt: () => {},
+    }, "Game.cpu");
+
+    currentGame = wrapObj({
       time: world.time,
       rooms: roomsObj,
       creeps: creepsObj,
@@ -2456,30 +2494,14 @@ export function createScreepsRealm(params: {
       resources: {},
       map,
       market,
-      cpu: {
-        limit: faction.cpuLimit,
-        tickLimit: currentTickLimit,
-        bucket: faction.cpuBucket,
-        shardLimits: { simlab: faction.cpuLimit },
-        getUsed: () =>
-          currentCpuMode === "model"
-            ? modelCpuThisTick
-            : Math.max(0, currentGetNowMs() - currentTickStartMs) + intentCpuThisTick,
-        getHeapStatistics: () => ({
-          total_heap_size: process.memoryUsage().heapTotal,
-          used_heap_size: process.memoryUsage().heapUsed,
-          heap_size_limit: 512 * 1024 * 1024,
-        }),
-        generatePixel: () => (faction.cpuBucket >= 10000 ? ((faction.cpuBucket -= 10000), C.OK) : C.ERR_NOT_ENOUGH_RESOURCES),
-        halt: () => {},
-      },
+      cpu,
       getObjectById: (id: string) => wrappedObjects.get(id) ?? null,
       notify: (message: string, groupInterval?: number) => {
         if (faction.notifyCalls.length < 500) {
           faction.notifyCalls.push({ tick: world.time, message: String(message), groupInterval });
         }
       },
-    };
+    }, "Game");
 
     return {
       Game: currentGame,

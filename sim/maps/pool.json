@@ -1,0 +1,220 @@
+{
+  "maps": [
+    {
+      "id": "gen-open-01",
+      "source": "generated",
+      "seed": 101,
+      "centerRoom": "W2N2",
+      "tags": [
+        "open_ground",
+        "four_exits"
+      ],
+      "holdout": true
+    },
+    {
+      "id": "gen-open-02",
+      "source": "generated",
+      "seed": 102,
+      "centerRoom": "W2N2",
+      "tags": [
+        "open_ground",
+        "two_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-corridor-01",
+      "source": "generated",
+      "seed": 201,
+      "centerRoom": "W2N2",
+      "tags": [
+        "narrow_corridors",
+        "two_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-corridor-02",
+      "source": "generated",
+      "seed": 202,
+      "centerRoom": "W2N2",
+      "tags": [
+        "narrow_corridors",
+        "one_exit"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-one-exit-01",
+      "source": "generated",
+      "seed": 301,
+      "centerRoom": "W2N2",
+      "tags": [
+        "one_exit"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-one-exit-02",
+      "source": "generated",
+      "seed": 302,
+      "centerRoom": "W2N2",
+      "tags": [
+        "one_exit",
+        "sources_inside_walls"
+      ],
+      "holdout": true
+    },
+    {
+      "id": "gen-two-exits-01",
+      "source": "generated",
+      "seed": 401,
+      "centerRoom": "W2N2",
+      "tags": [
+        "two_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-two-exits-02",
+      "source": "generated",
+      "seed": 402,
+      "centerRoom": "W2N2",
+      "tags": [
+        "two_exits",
+        "heavy_swamp"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-three-exits-01",
+      "source": "generated",
+      "seed": 501,
+      "centerRoom": "W2N2",
+      "tags": [
+        "three_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-three-exits-02",
+      "source": "generated",
+      "seed": 502,
+      "centerRoom": "W2N2",
+      "tags": [
+        "three_exits",
+        "sources_far_out"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-four-exits-01",
+      "source": "generated",
+      "seed": 601,
+      "centerRoom": "W2N2",
+      "tags": [
+        "four_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-four-exits-02",
+      "source": "generated",
+      "seed": 602,
+      "centerRoom": "W2N2",
+      "tags": [
+        "four_exits",
+        "controller_near_exit"
+      ],
+      "holdout": true
+    },
+    {
+      "id": "gen-swamp-01",
+      "source": "generated",
+      "seed": 701,
+      "centerRoom": "W2N2",
+      "tags": [
+        "heavy_swamp",
+        "three_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-swamp-02",
+      "source": "generated",
+      "seed": 702,
+      "centerRoom": "W2N2",
+      "tags": [
+        "heavy_swamp",
+        "one_exit"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-src-wall-01",
+      "source": "generated",
+      "seed": 801,
+      "centerRoom": "W2N2",
+      "tags": [
+        "sources_inside_walls",
+        "two_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-src-far-01",
+      "source": "generated",
+      "seed": 901,
+      "centerRoom": "W2N2",
+      "tags": [
+        "sources_far_out",
+        "four_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-ctrl-exit-01",
+      "source": "generated",
+      "seed": 1001,
+      "centerRoom": "W2N2",
+      "tags": [
+        "controller_near_exit",
+        "two_exits"
+      ],
+      "holdout": true
+    },
+    {
+      "id": "gen-ctrl-exit-02",
+      "source": "generated",
+      "seed": 1002,
+      "centerRoom": "W2N2",
+      "tags": [
+        "controller_near_exit",
+        "three_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-cramped-01",
+      "source": "generated",
+      "seed": 1101,
+      "centerRoom": "W2N2",
+      "tags": [
+        "little_building_room",
+        "two_exits"
+      ],
+      "holdout": false
+    },
+    {
+      "id": "gen-cramped-02",
+      "source": "generated",
+      "seed": 1102,
+      "centerRoom": "W2N2",
+      "tags": [
+        "little_building_room",
+        "one_exit"
+      ],
+      "holdout": false
+    }
+  ]
+}

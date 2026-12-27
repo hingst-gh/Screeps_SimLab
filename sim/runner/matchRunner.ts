@@ -23,6 +23,14 @@ import {
   type RuleDiff,
 } from "../referee/converter.ts";
 import { loadRoomBlueprint } from "../maps/mapGenerator.ts";
+import { DEFAULT_MAP_POOL_PATH, loadMapPool, resolveMapFromPool, type LoadedMapPool } from "../maps/pool.ts";
+import { applyBaseStampAndOverlays, loadBaseStamp, loadRampartOverlay } from "../maps/baseStamp.ts";
+import {
+  applyDefenderSupply,
+  EventScheduler,
+  type AttackerSupplyCost,
+  type ConsoleEventResult,
+} from "./events.ts";
 import {
   DEFAULT_WATCHDOG_MS,
   FastRealmDriver,
@@ -104,6 +112,9 @@ export interface MatchResult {
   timeseries: Array<{ tick: number; metrics: Record<string, any> }>;
   snapshots: SavedSnapshot[];
   errors: string[];
+  attackerSupplyCost?: AttackerSupplyCost;
+  remoteEnergyDelivered?: number;
+  consoleResults?: ConsoleEventResult[];
 }
 
 export interface RunMatchOptions {
@@ -185,10 +196,46 @@ function cloneActiveRoomsForShadow(
   return { clone: c, preCreepsByRoom };
 }
 
+function normalizeGcl(
+  val: number | { level: number; progress?: number; progressTotal?: number },
+): { level: number; progress: number; progressTotal: number } {
+  if (typeof val === "number") {
+    const level = Math.max(1, Math.floor(val));
+    return { level, progress: 0, progressTotal: Math.floor(Math.pow(level, C.GCL_POW) * C.GCL_MULTIPLY) };
+  }
+  const level = Math.max(1, Math.floor(val.level));
+  return {
+    level,
+    progress: val.progress ?? 0,
+    progressTotal: val.progressTotal ?? Math.floor(Math.pow(level, C.GCL_POW) * C.GCL_MULTIPLY),
+  };
+}
+
+function normalizeGpl(
+  val: number | { level: number; progress?: number; progressTotal?: number },
+): { level: number; progress: number; progressTotal: number } {
+  if (typeof val === "number") {
+    const level = Math.max(0, Math.floor(val));
+    return {
+      level,
+      progress: 0,
+      progressTotal: Math.floor(Math.pow(Math.max(1, level), C.POWER_LEVEL_POW) * C.POWER_LEVEL_MULTIPLY),
+    };
+  }
+  const level = Math.max(0, Math.floor(val.level));
+  return {
+    level,
+    progress: val.progress ?? 0,
+    progressTotal:
+      val.progressTotal ?? Math.floor(Math.pow(Math.max(1, level), C.POWER_LEVEL_POW) * C.POWER_LEVEL_MULTIPLY),
+  };
+}
+
 export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): Promise<MatchResult> {
   const startWall = performance.now();
   const cjsCount = spec.factions.filter((f) => f.kind === "cjs").length;
-  const execMode = resolveExecutionMode(spec.executionMode, cjsCount);
+  const hasOpponent = spec.factions.some((f) => Boolean(f.isOpponent));
+  const execMode = resolveExecutionMode(spec.executionMode, cjsCount, hasOpponent);
   const engineMode: EngineMode = spec.engineMode ?? "fast";
   const cpuMode = spec.cpuMode ?? "model";
   const watchdogMs = spec.watchdogMs ?? DEFAULT_WATCHDOG_MS;
@@ -200,16 +247,121 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     enableDecay: spec.enableDecay ?? false,
   });
 
-  for (const bp of spec.rooms) {
-    loadRoomBlueprint(world, bp);
-  }
-
+  // Create factions first so room loading / base stamps can reference faction metadata cleanly.
+  const defenderFaction = spec.factions.find((f) => f.id === "blue") ?? spec.factions[0];
+  const defenderId = defenderFaction?.id ?? "blue";
+  const seededMemoryByFaction = new Map<string, Record<string, any>>();
   for (const f of spec.factions) {
     world.factions[f.id] = createFactionState(f.id, f.username, {
       allyIds: f.allyIds,
       cpuLimit: f.cpuLimit,
     });
-    if (f.cpuBucket !== undefined) world.factions[f.id].cpuBucket = f.cpuBucket;
+    const fac = world.factions[f.id];
+    if (f.cpuBucket !== undefined) fac.cpuBucket = f.cpuBucket;
+    if (f.gcl !== undefined) fac.gcl = normalizeGcl(f.gcl);
+    if (f.gpl !== undefined) fac.gpl = normalizeGpl(f.gpl);
+    if (f.initialSegments) {
+      for (const [segId, val] of Object.entries(f.initialSegments)) {
+        fac.segments[Number(segId)] = String(val);
+      }
+    }
+    if (f.initialMemory) {
+      seededMemoryByFaction.set(f.id, f.initialMemory);
+    }
+  }
+
+  let effectiveRoomName = spec.roomName;
+  const needsPool = Boolean(spec.base || spec.mapId || spec.factions.some((f) => f.basePath));
+  const pool: LoadedMapPool | null = needsPool
+    ? loadMapPool(spec.mapPoolPath ?? DEFAULT_MAP_POOL_PATH, spec.terrainDir)
+    : null;
+
+  if (spec.base && pool) {
+    const baseStamp = loadBaseStamp(spec.base);
+    const rampartPaths = spec.ramparts
+      ? Array.isArray(spec.ramparts)
+        ? spec.ramparts
+        : [spec.ramparts]
+      : [];
+    const overlays = rampartPaths.map((p) => loadRampartOverlay(p));
+    const applied = applyBaseStampAndOverlays(pool, baseStamp, defenderId, overlays);
+    for (const bp of applied.rooms) {
+      loadRoomBlueprint(world, bp);
+    }
+    if (!effectiveRoomName || spec.rooms.length === 0) {
+      effectiveRoomName = applied.centerRoom;
+    }
+    if (applied.memory && !seededMemoryByFaction.has(defenderId)) {
+      seededMemoryByFaction.set(defenderId, applied.memory);
+    }
+    if (applied.segments && world.factions[defenderId]) {
+      for (const [segId, val] of Object.entries(applied.segments)) {
+        const key = Number(segId);
+        if (!(key in world.factions[defenderId].segments)) {
+          world.factions[defenderId].segments[key] = String(val);
+        }
+      }
+    }
+    if (baseStamp.controllerProgress !== undefined) {
+      for (const s of Object.values(world.structures)) {
+        if (s.pos.roomName === applied.centerRoom && s.structureType === "controller" && s.ownerId === defenderId) {
+          s.progress = baseStamp.controllerProgress;
+        }
+      }
+    }
+  } else if (spec.mapId && spec.rooms.length === 0 && pool) {
+    const resolved = resolveMapFromPool(pool, spec.mapId);
+    for (const bp of resolved.rooms) {
+      loadRoomBlueprint(world, bp);
+    }
+    effectiveRoomName = resolved.centerRoom;
+  } else {
+    for (const bp of spec.rooms) {
+      loadRoomBlueprint(world, bp);
+    }
+  }
+
+  for (const f of spec.factions) {
+    if (!f.basePath || !pool) continue;
+    const fBase = loadBaseStamp(f.basePath);
+    const fOverlays = f.rampartsPath ? [loadRampartOverlay(f.rampartsPath)] : [];
+    const applied = applyBaseStampAndOverlays(pool, fBase, f.id, fOverlays);
+    const targetRoom = f.roomName ?? applied.centerRoom;
+    for (let i = 0; i < applied.rooms.length; i++) {
+      const bp = applied.rooms[i];
+      if (i === 0 && targetRoom !== bp.roomName) {
+        loadRoomBlueprint(world, { ...bp, roomName: targetRoom });
+      } else if (!world.rooms[bp.roomName]) {
+        loadRoomBlueprint(world, bp);
+      }
+    }
+    if (applied.memory && !seededMemoryByFaction.has(f.id)) {
+      seededMemoryByFaction.set(f.id, applied.memory);
+    }
+    if (applied.segments && world.factions[f.id]) {
+      for (const [segId, val] of Object.entries(applied.segments)) {
+        const key = Number(segId);
+        if (!(key in world.factions[f.id].segments)) {
+          world.factions[f.id].segments[key] = String(val);
+        }
+      }
+    }
+  }
+
+  const scheduler = new EventScheduler({
+    defaultRoomName: effectiveRoomName,
+    events: spec.events,
+  });
+
+  if (spec.supply) {
+    applyDefenderSupply(world, effectiveRoomName, defenderId, spec.supply);
+    scheduler.addIncomeFromSupply(defenderId, effectiveRoomName, spec.supply);
+  }
+  for (const f of spec.factions) {
+    if (!f.supply) continue;
+    const targetRoom = f.roomName ?? effectiveRoomName;
+    applyDefenderSupply(world, targetRoom, f.id, f.supply);
+    scheduler.addIncomeFromSupply(f.id, targetRoom, f.supply);
   }
 
   for (const cs of spec.creeps) {
@@ -230,47 +382,46 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   }
 
   const drivers: BotDriver[] = [];
+  const driversByFaction = new Map<string, BotDriver>();
   for (const f of spec.factions) {
+    const initMem = seededMemoryByFaction.get(f.id);
+    let drv: BotDriver;
     if (f.kind === "cjs") {
       if (!f.botPath) throw new Error(`Faction ${f.id} kind=cjs missing botPath`);
       if (execMode === "fast") {
-        drivers.push(
-          new FastRealmDriver({
-            factionId: f.id,
-            botPath: f.botPath,
-            world,
-            weights: f.weights,
-            initialMemory: f.initialMemory,
-            quiet: true,
-            cpuMode,
-            globalResetAtTicks: f.globalResetAtTicks,
-          }),
-        );
+        drv = new FastRealmDriver({
+          factionId: f.id,
+          botPath: f.botPath,
+          world,
+          weights: f.weights,
+          initialMemory: initMem,
+          quiet: true,
+          cpuMode,
+          globalResetAtTicks: f.globalResetAtTicks,
+        });
       } else {
-        drivers.push(
-          new VmSandboxDriver({
-            factionId: f.id,
-            botPath: f.botPath,
-            world,
-            weights: f.weights,
-            initialMemory: f.initialMemory,
-            quiet: true,
-            timeoutMs: watchdogMs,
-            cpuMode,
-            globalResetAtTicks: f.globalResetAtTicks,
-          }),
-        );
+        drv = new VmSandboxDriver({
+          factionId: f.id,
+          botPath: f.botPath,
+          world,
+          weights: f.weights,
+          initialMemory: initMem,
+          quiet: true,
+          timeoutMs: watchdogMs,
+          cpuMode,
+          globalResetAtTicks: f.globalResetAtTicks,
+        });
       }
     } else {
-      drivers.push(
-        new ScriptedActorDriver({
-          factionId: f.id,
-          behavior: f.behavior ?? "raider_pack",
-          world,
-          targetRoom: spec.roomName,
-        }),
-      );
+      drv = new ScriptedActorDriver({
+        factionId: f.id,
+        behavior: f.behavior ?? "raider_pack",
+        world,
+        targetRoom: effectiveRoomName,
+      });
     }
+    drivers.push(drv);
+    driversByFaction.set(f.id, drv);
   }
 
   const snapshots: SavedSnapshot[] = [];
@@ -303,7 +454,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const saveSnap = (label: string) => {
     if (!opts.snapshotsDir) return;
     if (!existsSync(opts.snapshotsDir)) mkdirSync(opts.snapshotsDir, { recursive: true });
-    const frame = extractCameraFrame(world, spec.roomName, {
+    const frame = extractCameraFrame(world, effectiveRoomName, {
       workerId,
       runIndex,
       totalRuns,
@@ -312,12 +463,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       maxTicks: spec.maxTicks,
       hasAlly: spec.hasAlly,
     });
-    const safeName = `${spec.suite}_${spec.roomName}_s${spec.seed}_t${world.time}_${label}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeName = `${spec.suite}_${effectiveRoomName}_s${spec.seed}_t${world.time}_${label}`.replace(/[^a-zA-Z0-9_-]/g, "_");
     const pngPath = resolve(join(opts.snapshotsDir, `${safeName}.png`));
     const svgPath = resolve(join(opts.snapshotsDir, `${safeName}.svg`));
     writeFileSync(pngPath, renderRoomPng(frame, 10));
     writeFileSync(svgPath, renderRoomSvg(frame, 10), "utf8");
-    snapshots.push({ tick: world.time, roomName: spec.roomName, label, pngPath, svgPath });
+    snapshots.push({ tick: world.time, roomName: effectiveRoomName, label, pngPath, svgPath });
   };
 
   const afterTickBookkeeping = (t: number): boolean => {
@@ -350,7 +501,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
     if (opts.onCameraFrame && (t % liveEvery === 0 || t === spec.maxTicks - 1)) {
       opts.onCameraFrame(
-        extractCameraFrame(world, spec.roomName, {
+        extractCameraFrame(world, effectiveRoomName, {
           workerId,
           runIndex,
           totalRuns,
@@ -395,7 +546,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
 
     if (spec.goal === "defense") {
-      if (redAlive === 0) {
+      if (redAlive === 0 && !scheduler.hasPendingWaves(world.time)) {
         winner = "blue";
         outcome = "held";
         terminationReason = "raiders_eliminated";
@@ -440,6 +591,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         maxTicks: spec.maxTicks,
         watchdogMs,
         mode: execMode,
+        beforeTick: () => {
+          const evErrors = scheduler.processTick(world, driversByFaction);
+          for (const e of evErrors) {
+            if (errors.length < 20) errors.push(e);
+          }
+        },
         stepTick: (t) => {
           const eStart = performance.now();
           resolveTick(world);
@@ -453,6 +610,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     } else {
       // Async path for --engine reference or --shadow N differential verification
       for (let t = 0; t < spec.maxTicks; t++) {
+        const evErrors = scheduler.processTick(world, driversByFaction);
+        for (const e of evErrors) {
+          if (errors.length < 20) errors.push(e);
+        }
         for (const drv of drivers) {
           const res = drv.runTick(world);
           if (res.error && errors.length < 20) errors.push(`t=${world.time} [${drv.factionId}]: ${res.error}`);
@@ -670,7 +831,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     scenarioName: spec.name,
     suite: spec.suite,
     variantLabel: spec.variantLabel,
-    roomName: spec.roomName,
+    roomName: effectiveRoomName,
     seed: spec.seed,
     executionMode: execMode,
     engineMode,
@@ -728,9 +889,16 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       ruleDiffsStoredCount: ruleDiffs.length,
       first10Errors: allBotErrors.slice(0, 10),
       first10Console: allBotLogs.slice(0, 10),
+      attackerSupplyCost: scheduler.attackerSupplyCost,
+      remoteEnergyDelivered: scheduler.remoteEnergyDelivered,
+      consoleResults: scheduler.consoleResults,
+      flagsPlaced: scheduler.flagsPlaced,
     }),
     timeseries,
     snapshots,
     errors,
+    attackerSupplyCost: scheduler.attackerSupplyCost,
+    remoteEnergyDelivered: scheduler.remoteEnergyDelivered,
+    consoleResults: scheduler.consoleResults,
   };
 }

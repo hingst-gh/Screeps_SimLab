@@ -15,9 +15,11 @@ import { createFactionState, createWorldState } from "./engine/worldState.ts";
 import { FastRealmDriver } from "./runtime/botDrivers.ts";
 import { resolveTick } from "./engine/tickResolver.ts";
 import { formatExclusionsNotice } from "./referee/exclusions.ts";
+import { runApiReport } from "./tools/apiReport.ts";
+import { ensureOpponentCached, fetchAllOpponents, listOpponents } from "./tools/opponents.ts";
 import type { CpuMode } from "./engine/apiFactory.ts";
 import type { ExecutionMode } from "./runtime/botDrivers.ts";
-import type { EngineMode, ScenarioSpec, SweepConfigFile } from "./scenarios/types.ts";
+import type { EngineMode, FactionControllerSpec, ScenarioSpec, SweepConfigFile } from "./scenarios/types.ts";
 
 interface ParsedArgs {
   positional: string[];
@@ -74,11 +76,16 @@ function printHelp(): void {
 Usage:
   npm run sim -- list-scenarios [--json]
   npm run sim -- run <suite-or-file> --bot <path> [--opponent <path> ...]
+                     [--seat name=path ...] [--base FILE] [--ramparts A,B,...]
+                     [--maps POOL_JSON] [--terrain-dir DIR] [--offline]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N]
                      [--live] [--port 4321] [--snapshot-every N] [--snapshots-dir PATH]
                      [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
+  npm run sim -- api-report --bot <path> [--ticks N] [--seed 42] [--room W2N2] [--rcl 4] [--mode vm|fast] [--json]
+  npm run sim -- opponents list [--manifest PATH] [--json]
+  npm run sim -- opponents fetch [<name> | --all] [--manifest PATH] [--cache-dir PATH] [--offline] [--json]
   npm run sim -- sweep <sweep.json> [--workers N] [--ticks N] [--mode auto|vm|fast] [--db PATH] [--json]
   npm run sim -- query [--experiment ID] [--suite NAME] [--top N] [--sort COL] [--sql SELECT...] [--db PATH] [--json]
   npm run sim -- compare <expA> <expB> [--db PATH] [--json]
@@ -164,6 +171,77 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "api-report") {
+    const botPath = strFlag(flags, "bot");
+    if (!botPath) throw new Error("api-report requires --bot <path>");
+    const ticks = numFlag(flags, "ticks") ?? 20;
+    const seed = numFlag(flags, "seed") ?? 42;
+    const roomName = strFlag(flags, "room") ?? "W2N2";
+    const rcl = numFlag(flags, "rcl") ?? 4;
+    const modeRaw = strFlag(flags, "mode") ?? "vm";
+    if (modeRaw !== "vm" && modeRaw !== "fast") {
+      throw new Error(`api-report --mode must be 'vm' or 'fast' (got '${modeRaw}')`);
+    }
+    const res = runApiReport({ botPath, ticks, seed, roomName, rcl, mode: modeRaw });
+    outputJsonOrTable(
+      asJson,
+      res,
+      `${res.table}\n\nTicks: ${res.ticksRun} | Seed: ${res.seed} | Entries: ${res.entries.length} | Bot errors: ${res.botErrors.length}`,
+    );
+    return;
+  }
+
+  if (cmd === "opponents") {
+    const sub = positional[1];
+    const manifestPath = strFlag(flags, "manifest");
+    const cacheDir = strFlag(flags, "cache-dir");
+    const offline = Boolean(flags.offline);
+    if (sub === "list") {
+      const list = listOpponents(manifestPath);
+      outputJsonOrTable(
+        asJson,
+        list,
+        list
+          .map(
+            (o) =>
+              `  ${o.name.padEnd(18)} ${o.commit.slice(0, 10)} [${o.licence}]${o.holdout ? " (holdout)" : ""} ${o.attacksOnItsOwn ? "auto-attack" : "prompted"}`,
+          )
+          .join("\n"),
+      );
+      return;
+    }
+    if (sub === "fetch") {
+      const fetchAll = Boolean(flags.all);
+      const name = positional[2];
+      const onLog = asJson ? () => {} : (msg: string) => process.stdout.write(`${msg}\n`);
+      if (fetchAll) {
+        const fetched = fetchAllOpponents({ manifestPath, cacheDir, offline, onLog });
+        outputJsonOrTable(
+          asJson,
+          fetched,
+          fetched
+            .map(
+              (r) =>
+                `  ${r.entry.name.padEnd(18)} ${r.fromCache ? "cache" : "fetch"} sha256=${r.sha256.slice(0, 12)} [${r.entry.licence}]`,
+            )
+            .join("\n"),
+        );
+        return;
+      }
+      if (!name) {
+        throw new Error("Usage: npm run sim -- opponents fetch [<name> | --all] [--offline] [--json]");
+      }
+      const res = ensureOpponentCached(name, { manifestPath, cacheDir, offline, onLog });
+      outputJsonOrTable(
+        asJson,
+        res,
+        `${res.entry.name}@${res.entry.commit} (${res.fromCache ? "cached" : "fetched"}) [${res.entry.licence}] sha256=${res.sha256} -> ${res.bundlePath}`,
+      );
+      return;
+    }
+    throw new Error("Usage: npm run sim -- opponents <list|fetch> [...]");
+  }
+
   if (cmd === "run") {
     const target = positional[1];
     if (!target) throw new Error("Missing suite or scenario file. Try: npm run sim -- list-scenarios");
@@ -188,13 +266,44 @@ async function main(): Promise<void> {
     const live = Boolean(flags.live);
     const port = numFlag(flags, "port") ?? 4321;
     const expName = strFlag(flags, "name") ?? `${target}_${new Date().toISOString().slice(11, 19)}`;
+    const baseFlag = strFlag(flags, "base");
+    const rampartsFlag = (multiFlags.ramparts ?? [])
+      .flatMap((v) => v.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const mapsFlag = strFlag(flags, "maps");
+    const terrainDirFlag = strFlag(flags, "terrain-dir");
+    const offlineFlag = Boolean(flags.offline);
+    const rawSeats = multiFlags.seat ?? [];
+    const parsedSeats: Array<{ id: string; botPath: string; isOpponent: boolean }> = [];
+    for (const s of rawSeats) {
+      const eq = s.indexOf("=");
+      if (eq <= 0 || eq === s.length - 1) {
+        throw new Error(`Invalid --seat value '${s}' (expected name=path or name=opponent:<name>)`);
+      }
+      const seatId = s.slice(0, eq).trim();
+      const seatTarget = s.slice(eq + 1).trim();
+      if (seatTarget.startsWith("opponent:")) {
+        if (mode === "fast") {
+          throw new Error("Opponent seats are refused in fast in-process mode; use --mode vm or --mode auto.");
+        }
+        const oppName = seatTarget.slice("opponent:".length).trim();
+        const cached = ensureOpponentCached(oppName, {
+          offline: offlineFlag,
+          onLog: asJson ? () => {} : undefined,
+        });
+        parsedSeats.push({ id: seatId, botPath: cached.bundlePath, isOpponent: true });
+      } else {
+        parsedSeats.push({ id: seatId, botPath: seatTarget, isOpponent: false });
+      }
+    }
 
     if (shadowEvery && shadowEvery > 0 && !asJson) {
       process.stdout.write(`[shadow=${shadowEvery}] ${formatExclusionsNotice()}\n`);
     }
 
-    const scenarios = await loadScenariosFromTarget(target, {
-      botPath,
+    const loadedScenarios = await loadScenariosFromTarget(target, {
+      botPath: botPath ?? parsedSeats[0]?.botPath,
       opponentPaths,
       mode,
       engineMode,
@@ -206,6 +315,40 @@ async function main(): Promise<void> {
       limit,
       weights,
       useScriptedBaseline,
+    });
+    const scenarios: ScenarioSpec[] = loadedScenarios.map((sc) => {
+      const next: ScenarioSpec = {
+        ...sc,
+        ...(baseFlag ? { base: baseFlag } : {}),
+        ...(rampartsFlag.length > 0 ? { ramparts: rampartsFlag } : {}),
+        ...(mapsFlag ? { mapPoolPath: mapsFlag } : {}),
+        ...(terrainDirFlag ? { terrainDir: terrainDirFlag } : {}),
+        ...(offlineFlag ? { offline: offlineFlag } : {}),
+      };
+      if (parsedSeats.length > 0) {
+        const factions: FactionControllerSpec[] = next.factions.map((f) => ({ ...f }));
+        for (const seat of parsedSeats) {
+          const idx = factions.findIndex((f) => f.id === seat.id);
+          if (idx >= 0) {
+            factions[idx] = {
+              ...factions[idx],
+              kind: "cjs",
+              botPath: seat.botPath,
+              isOpponent: seat.isOpponent,
+            };
+          } else {
+            factions.push({
+              id: seat.id,
+              username: seat.id,
+              kind: "cjs",
+              botPath: seat.botPath,
+              isOpponent: seat.isOpponent,
+            });
+          }
+        }
+        next.factions = factions;
+      }
+      return next;
     });
 
     const db = new SimDatabase(dbPath);

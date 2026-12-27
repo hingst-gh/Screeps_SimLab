@@ -527,3 +527,292 @@ export function exportRoomBlueprint(world: WorldState, roomName: string): RoomBl
       })),
   };
 }
+
+export const ROOM_SHAPE_TAGS = [
+  "open_ground",
+  "narrow_corridors",
+  "one_exit",
+  "two_exits",
+  "three_exits",
+  "four_exits",
+  "heavy_swamp",
+  "sources_inside_walls",
+  "sources_far_out",
+  "controller_near_exit",
+  "little_building_room",
+] as const;
+
+export type RoomShapeTag = (typeof ROOM_SHAPE_TAGS)[number];
+
+function carveCorridor(t: Uint8Array, x1: number, y1: number, x2: number, y2: number, width = 2): void {
+  let x = x1;
+  let y = y1;
+  while (x !== x2 || y !== y2) {
+    for (let dy = 0; dy < width; dy++) {
+      for (let dx = 0; dx < width; dx++) {
+        const nx = Math.min(48, Math.max(1, x + dx));
+        const ny = Math.min(48, Math.max(1, y + dy));
+        if ((t[ny * 50 + nx] & 1) !== 0) t[ny * 50 + nx] = 0;
+      }
+    }
+    if (x < x2) x++;
+    else if (x > x2) x--;
+    if (y < y2) y++;
+    else if (y > y2) y--;
+  }
+}
+
+function makeRoomBorderMask(openExits: { top: boolean; right: boolean; bottom: boolean; left: boolean }, t: Uint8Array): void {
+  for (let i = 0; i < 50; i++) {
+    const isCornerEdge = i < 12 || i > 37;
+    t[0 * 50 + i] = isCornerEdge || !openExits.top ? 1 : 0;
+    t[49 * 50 + i] = isCornerEdge || !openExits.bottom ? 1 : 0;
+    t[i * 50 + 0] = isCornerEdge || !openExits.left ? 1 : 0;
+    t[i * 50 + 49] = isCornerEdge || !openExits.right ? 1 : 0;
+  }
+}
+
+export function generateShapedRoom(
+  roomName: string,
+  seed: number,
+  tags: readonly RoomShapeTag[],
+): RoomBlueprint {
+  const rng = createPrng(seed);
+  const tagSet = new Set<RoomShapeTag>(tags);
+
+  let exitCount = 4;
+  if (tagSet.has("one_exit")) exitCount = 1;
+  else if (tagSet.has("two_exits")) exitCount = 2;
+  else if (tagSet.has("three_exits")) exitCount = 3;
+  else if (tagSet.has("four_exits")) exitCount = 4;
+
+  const sideOrder: Array<"top" | "right" | "bottom" | "left"> = ["top", "right", "bottom", "left"];
+  for (let i = sideOrder.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [sideOrder[i], sideOrder[j]] = [sideOrder[j], sideOrder[i]];
+  }
+  const openExits = { top: false, right: false, bottom: false, left: false };
+  for (let i = 0; i < exitCount; i++) openExits[sideOrder[i]] = true;
+
+  const t = new Uint8Array(2500);
+  if (tagSet.has("little_building_room") || tagSet.has("narrow_corridors")) {
+    t.fill(1);
+    for (let y = 17; y <= 32; y++) {
+      for (let x = 17; x <= 32; x++) {
+        t[y * 50 + x] = 0;
+      }
+    }
+    if (tagSet.has("little_building_room")) {
+      // Shrink buildable center even more and add rocky pillars
+      for (let y = 1; y <= 48; y++) {
+        for (let x = 1; x <= 48; x++) {
+          const distCenter = Math.max(Math.abs(x - 25), Math.abs(y - 25));
+          if (distCenter > 10) t[y * 50 + x] = 1;
+        }
+      }
+    }
+  } else {
+    const blobs = tagSet.has("open_ground") ? 3 : 12 + Math.floor(rng() * 8);
+    const swampProb = tagSet.has("heavy_swamp") ? 0.85 : 0.35;
+    for (let b = 0; b < blobs; b++) {
+      const cx = 5 + Math.floor(rng() * 40);
+      const cy = 5 + Math.floor(rng() * 40);
+      const isSwamp = rng() < swampProb;
+      const rx = tagSet.has("heavy_swamp") && isSwamp ? 4 + Math.floor(rng() * 5) : 2 + Math.floor(rng() * 4);
+      const ry = tagSet.has("heavy_swamp") && isSwamp ? 4 + Math.floor(rng() * 5) : 2 + Math.floor(rng() * 4);
+      for (let y = Math.max(2, cy - ry); y <= Math.min(47, cy + ry); y++) {
+        for (let x = Math.max(2, cx - rx); x <= Math.min(47, cx + rx); x++) {
+          if (tagSet.has("open_ground") && x >= 12 && x <= 37 && y >= 12 && y <= 37) continue;
+          if (!tagSet.has("heavy_swamp") && x >= 17 && x <= 33 && y >= 17 && y <= 33) continue;
+          const d = ((x - cx) * (x - cx)) / (rx * rx) + ((y - cy) * (y - cy)) / (ry * ry);
+          if (d <= 0.9 + rng() * 0.25) {
+            if (isSwamp) {
+              if ((t[y * 50 + x] & 1) === 0) t[y * 50 + x] = 2;
+            } else {
+              t[y * 50 + x] = 1;
+            }
+          }
+        }
+      }
+    }
+    if (tagSet.has("heavy_swamp")) {
+      for (let y = 2; y <= 47; y++) {
+        for (let x = 2; x <= 47; x++) {
+          if (t[y * 50 + x] === 0 && rng() < 0.45) t[y * 50 + x] = 2;
+        }
+      }
+    }
+  }
+
+  makeRoomBorderMask(openExits, t);
+  const corridorWidth = tagSet.has("narrow_corridors") ? 1 : 2;
+  if (openExits.top) carveCorridor(t, 25, 25, 25, 1, corridorWidth);
+  if (openExits.bottom) carveCorridor(t, 25, 25, 25, 48, corridorWidth);
+  if (openExits.left) carveCorridor(t, 25, 25, 1, 25, corridorWidth);
+  if (openExits.right) carveCorridor(t, 25, 25, 48, 25, corridorWidth);
+  // Keep inner exit apron walkable so border crossings always work
+  for (let i = 12; i <= 37; i++) {
+    if (openExits.top) t[1 * 50 + i] = t[1 * 50 + i] & 1 ? 0 : t[1 * 50 + i];
+    if (openExits.bottom) t[48 * 50 + i] = t[48 * 50 + i] & 1 ? 0 : t[48 * 50 + i];
+    if (openExits.left) t[i * 50 + 1] = t[i * 50 + 1] & 1 ? 0 : t[i * 50 + 1];
+    if (openExits.right) t[i * 50 + 48] = t[i * 50 + 48] & 1 ? 0 : t[i * 50 + 48];
+  }
+
+  let s1Pos = { x: 18, y: 18 };
+  let s2Pos = { x: 32, y: 32 };
+  if (tagSet.has("sources_inside_walls")) {
+    s1Pos = { x: 14, y: 14 };
+    s2Pos = { x: 36, y: 14 };
+    for (const sp of [s1Pos, s2Pos]) {
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          t[(sp.y + dy) * 50 + (sp.x + dx)] = Math.abs(dx) === 2 || Math.abs(dy) === 2 ? 1 : 0;
+        }
+      }
+      t[(sp.y + 2) * 50 + sp.x] = 0; // single entrance doorway
+      carveCorridor(t, sp.x, sp.y + 2, 25, 25, 1);
+    }
+  } else if (tagSet.has("sources_far_out")) {
+    s1Pos = findWalkableNear(t, 6, 6);
+    s2Pos = findWalkableNear(t, 43, 43);
+    carveCorridor(t, s1Pos.x, s1Pos.y, 25, 25, 1);
+    carveCorridor(t, s2Pos.x, s2Pos.y, 25, 25, 1);
+  } else {
+    s1Pos = findWalkableNear(t, 16, 16);
+    s2Pos = findWalkableNear(t, 34, 34);
+  }
+
+  let ctrlPos = findWalkableNear(t, 25, 22);
+  if (tagSet.has("controller_near_exit")) {
+    const firstOpen = sideOrder.find((s) => openExits[s]) ?? "top";
+    const target =
+      firstOpen === "top" ? { x: 25, y: 4 } :
+      firstOpen === "bottom" ? { x: 25, y: 45 } :
+      firstOpen === "left" ? { x: 4, y: 25 } :
+      { x: 45, y: 25 };
+    ctrlPos = findWalkableNear(t, target.x, target.y);
+    carveCorridor(t, ctrlPos.x, ctrlPos.y, 25, 25, 1);
+  }
+
+  const minPos = findWalkableNear(t, 40, 12);
+  return {
+    roomName,
+    roomType: classifyRoomType(roomName),
+    terrainEncoded: encodeTerrain(t),
+    sources: [
+      { x: s1Pos.x, y: s1Pos.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY },
+      { x: s2Pos.x, y: s2Pos.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY },
+    ],
+    minerals: [
+      {
+        x: minPos.x,
+        y: minPos.y,
+        mineralType: MINERALS[Math.floor(rng() * MINERALS.length)],
+        mineralAmount: C.MINERAL_DENSITY[C.DENSITY_MODERATE] ?? 35000,
+        density: C.DENSITY_MODERATE,
+      },
+    ],
+    structures: [
+      {
+        structureType: "controller",
+        x: ctrlPos.x,
+        y: ctrlPos.y,
+        level: 0,
+      },
+    ],
+  };
+}
+
+export function generate3x3FromCenterBlueprint(
+  centerBp: RoomBlueprint,
+  seed: number,
+): RoomBlueprint[] {
+  const ct = decodeTerrain(centerBp.terrainEncoded);
+  const dirs: Array<{ dx: number; dy: number; dir?: number }> = [
+    { dx: 0, dy: -1, dir: 1 },
+    { dx: 1, dy: 0, dir: 3 },
+    { dx: 0, dy: 1, dir: 5 },
+    { dx: -1, dy: 0, dir: 7 },
+    { dx: 1, dy: -1 },
+    { dx: 1, dy: 1 },
+    { dx: -1, dy: 1 },
+    { dx: -1, dy: -1 },
+  ];
+
+  // Build lookup of neighbor room names via directional steps from centerBp.roomName
+  const nName = getAdjacentRoomName(centerBp.roomName, 1)!;
+  const eName = getAdjacentRoomName(centerBp.roomName, 3)!;
+  const sName = getAdjacentRoomName(centerBp.roomName, 5)!;
+  const wName = getAdjacentRoomName(centerBp.roomName, 7)!;
+  const nameGrid = new Map<string, string>([
+    ["0,0", centerBp.roomName],
+    ["0,-1", nName],
+    ["1,0", eName],
+    ["0,1", sName],
+    ["-1,0", wName],
+    ["1,-1", getAdjacentRoomName(nName, 3)!],
+    ["1,1", getAdjacentRoomName(sName, 3)!],
+    ["-1,1", getAdjacentRoomName(sName, 7)!],
+    ["-1,-1", getAdjacentRoomName(nName, 7)!],
+  ]);
+
+  const terrains = new Map<string, Uint8Array>();
+  terrains.set("0,0", ct);
+  const result: RoomBlueprint[] = [centerBp];
+
+  for (let i = 0; i < dirs.length; i++) {
+    const { dx, dy } = dirs[i];
+    const rn = nameGrid.get(`${dx},${dy}`)!;
+    const rng = createPrng((seed + (i + 1) * 7919) >>> 0);
+    const t = new Uint8Array(2500);
+
+    // Align borders strictly with any already-generated adjacent room
+    const topNb = terrains.get(`${dx},${dy - 1}`);
+    const rightNb = terrains.get(`${dx + 1},${dy}`);
+    const bottomNb = terrains.get(`${dx},${dy + 1}`);
+    const leftNb = terrains.get(`${dx - 1},${dy}`);
+
+    for (let k = 0; k < 50; k++) {
+      const isEdge = k < 12 || k > 37;
+      t[0 * 50 + k] = topNb ? (topNb[49 * 50 + k] & 1) : (isEdge ? 1 : 0);
+      t[49 * 50 + k] = bottomNb ? (bottomNb[0 * 50 + k] & 1) : (isEdge ? 1 : 0);
+      t[k * 50 + 0] = leftNb ? (leftNb[k * 50 + 49] & 1) : (isEdge ? 1 : 0);
+      t[k * 50 + 49] = rightNb ? (rightNb[k * 50 + 0] & 1) : (isEdge ? 1 : 0);
+    }
+
+    // Keep staging aprons open and add light natural rock cover away from center
+    for (let y = 2; y <= 47; y++) {
+      for (let x = 2; x <= 47; x++) {
+        if (x >= 15 && x <= 34 && y >= 15 && y <= 34) continue;
+        if (x <= 3 || x >= 46 || y <= 3 || y >= 46) continue;
+        if (rng() < 0.04) t[y * 50 + x] = 2;
+      }
+    }
+    terrains.set(`${dx},${dy}`, t);
+
+    const s1 = findWalkableNear(t, 16, 16);
+    const s2 = findWalkableNear(t, 34, 34);
+    const ctrl = findWalkableNear(t, 25, 25);
+    const min = findWalkableNear(t, 40, 10);
+    result.push({
+      roomName: rn,
+      roomType: classifyRoomType(rn),
+      terrainEncoded: encodeTerrain(t),
+      sources: [
+        { x: s1.x, y: s1.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY },
+        { x: s2.x, y: s2.y, energyCapacity: C.SOURCE_ENERGY_CAPACITY },
+      ],
+      minerals: [
+        {
+          x: min.x,
+          y: min.y,
+          mineralType: MINERALS[Math.floor(rng() * MINERALS.length)],
+          mineralAmount: C.MINERAL_DENSITY[C.DENSITY_MODERATE] ?? 35000,
+          density: C.DENSITY_MODERATE,
+        },
+      ],
+      structures: [{ structureType: "controller", x: ctrl.x, y: ctrl.y, level: 0 }],
+    });
+  }
+  return result;
+}

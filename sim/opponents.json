@@ -1,0 +1,76 @@
+{
+  "opponents": [
+    {
+      "name": "TooAngel",
+      "url": "https://github.com/TooAngel/screeps.git",
+      "commit": "dc97bf4abcd314ceb993eefc5f1c191de37d765e",
+      "licence": "AGPL-3.0",
+      "bundlePath": "src",
+      "buildSteps": [],
+      "needsInstallScripts": false,
+      "attacksOnItsOwn": true,
+      "howToAttack": "Attacks unprompted from RCL 6 (config.autoAttack, max once per 2000 ticks per player).",
+      "holdout": true
+    },
+    {
+      "name": "Overmind",
+      "url": "https://github.com/bencbartlett/Overmind.git",
+      "commit": "5eca49a0d988a1f810a11b9c73d4d8961efca889",
+      "licence": "MIT",
+      "bundlePath": "dist/main.js",
+      "buildSteps": ["npm ci --ignore-scripts", "npm run build"],
+      "needsInstallScripts": false,
+      "attacksOnItsOwn": false,
+      "howToAttack": "Flags: red/red swarm, red/cyan pair, red/purple controller attack.",
+      "holdout": false
+    },
+    {
+      "name": "TheInternational",
+      "url": "https://github.com/The-International-Screeps-Bot/The-International-Open-Source.git",
+      "commit": "7e5106eebffb9627cf08cf893b6846012d970b90",
+      "licence": "MIT / GPL-3.0",
+      "bundlePath": "dist/main.js",
+      "buildSteps": ["npm ci --ignore-scripts", "npm run build"],
+      "needsInstallScripts": false,
+      "attacksOnItsOwn": false,
+      "howToAttack": "Enable autoAttack in settings, then queue combat requests (duo, quad).",
+      "holdout": false
+    },
+    {
+      "name": "hivemind",
+      "url": "https://github.com/Mirroar/hivemind.git",
+      "commit": "dcad7a76de39a40e41fbbbe030ea7520d544ce19",
+      "licence": "MIT",
+      "bundlePath": "dist/main.js",
+      "buildSteps": ["npm ci --ignore-scripts", "npm run build"],
+      "needsInstallScripts": false,
+      "attacksOnItsOwn": false,
+      "howToAttack": "Console commands creating Squad objects and calling setTarget.",
+      "holdout": true
+    },
+    {
+      "name": "kasamibot",
+      "url": "https://github.com/Kasami/kasamibot.git",
+      "commit": "c1dd61799f682dc118f4b58ae19a21878052d456",
+      "licence": "CC BY 3.0",
+      "bundlePath": "dist/main.js",
+      "buildSteps": [],
+      "needsInstallScripts": false,
+      "attacksOnItsOwn": true,
+      "howToAttack": "Harasses and drains on its own unless set to manual; console: orderDrainer, addDrainOperation.",
+      "holdout": false
+    },
+    {
+      "name": "screeps-quorum",
+      "url": "https://github.com/ScreepsQuorum/screeps-quorum.git",
+      "commit": "f6868c56ef4ba77029b506aea840cc3bf9c31415",
+      "licence": "MIT",
+      "bundlePath": "dist/main.js",
+      "buildSteps": ["npm ci --ignore-scripts", "npx gulp build"],
+      "needsInstallScripts": false,
+      "attacksOnItsOwn": false,
+      "howToAttack": "Defends only (useful as a defender target to attack).",
+      "holdout": false
+    }
+  ]
+}

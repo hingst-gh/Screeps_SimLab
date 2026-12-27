@@ -8,7 +8,7 @@ import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve, dirname, join, relative, isAbsolute } from "node:path";
 import { createRequire } from "node:module";
 import vm from "node:vm";
-import { createScreepsRealm, MEMORY_BYTE_LIMIT, type CpuMode, type ScreepsRealm } from "../engine/apiFactory.ts";
+import { createScreepsRealm, MEMORY_BYTE_LIMIT, type ApiTrackerLike, type CpuMode, type ScreepsRealm } from "../engine/apiFactory.ts";
 import { computeFactionVision } from "../engine/tickResolver.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { posRange } from "../engine/coords.ts";
@@ -43,9 +43,15 @@ export function resolveBotEntry(botPath: string): { entryFile: string; botDir: s
 export function resolveExecutionMode(
   requested: ExecutionMode,
   cjsBotCount: number,
+  hasOpponent = false,
 ): ResolvedExecutionMode {
+  if (requested === "fast" && hasOpponent) {
+    throw new Error(
+      "Opponent seats are refused in fast in-process mode; use --mode vm or --mode auto.",
+    );
+  }
   if (requested === "auto") {
-    return cjsBotCount <= 1 ? "fast" : "vm";
+    return cjsBotCount <= 1 && !hasOpponent ? "fast" : "vm";
   }
   if (requested === "fast" && cjsBotCount >= 2) {
     throw new Error(
@@ -70,6 +76,7 @@ export interface BotDriver {
   readonly factionId: string;
   readonly kind: "fast" | "vm" | "scripted";
   runTick(world: WorldState): TickRunResult;
+  evalConsole?(code: string, world: WorldState): { ok: boolean; value?: any; error?: string };
   resetGlobal?(world: WorldState): void;
   flushMemory?(world?: WorldState): string;
   inspectGlobal?(expr: string): any;
@@ -253,6 +260,7 @@ export function runTicksWithWatchdog(opts: {
   maxTicks: number;
   watchdogMs: number;
   mode: ResolvedExecutionMode;
+  beforeTick?: (tickIndex: number) => void;
   stepTick: (tickIndex: number) => boolean; // returns true to stop early
   batchSize?: number;
 }): { timedOut: boolean; errors: string[] } {
@@ -270,6 +278,7 @@ export function runTicksWithWatchdog(opts: {
     const targetEnd = Math.min(opts.maxTicks, tickIndex + batchSize);
     const runBatchFn = () => {
       while (tickIndex < targetEnd) {
+        if (opts.beforeTick) opts.beforeTick(tickIndex);
         for (let di = 0; di < opts.drivers.length; di++) {
           const drv = opts.drivers[di];
           activeFactionId = drv.factionId;
@@ -344,6 +353,7 @@ export class FastRealmDriver implements BotDriver {
   private memoryDirty = false;
   private bundleEvaluated = false;
   private pendingReset = false;
+  private lastResetTick = -1;
 
   constructor(opts: {
     factionId: string;
@@ -354,6 +364,7 @@ export class FastRealmDriver implements BotDriver {
     quiet?: boolean;
     cpuMode?: CpuMode;
     globalResetAtTicks?: number[];
+    apiTracker?: ApiTrackerLike;
   }) {
     this.factionId = opts.factionId;
     this.worldRef = opts.world;
@@ -383,6 +394,7 @@ export class FastRealmDriver implements BotDriver {
       emitIntent: (i) => {
         this.worldRef.intents.push({ ...i, seq: this.worldRef.intentSeq++ });
       },
+      apiTracker: opts.apiTracker,
     });
   }
 
@@ -484,10 +496,13 @@ export class FastRealmDriver implements BotDriver {
 
   runTick(world: WorldState): TickRunResult {
     this.worldRef = world;
-    const forceReset = this.globalResetTicks.has(world.time);
+    const forceReset = this.globalResetTicks.has(world.time) && this.lastResetTick !== world.time;
     const shouldEval = !this.bundleEvaluated || this.pendingReset || forceReset;
     if (forceReset && this.bundleEvaluated) {
       this.flushMemory(world);
+    }
+    if (forceReset) {
+      this.lastResetTick = world.time;
     }
     if (shouldEval) {
       this.installRealmGlobals();
@@ -570,6 +585,84 @@ export class FastRealmDriver implements BotDriver {
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
   }
 
+  evalConsole(code: string, world: WorldState): { ok: boolean; value?: any; error?: string } {
+    this.worldRef = world;
+    const forceReset = this.globalResetTicks.has(world.time) && this.lastResetTick !== world.time;
+    const shouldEval = !this.bundleEvaluated || this.pendingReset || forceReset;
+    if (forceReset && this.bundleEvaluated) {
+      this.flushMemory(world);
+    }
+    if (forceReset) {
+      this.lastResetTick = world.time;
+    }
+    if (shouldEval || this.savedGlobals.size === 0) {
+      this.installRealmGlobals();
+    }
+    const faction = world.factions[this.factionId];
+    const g = globalThis as Record<string, any>;
+    const visibleRooms = computeFactionVision(world, this.factionId);
+    const rawMem = faction.rawMemory ?? "";
+    if (!this.memoryDirty && this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
+      this.cachedMemory = null;
+    }
+    const ctx = this.realm.buildTickContext({
+      cachedMemory: this.cachedMemory,
+      rawMemoryBytes: this.memoryDirty ? faction.ledger.memoryBytesLast : rawMem.length,
+      onRawMemoryGet: () => this.flushMemory(world),
+      visibleRooms,
+      tickStartMs: performance.now(),
+      getNowMs: () => performance.now(),
+      cpuMode: this.cpuMode,
+    });
+    let overrideMem: Record<string, any> | undefined;
+    g.Game = ctx.Game;
+    g.RawMemory = ctx.RawMemory;
+    g.InterShardMemory = ctx.InterShardMemory;
+    Object.defineProperty(g, "Memory", {
+      configurable: true,
+      get: () => {
+        if (overrideMem !== undefined) return overrideMem;
+        const m = ctx.getMemory();
+        if (this.weights) mergeWeightsOverride(m, this.weights);
+        Object.defineProperty(g, "Memory", { configurable: true, writable: true, enumerable: true, value: m });
+        return m;
+      },
+      set: (val: any) => {
+        overrideMem = val;
+        Object.defineProperty(g, "Memory", { configurable: true, writable: true, enumerable: true, value: val });
+      },
+    });
+    const prevRandom = Math.random;
+    Math.random = this.seededRandom;
+    let res: { ok: boolean; value?: any; error?: string };
+    try {
+      if (shouldEval) {
+        this.pendingReset = false;
+        this.evaluateBundle();
+        this.bundleEvaluated = true;
+      }
+      const value = (0, eval)(code);
+      res = { ok: true, value };
+    } catch (e: any) {
+      res = { ok: false, error: e?.stack || e?.message || String(e) };
+    } finally {
+      Math.random = prevRandom;
+    }
+    const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
+    if (faction.rawMemorySetThisTick) {
+      this.cachedMemory = null;
+      this.cachedMemoryRaw = "";
+      this.memoryDirty = false;
+      faction.rawMemorySetThisTick = false;
+      faction.ledger.memoryBytesLast = faction.rawMemory.length;
+    } else if (memAccessed) {
+      const finalMemObj = overrideMem !== undefined ? overrideMem : ctx.getMemory();
+      this.cachedMemory = finalMemObj;
+      this.memoryDirty = true;
+    }
+    return res;
+  }
+
   inspectGlobal(expr: string): any {
     const fn = new Function(`return (${expr});`);
     return fn();
@@ -612,6 +705,7 @@ export class VmSandboxDriver implements BotDriver {
   private memoryDirty = false;
   private bundleEvaluated = false;
   private pendingReset = false;
+  private lastResetTick = -1;
 
   constructor(opts: {
     factionId: string;
@@ -623,6 +717,7 @@ export class VmSandboxDriver implements BotDriver {
     timeoutMs?: number;
     cpuMode?: CpuMode;
     globalResetAtTicks?: number[];
+    apiTracker?: ApiTrackerLike;
   }) {
     this.factionId = opts.factionId;
     this.worldRef = opts.world;
@@ -653,6 +748,7 @@ export class VmSandboxDriver implements BotDriver {
       emitIntent: (i) => {
         this.worldRef.intents.push({ ...i, seq: this.worldRef.intentSeq++ });
       },
+      apiTracker: opts.apiTracker,
     });
   }
 
@@ -749,10 +845,13 @@ export class VmSandboxDriver implements BotDriver {
 
   runTick(world: WorldState): TickRunResult {
     this.worldRef = world;
-    const forceReset = this.globalResetTicks.has(world.time);
+    const forceReset = this.globalResetTicks.has(world.time) && this.lastResetTick !== world.time;
     const shouldEval = !this.bundleEvaluated || this.pendingReset || forceReset || !this.sandbox || !this.sandboxObj;
     if (forceReset && this.bundleEvaluated) {
       this.flushMemory(world);
+    }
+    if (forceReset) {
+      this.lastResetTick = world.time;
     }
     if (shouldEval) {
       this.initSandbox();
@@ -830,6 +929,81 @@ export class VmSandboxDriver implements BotDriver {
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
     const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
+  }
+
+  evalConsole(code: string, world: WorldState): { ok: boolean; value?: any; error?: string } {
+    this.worldRef = world;
+    const forceReset = this.globalResetTicks.has(world.time) && this.lastResetTick !== world.time;
+    const shouldEval = !this.bundleEvaluated || this.pendingReset || forceReset || !this.sandbox || !this.sandboxObj;
+    if (forceReset && this.bundleEvaluated) {
+      this.flushMemory(world);
+    }
+    if (forceReset) {
+      this.lastResetTick = world.time;
+    }
+    if (shouldEval) {
+      this.initSandbox();
+    }
+    const sandbox = this.sandbox!;
+    const sandboxObj = this.sandboxObj!;
+    const faction = world.factions[this.factionId];
+    const visibleRooms = computeFactionVision(world, this.factionId);
+    const rawMem = faction.rawMemory ?? "";
+    if (!this.memoryDirty && this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
+      this.cachedMemory = null;
+    }
+    const ctx = this.realm.buildTickContext({
+      cachedMemory: this.cachedMemory,
+      rawMemoryBytes: this.memoryDirty ? faction.ledger.memoryBytesLast : rawMem.length,
+      onRawMemoryGet: () => this.flushMemory(world),
+      visibleRooms,
+      tickStartMs: performance.now(),
+      getNowMs: () => performance.now(),
+      cpuMode: this.cpuMode,
+    });
+    let overrideMem: Record<string, any> | undefined;
+    sandboxObj.Game = ctx.Game;
+    sandboxObj.RawMemory = ctx.RawMemory;
+    sandboxObj.InterShardMemory = ctx.InterShardMemory;
+    Object.defineProperty(sandboxObj, "Memory", {
+      configurable: true,
+      get: () => {
+        if (overrideMem !== undefined) return overrideMem;
+        const m = ctx.getMemory();
+        if (this.weights) mergeWeightsOverride(m, this.weights);
+        Object.defineProperty(sandboxObj, "Memory", { configurable: true, writable: true, enumerable: true, value: m });
+        return m;
+      },
+      set: (val: any) => {
+        overrideMem = val;
+        Object.defineProperty(sandboxObj, "Memory", { configurable: true, writable: true, enumerable: true, value: val });
+      },
+    });
+    let res: { ok: boolean; value?: any; error?: string };
+    try {
+      if (shouldEval) {
+        this.pendingReset = false;
+        this.evaluateBundle();
+        this.bundleEvaluated = true;
+      }
+      const value = vm.runInContext(code, sandbox, { filename: `${this.factionId}:console`, timeout: this.timeoutMs });
+      res = { ok: true, value };
+    } catch (e: any) {
+      res = { ok: false, error: e?.stack || e?.message || String(e) };
+    }
+    const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
+    if (faction.rawMemorySetThisTick) {
+      this.cachedMemory = null;
+      this.cachedMemoryRaw = "";
+      this.memoryDirty = false;
+      faction.rawMemorySetThisTick = false;
+      faction.ledger.memoryBytesLast = faction.rawMemory.length;
+    } else if (memAccessed) {
+      const finalMemObj = overrideMem !== undefined ? overrideMem : ctx.getMemory();
+      this.cachedMemory = finalMemObj;
+      this.memoryDirty = true;
+    }
+    return res;
   }
 
   inspectGlobal(expr: string): any {

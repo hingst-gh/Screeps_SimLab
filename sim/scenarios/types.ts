@@ -15,6 +15,51 @@ export interface CreepSpawnSpec {
   roleHint?: string;
 }
 
+export interface DefenderSupplySpec {
+  storage?: Record<string, number>;
+  terminal?: Record<string, number>;
+  labs?: Record<string, number> | Array<Record<string, number>>;
+  income?:
+    | { kind: "closed" }
+    | {
+        kind: "remote";
+        amount: number;
+        interval: number;
+        roomName?: string;
+        target?: "storage" | "terminal";
+      };
+}
+
+export interface WaveCreepSpec {
+  name?: string;
+  body: string[];
+  boosts?: Record<string, string>;
+  x?: number;
+  y?: number;
+  roleHint?: string;
+}
+
+export type ScriptedEvent =
+  | { tick: number; kind: "cut_remote_income"; roomName?: string; seat?: string }
+  | {
+      tick: number;
+      kind: "spawn_wave";
+      ownerId?: string;
+      seat?: string;
+      roomName?: string;
+      edge?: "top" | "right" | "bottom" | "left";
+      positions?: Array<{ x: number; y: number }>;
+      travelDistance?: number;
+      creeps: WaveCreepSpec[];
+    }
+  | { tick: number; kind?: "console"; seat: string; console: string }
+  | {
+      tick: number;
+      kind?: "flag";
+      seat: string;
+      flag: { name: string; room: string; x: number; y: number; color: number; secondaryColor?: number };
+    };
+
 export interface FactionControllerSpec {
   id: string;
   username: string;
@@ -27,6 +72,15 @@ export interface FactionControllerSpec {
   cpuLimit?: number;
   cpuBucket?: number;
   globalResetAtTicks?: number[];
+  roomName?: string;
+  rcl?: number;
+  basePath?: string;
+  rampartsPath?: string;
+  supply?: DefenderSupplySpec;
+  gcl?: number | { level: number; progress?: number; progressTotal?: number };
+  gpl?: number | { level: number; progress?: number; progressTotal?: number };
+  initialSegments?: Record<number | string, string>;
+  isOpponent?: boolean;
 }
 
 export type ScenarioGoal =
@@ -58,6 +112,14 @@ export interface ScenarioSpec {
   factions: FactionControllerSpec[];
   creeps: CreepSpawnSpec[];
   hasAlly?: boolean;
+  base?: string;
+  ramparts?: string | string[];
+  mapId?: string;
+  mapPoolPath?: string;
+  terrainDir?: string;
+  events?: ScriptedEvent[];
+  supply?: DefenderSupplySpec;
+  offline?: boolean;
 }
 
 export interface SweepConfigFile {
