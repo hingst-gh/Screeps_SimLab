@@ -123,6 +123,11 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
       map_id: r.mapId ?? r.loadedStamp?.mapId ?? null,
       shape_tags_json: JSON.stringify(r.shapeTags ?? []),
       is_holdout: r.isHoldout ? 1 : 0,
+      safe_mode_ticks: r.safeModeTicks ?? 0,
+      first_rampart_lost_tick: r.firstRampartLostTick ?? null,
+      entry_x: r.entryX ?? null,
+      entry_y: r.entryY ?? null,
+      entry_reason: r.entryReason ?? null,
     });
     opts.db.insertTimeseriesBatch(runId, r.timeseries);
     if (r.ruleDiffs.length > 0) {

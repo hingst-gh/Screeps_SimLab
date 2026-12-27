@@ -1,15 +1,29 @@
 // sim/runner/siegeMatrix.ts — Configurable siege-matrix runner with profiles, date rotation,
-// holdout split, mirroring/seat swap, calibration ETA, resume, SQLite merge, and summary tables.
+// sustained reinforcements, safeMode control, weak-point targeting, calibration rows,
+// identical-overlay diagnostics, holdout split, mirroring/seat swap, resume, merge, and summary tables.
 
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import { SimDatabase, mergeDatabases } from "../db/database.ts";
 import { loadBaseStamp, loadRampartOverlay, applyBaseStampAndOverlays } from "../maps/baseStamp.ts";
-import { mirrorRoomBlueprint } from "../maps/mapGenerator.ts";
+import {
+  encodeTerrain,
+  generate3x3FromCenterBlueprint,
+  mirrorRoomBlueprint,
+  type RoomBlueprint,
+} from "../maps/mapGenerator.ts";
 import { DEFAULT_MAP_POOL_PATH, loadMapPool, resolveMapFromPool, type MapPoolEntry } from "../maps/pool.ts";
-import { buildAttackPlan, isAttackPlanName, type AttackPlanName, type BoostTier } from "../scenarios/attackPlans.ts";
-import type { DefenderSupplySpec, FactionControllerSpec, ScenarioSpec } from "../scenarios/types.ts";
+import {
+  buildAttackPlan,
+  formatWavesSpec,
+  isAttackPlanName,
+  parseWavesSpec,
+  type AttackPlanName,
+  type BoostTier,
+} from "../scenarios/attackPlans.ts";
+import { analyzeWeakPoints, compareOverlayGeometry, pickNukeTarget } from "../scenarios/weakPoint.ts";
+import type { DefenderSupplySpec, FactionControllerSpec, ScenarioSpec, WavesSpec } from "../scenarios/types.ts";
 import { ensureOpponentCached } from "../tools/opponents.ts";
 import { assertOpponentContainment } from "../runtime/containment.ts";
 import { runMatch } from "./matchRunner.ts";
@@ -27,6 +41,8 @@ export interface SiegeProfileConfig {
   ticks: number;
   boostTier?: BoostTier;
   size?: number;
+  waves?: string | number;
+  safeModes?: number;
   includeHoldout: boolean;
   rotateByDate: boolean;
   workers: number | "all";
@@ -40,6 +56,9 @@ export interface SiegeMatrixOptions {
   attacks?: string[];
   boostTier?: BoostTier;
   size?: number;
+  waves?: WavesSpec | string | number;
+  safeModes?: number;
+  noCalibrationRow?: boolean;
   poolPath?: string;
   mapPoolPath?: string;
   terrainDir?: string;
@@ -82,6 +101,7 @@ export interface MatrixRow {
   winner: string;
   outcome: string;
   breachTick: number | null;
+  firstRampartLostTick: number | null;
   coreLostTick: number | null;
   lowestRampartHits: number | null;
   blueTowerEnergy: number;
@@ -89,10 +109,15 @@ export interface MatrixRow {
   spawnEnergySpent: number;
   blueStructuresLost: number;
   safeModesUsed: number;
+  safeModeTicks: number;
+  wavesSpawned: number;
   attackerLosses: number;
   attackerEnergyCost: number;
   defenderCpuAvg: number;
   defenderCpuMax: number;
+  entryX: number | null;
+  entryY: number | null;
+  entryReason: string | null;
   netEfficiencyScore: number;
   ticksRun: number;
   botErrorsCount: number;
@@ -105,10 +130,16 @@ export interface VariantAttackCell {
   runs: number;
   held: number;
   medianBreachTick: number | null;
+  medianWaves: number;
+  medianSafeModeTicks: number;
   medianTowerEnergy: number;
+  medianRepairEnergy: number;
+  medianLowestRampartHits: number | null;
   medianStructuresLost: number;
   medianAttackerCost: number;
+  entrySummary: string;
   medianScore: number;
+  calibrationWarning?: boolean;
 }
 
 export interface ShapeTagRow {
@@ -120,6 +151,17 @@ export interface ShapeTagRow {
   medianStructuresLost: number;
   worstStructuresLost: number;
   earliestBreachTick: number | null;
+}
+
+export interface CalibrationRowResult {
+  attack: string;
+  passed: boolean;
+  breachTick: number | null;
+  coreLostTick: number | null;
+  towerEnergy: number;
+  controllerDowngradeDelta: number;
+  controllerUpgradeBlocked: number;
+  detail: string;
 }
 
 export interface SiegeMatrixSummary {
@@ -136,12 +178,14 @@ export interface SiegeMatrixSummary {
     calibratedTps: number | null;
     estimatedSeconds: number | null;
   };
+  calibration: CalibrationRowResult[];
   cells: VariantAttackCell[];
   shapeTags: ShapeTagRow[];
   holdoutSplit: {
     tuning: { runs: number; held: number; medianScore: number };
     holdout: { runs: number; held: number; medianScore: number };
   };
+  comparisonNotes: string[];
   candidateVsPrev?: Array<{
     attack: string;
     mapId: string;
@@ -211,6 +255,7 @@ function rowFromDb(r: any): MatrixRow {
     winner: r.winner ?? "draw",
     outcome: r.outcome ?? "timeout",
     breachTick: r.breach_tick ?? null,
+    firstRampartLostTick: r.first_rampart_lost_tick ?? null,
     coreLostTick: r.core_lost_tick ?? null,
     lowestRampartHits: r.lowest_rampart_hits ?? null,
     blueTowerEnergy: Number(r.blue_tower_energy ?? 0),
@@ -218,10 +263,15 @@ function rowFromDb(r: any): MatrixRow {
     spawnEnergySpent: Number(r.spawn_energy_spent ?? 0),
     blueStructuresLost: Number(r.blue_structures_lost ?? 0),
     safeModesUsed: Number(r.safe_modes_used ?? 0),
+    safeModeTicks: Number(r.safe_mode_ticks ?? 0),
+    wavesSpawned: Number(attCost.wavesSpawned ?? 0),
     attackerLosses: Number(r.attacker_losses ?? 0),
     attackerEnergyCost: Number(attCost.energy ?? 0),
     defenderCpuAvg: Number(r.defender_cpu_avg ?? 0),
     defenderCpuMax: Number(r.defender_cpu_max ?? 0),
+    entryX: r.entry_x ?? null,
+    entryY: r.entry_y ?? null,
+    entryReason: r.entry_reason ?? null,
     netEfficiencyScore: Number(r.net_efficiency_score ?? 0),
     ticksRun: Number(r.ticks_run ?? 0),
     botErrorsCount: errCount,
@@ -229,20 +279,34 @@ function rowFromDb(r: any): MatrixRow {
   };
 }
 
-function formatMatrixTable(
+export function formatMatrixTable(
   cells: VariantAttackCell[],
   shapeRows: ShapeTagRow[],
   holdoutSplit: SiegeMatrixSummary["holdoutSplit"],
   candPrev?: SiegeMatrixSummary["candidateVsPrev"],
+  calibration?: CalibrationRowResult[],
+  comparisonNotes?: string[],
 ): string {
+  const failedCal = new Set<string>();
   const lines: string[] = [];
+
+  if (calibration && calibration.length > 0) {
+    lines.push("Calibration (RCL 4, 100k ramparts, 1 tower, 0 safe modes):");
+    for (const cal of calibration) {
+      if (!cal.passed) failedCal.add(cal.attack);
+      lines.push(`  ${cal.attack.padEnd(18)} ${cal.passed ? "PASS" : "FAIL"}  ${cal.detail}`);
+    }
+    lines.push("");
+  }
+
   lines.push("Variant x Attack (median over seeds):");
   lines.push(
-    `  ${"Variant".padEnd(20)} ${"Attack".padEnd(18)} ${"Held".padEnd(7)} ${"Breach".padEnd(8)} ${"TowerE".padEnd(9)} ${"Lost".padEnd(6)} ${"AtkCost".padEnd(9)} Score`,
+    `  ${"Variant".padEnd(16)} ${"Attack".padEnd(17)} ${"Held".padEnd(13)} ${"Breach".padEnd(7)} ${"Waves".padEnd(6)} ${"SMTicks".padEnd(8)} ${"TowerE".padEnd(8)} ${"RepE".padEnd(8)} ${"LowRamp".padEnd(10)} ${"Lost".padEnd(5)} ${"AtkCost".padEnd(9)} ${"Entry".padEnd(9)} Score`,
   );
   for (const c of cells) {
+    const heldCol = failedCal.has(c.attack) || c.calibrationWarning ? "WARN:cal_fail" : `${c.held}/${c.runs}`;
     lines.push(
-      `  ${c.variant.slice(0, 20).padEnd(20)} ${c.attack.slice(0, 18).padEnd(18)} ${`${c.held}/${c.runs}`.padEnd(7)} ${String(c.medianBreachTick ?? "-").padEnd(8)} ${String(c.medianTowerEnergy).padEnd(9)} ${String(c.medianStructuresLost).padEnd(6)} ${String(c.medianAttackerCost).padEnd(9)} ${c.medianScore}`,
+      `  ${c.variant.slice(0, 16).padEnd(16)} ${c.attack.slice(0, 17).padEnd(17)} ${heldCol.padEnd(13)} ${String(c.medianBreachTick ?? "-").padEnd(7)} ${String(c.medianWaves).padEnd(6)} ${String(c.medianSafeModeTicks).padEnd(8)} ${String(c.medianTowerEnergy).padEnd(8)} ${String(c.medianRepairEnergy).padEnd(8)} ${String(c.medianLowestRampartHits ?? "-").padEnd(10)} ${String(c.medianStructuresLost).padEnd(5)} ${String(c.medianAttackerCost).padEnd(9)} ${c.entrySummary.slice(0, 9).padEnd(9)} ${c.medianScore}`,
     );
   }
   if (shapeRows.length > 0) {
@@ -263,6 +327,12 @@ function formatMatrixTable(
   lines.push(
     `  holdout: held ${holdoutSplit.holdout.held}/${holdoutSplit.holdout.runs} | medianScore=${holdoutSplit.holdout.medianScore}`,
   );
+  if (comparisonNotes && comparisonNotes.length > 0) {
+    lines.push("\nDesign Comparison Notes:");
+    for (const note of comparisonNotes) {
+      lines.push(`  - ${note}`);
+    }
+  }
   if (candPrev && candPrev.length > 0) {
     lines.push("\nCandidate vs Prev:");
     for (const cp of candPrev) {
@@ -272,6 +342,40 @@ function formatMatrixTable(
     }
   }
   return lines.join("\n");
+}
+
+function buildCalibrationBaseRooms(): RoomBlueprint[] {
+  const t = new Uint8Array(2500);
+  for (let i = 0; i < 50; i++) {
+    if (i < 12 || i > 37) {
+      t[0 * 50 + i] = 1;
+      t[49 * 50 + i] = 1;
+      t[i * 50 + 0] = 1;
+      t[i * 50 + 49] = 1;
+    }
+  }
+  const structs: RoomBlueprint["structures"] = [
+    { structureType: "controller", x: 25, y: 10, ownerId: "blue", level: 4 },
+    { structureType: "spawn", x: 25, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "CalSpawn" },
+    { structureType: "tower", x: 23, y: 25, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
+  ];
+  for (let x = 21; x <= 27; x++) {
+    structs.push({ structureType: "rampart", x, y: 22, ownerId: "blue", hits: 100_000, hitsMax: 3_000_000 });
+    structs.push({ structureType: "rampart", x, y: 28, ownerId: "blue", hits: 100_000, hitsMax: 3_000_000 });
+  }
+  for (let y = 23; y <= 27; y++) {
+    structs.push({ structureType: "rampart", x: 21, y, ownerId: "blue", hits: 100_000, hitsMax: 3_000_000 });
+    structs.push({ structureType: "rampart", x: 27, y, ownerId: "blue", hits: 100_000, hitsMax: 3_000_000 });
+  }
+  const center: RoomBlueprint = {
+    roomName: "W2N2",
+    roomType: "normal",
+    terrainEncoded: encodeTerrain(t),
+    sources: [{ x: 12, y: 12, energyCapacity: 3000 }],
+    minerals: [],
+    structures: structs,
+  };
+  return generate3x3FromCenterBlueprint(center, 1);
 }
 
 export function loadSiegeProfile(
@@ -312,6 +416,14 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
   const seeds = Array.from({ length: seedCount }, (_, i) => 100 + i);
   const boostTier: BoostTier = (opts.boostTier ?? profileCfg?.boostTier ?? 3) as BoostTier;
   const size = Math.max(1, Math.floor(opts.size ?? profileCfg?.size ?? 1));
+  const wavesSpec: WavesSpec | null =
+    opts.waves !== undefined
+      ? (typeof opts.waves === "object" ? opts.waves : parseWavesSpec(opts.waves))
+      : profileCfg?.waves !== undefined
+        ? parseWavesSpec(profileCfg.waves)
+        : null;
+  const wavesTag = wavesSpec ? formatWavesSpec(wavesSpec) : "budget-def";
+  const safeModes = opts.safeModes ?? profileCfg?.safeModes;
   const workers =
     opts.workers ??
     (profileCfg?.workers === "all"
@@ -334,7 +446,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
     if (!entry) throw new Error(`Base stamp room '${baseStamp.room}' is not in the map pool`);
     selectedMaps = [entry];
   } else {
-    let candidates = mapPool.entries.filter((m) => includeHoldout || !m.holdout);
+    const candidates = mapPool.entries.filter((m) => includeHoldout || !m.holdout);
     candidates.sort((a, b) => a.id.localeCompare(b.id));
     if (profileCfg?.rotateByDate) {
       selectedMaps = rotateSlice(candidates, profileCfg.maps, rotOffset);
@@ -369,7 +481,6 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
     }
   }
 
-  // Build design variants: either rampart overlays, candidate vs prev bots, or single default defender.
   type DesignVariant = {
     label: string;
     role: "overlay" | "candidate" | "prev" | "default";
@@ -401,7 +512,6 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
     variants = variants.slice(0, profileCfg.designs);
   }
 
-  // Pre-resolve any `opponent:` targets & assert containment once up front.
   const cachedOpponentBundles = new Map<string, string>();
   const usesOpponent = selectedAttacks.some((a) => a.kind === "opponent" || a.target.startsWith("opponent:"));
   if (usesOpponent) {
@@ -425,11 +535,13 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
   const baseStamp = opts.basePath ? loadBaseStamp(opts.basePath) : null;
   const scenarios: ScenarioSpec[] = [];
   const allPlannedKeys: string[] = [];
+  const overlayRoomBps = new Map<string, RoomBlueprint>();
 
   for (const variant of variants) {
     for (const attack of selectedAttacks) {
       for (const mapEntry of selectedMaps) {
-        for (const seed of seeds) {
+        for (let seedIdx = 0; seedIdx < seeds.length; seedIdx++) {
+          const seed = seeds[seedIdx];
           const variantsMirror = opts.mirror ? [false, true] : [false];
           const variantsSwap = opts.swapSeats && attack.kind !== "attack-plan" ? [false, true] : [false];
           for (const mirrored of variantsMirror) {
@@ -442,13 +554,15 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                 `t${ticks}`,
                 `bt${boostTier}`,
                 `sz${size}`,
+                `w${wavesTag}`,
+                `sm${safeModes ?? "def"}`,
               ];
               if (mirrored) keyParts.push("mirror");
               if (swapped) keyParts.push("swap");
               const matchKey = keyParts.join("|");
               allPlannedKeys.push(matchKey);
 
-              let rooms;
+              let rooms: RoomBlueprint[];
               let centerRoom: string;
               if (baseStamp && baseStamp.room === mapEntry.id) {
                 const overlays = variant.rampartPath ? [loadRampartOverlay(variant.rampartPath)] : [];
@@ -463,62 +577,84 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
               if (mirrored) {
                 rooms = rooms.map((r) => mirrorRoomBlueprint(r, "x"));
               }
+              if (variant.role === "overlay" && !mirrored && !overlayRoomBps.has(variant.label)) {
+                overlayRoomBps.set(variant.label, rooms[0]);
+              }
 
+              const defenderId = swapped ? "red" : "blue";
               const defenderFaction: FactionControllerSpec = variant.defenderBotPath
                 ? {
-                    id: swapped ? "red" : "blue",
+                    id: defenderId,
                     username: variant.label,
                     kind: "cjs",
                     botPath: resolve(variant.defenderBotPath),
+                    ...(safeModes !== undefined ? { safeModes } : {}),
                   }
                 : {
-                    id: swapped ? "red" : "blue",
+                    id: defenderId,
                     username: "TowerOnly",
                     kind: "scripted",
                     behavior: "tower_only",
+                    ...(safeModes !== undefined ? { safeModes } : {}),
                   };
 
               let attackerFaction: FactionControllerSpec;
               let events: ScenarioSpec["events"] = [];
+              let reinforcements: ScenarioSpec["reinforcements"] = undefined;
+              let entryX: number | undefined;
+              let entryY: number | undefined;
+              let entryReason: string | undefined;
+
               if (attack.kind === "attack-plan") {
-                const terr = rooms[0]?.terrainEncoded ?? "";
-                const sideOpen = (s: "left" | "right" | "top" | "bottom"): boolean => {
-                  if (terr.length < 2500) return true;
-                  for (let k = 1; k < 49; k++) {
-                    const ch =
-                      s === "top" ? terr[k] :
-                      s === "bottom" ? terr[49 * 50 + k] :
-                      s === "left" ? terr[k * 50] :
-                      terr[k * 50 + 49];
-                    if (ch !== "1" && ch !== "3") return true;
-                  }
-                  return false;
-                };
-                const pref: Array<"left" | "right" | "top" | "bottom"> = mirrored
-                  ? ["right", "bottom", "left", "top"]
-                  : ["left", "top", "right", "bottom"];
-                const openSides = pref.filter(sideOpen);
-                const chosenSide = openSides[0] ?? (mirrored ? "right" : "left");
-                const oppMap: Record<"left" | "right" | "top" | "bottom", "left" | "right" | "top" | "bottom"> = {
-                  left: "right",
-                  right: "left",
-                  top: "bottom",
-                  bottom: "top",
-                };
-                const secondarySide =
-                  openSides.includes(oppMap[chosenSide])
-                    ? oppMap[chosenSide]
-                    : (openSides[1] ?? chosenSide);
-                const plan = buildAttackPlan({
-                  planName: attack.target as AttackPlanName,
+                const planName = attack.target as AttackPlanName;
+                const weakPoints = analyzeWeakPoints(rooms[0], {
+                  defenderId,
+                  planName,
+                  maxCandidates: 3,
+                });
+                const wp = weakPoints[seedIdx % weakPoints.length];
+                const altWp =
+                  weakPoints.find((cand) => cand.side !== wp.side) ??
+                  weakPoints[(seedIdx + 1) % weakPoints.length] ??
+                  wp;
+                const nukePos = planName === "nuke-squad" ? pickNukeTarget(rooms[0], defenderId) : undefined;
+                const positions =
+                  planName === "ranged-quad"
+                    ? (wp.quadSpawnPositions.length >= 4 * size
+                        ? wp.quadSpawnPositions.slice(0, 4 * size)
+                        : wp.spawnPositions)
+                    : wp.spawnPositions;
+                const basePlanOpts = {
+                  planName,
                   targetRoom: centerRoom,
                   ownerId: swapped ? "blue" : "red",
                   boostTier,
                   size,
                   startTick: 1,
-                  waves: 1,
-                  entrySide: chosenSide,
-                  secondaryEntrySide: secondarySide,
+                  entrySide: wp.side,
+                  secondaryEntrySide: altWp.side,
+                  positions,
+                  ...(planName === "dual-squad" ? { secondaryPositions: altWp.spawnPositions } : {}),
+                  ...(nukePos ? { nukePos: { x: nukePos.x, y: nukePos.y } } : {}),
+                  targetPos: { x: wp.x, y: wp.y },
+                  standPos: { x: wp.standX, y: wp.standY },
+                  ...(planName === "dual-squad"
+                    ? {
+                        secondaryTargetPos: { x: altWp.x, y: altWp.y },
+                        secondaryStandPos: { x: altWp.standX, y: altWp.standY },
+                      }
+                    : {}),
+                  entryReason: wp.reason,
+                  respectSafeMode: true,
+                };
+                const effectiveWavesMode: WavesSpec =
+                  wavesSpec ?? {
+                    kind: "budget",
+                    energy: buildAttackPlan(basePlanOpts).defaultBudgetEnergy,
+                  };
+                const plan = buildAttackPlan({
+                  ...basePlanOpts,
+                  wavesMode: effectiveWavesMode,
                 });
                 attackerFaction = {
                   id: swapped ? "blue" : "red",
@@ -528,6 +664,10 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                   initialMemory: plan.initialMemory,
                 };
                 events = plan.events;
+                reinforcements = plan.reinforcement ? [plan.reinforcement] : undefined;
+                entryX = wp.x;
+                entryY = wp.y;
+                entryReason = wp.reason;
               } else {
                 const isOpp = attack.kind === "opponent" || attack.target.startsWith("opponent:");
                 const oppBundle = isOpp ? cachedOpponentBundles.get(attack.name)! : resolve(attack.target);
@@ -562,7 +702,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                 name: `${variant.label}_${attack.name}_${mapEntry.id}`,
                 suite: "siege",
                 variantLabel: `${variant.label} vs ${attack.name}`,
-                subtitle: `${mapEntry.id} | tier ${boostTier} | seed ${seed}${mirrored ? " | mirror" : ""}${swapped ? " | swap" : ""}`,
+                subtitle: `${mapEntry.id} | tier ${boostTier} | sz ${size} | w=${wavesTag} | seed ${seed}${mirrored ? " | mirror" : ""}${swapped ? " | swap" : ""}`,
                 roomName: centerRoom,
                 seed,
                 maxTicks: ticks,
@@ -575,12 +715,17 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                 factions,
                 creeps: [],
                 events,
+                reinforcements,
                 supply: scenarioSupply,
+                ...(safeModes !== undefined ? { safeModes } : {}),
                 unsafeOpponents: opts.unsafeOpponents,
                 matchKey,
                 mapIdLabel: mapEntry.id,
                 shapeTags: [...mapEntry.tags],
                 isHoldout,
+                ...(entryX !== undefined ? { entryX } : {}),
+                ...(entryY !== undefined ? { entryY } : {}),
+                ...(entryReason !== undefined ? { entryReason } : {}),
               });
             }
           }
@@ -588,6 +733,101 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
       }
     }
   }
+
+  // Point 4.7: Calibration row per unique attack-plan against weak RCL 4 tower_only base.
+  const calibration: CalibrationRowResult[] = [];
+  if (!opts.noCalibrationRow) {
+    const uniquePlanNames = Array.from(
+      new Set(
+        selectedAttacks
+          .filter((a) => a.kind === "attack-plan")
+          .map((a) => a.target as AttackPlanName),
+      ),
+    ).sort();
+    const calRooms = buildCalibrationBaseRooms();
+    for (const planName of uniquePlanNames) {
+      const weakPoints = analyzeWeakPoints(calRooms[0], { defenderId: "blue", planName, maxCandidates: 2 });
+      const wp = weakPoints[0];
+      const altWp = weakPoints.find((c) => c.side !== wp.side) ?? weakPoints[1] ?? wp;
+      const nukePos = planName === "nuke-squad" ? pickNukeTarget(calRooms[0], "blue") : undefined;
+      const positions =
+        planName === "ranged-quad"
+          ? (wp.quadSpawnPositions.length >= 4 * size ? wp.quadSpawnPositions.slice(0, 4 * size) : wp.spawnPositions)
+          : wp.spawnPositions;
+      const plan = buildAttackPlan({
+        planName,
+        targetRoom: "W2N2",
+        ownerId: "red",
+        boostTier,
+        size,
+        startTick: 1,
+        wavesMode: { kind: "continuous" },
+        entrySide: wp.side,
+        secondaryEntrySide: altWp.side,
+        positions,
+        ...(planName === "dual-squad" ? { secondaryPositions: altWp.spawnPositions } : {}),
+        ...(nukePos ? { nukePos: { x: nukePos.x, y: nukePos.y } } : {}),
+        targetPos: { x: wp.x, y: wp.y },
+        standPos: { x: wp.standX, y: wp.standY },
+        ...(planName === "dual-squad"
+          ? { secondaryTargetPos: { x: altWp.x, y: altWp.y }, secondaryStandPos: { x: altWp.standX, y: altWp.standY } }
+          : {}),
+        entryReason: wp.reason,
+        respectSafeMode: true,
+      });
+      const calRes = await runMatch({
+        name: `calibration_${planName}`,
+        suite: "siege",
+        variantLabel: `calibration vs ${planName}`,
+        subtitle: "RCL 4 | 100k ramparts | 1 tower | 0 safeModes",
+        roomName: "W2N2",
+        seed: 1,
+        maxTicks: 2500,
+        goal: "defense",
+        executionMode: "fast",
+        engineMode: "fast",
+        enableDecay: false,
+        rooms: calRooms,
+        factions: [
+          { id: "blue", username: "TowerOnly", kind: "scripted", behavior: "tower_only", safeModes: 0 },
+          { id: "red", username: planName, kind: "cjs", botPath: plan.bundlePath, initialMemory: plan.initialMemory },
+        ],
+        creeps: [],
+        events: plan.events,
+        reinforcements: plan.reinforcement ? [plan.reinforcement] : undefined,
+        supply: { towers: "full", spawns: "full", income: { kind: "closed" } },
+        safeModes: 0,
+        entryX: wp.x,
+        entryY: wp.y,
+        entryReason: wp.reason,
+      });
+      const downgradeDelta = calRes.controllerDowngradeDelta ?? 0;
+      const upgradeBlocked = calRes.controllerUpgradeBlocked ?? 0;
+      let passed = false;
+      let detail = "";
+      if (planName === "tower-drain") {
+        passed = calRes.blueTowerEnergy >= 200;
+        detail = `towerEnergy=${calRes.blueTowerEnergy} (need >=200)`;
+      } else if (planName === "controller-attack") {
+        passed = downgradeDelta >= 1500 || upgradeBlocked > 0;
+        detail = `downgradeDelta=${downgradeDelta} upgradeBlocked=${upgradeBlocked}`;
+      } else {
+        passed = calRes.breachTick !== null || calRes.coreLostTick !== null;
+        detail = `breach=${calRes.breachTick ?? "-"} coreLost=${calRes.coreLostTick ?? "-"}`;
+      }
+      calibration.push({
+        attack: planName,
+        passed,
+        breachTick: calRes.breachTick ?? null,
+        coreLostTick: calRes.coreLostTick ?? null,
+        towerEnergy: calRes.blueTowerEnergy,
+        controllerDowngradeDelta: downgradeDelta,
+        controllerUpgradeBlocked: upgradeBlocked,
+        detail,
+      });
+    }
+  }
+  const failedCalAttacks = new Set(calibration.filter((c) => !c.passed).map((c) => c.attack));
 
   const db = new SimDatabase(dbPath);
   try {
@@ -627,6 +867,8 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         ticks,
         boostTier,
         size,
+        waves: wavesTag,
+        safeModes: safeModes ?? null,
         includeHoldout,
         seeds,
       },
@@ -658,18 +900,80 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
       .map((k) => {
         const [variant, attack] = k.split("||");
         const grp = cellGroups.get(k)!;
+        const uniqueEntries = Array.from(
+          new Set(
+            grp
+              .filter((g) => g.entryX !== null && g.entryY !== null)
+              .map((g) => `${g.entryX},${g.entryY}`),
+          ),
+        );
         return {
           variant,
           attack,
           runs: grp.length,
           held: grp.filter((g) => g.winner === "blue").length,
           medianBreachTick: medianNullable(grp.map((g) => g.breachTick)),
+          medianWaves: median(grp.map((g) => g.wavesSpawned)),
+          medianSafeModeTicks: median(grp.map((g) => g.safeModeTicks)),
           medianTowerEnergy: median(grp.map((g) => g.blueTowerEnergy)),
+          medianRepairEnergy: median(grp.map((g) => g.blueRepairEnergy)),
+          medianLowestRampartHits: medianNullable(grp.map((g) => g.lowestRampartHits)),
           medianStructuresLost: median(grp.map((g) => g.blueStructuresLost)),
           medianAttackerCost: median(grp.map((g) => g.attackerEnergyCost)),
+          entrySummary: uniqueEntries.length === 0 ? "-" : uniqueEntries.length === 1 ? uniqueEntries[0] : `${uniqueEntries.length}pts`,
           medianScore: median(grp.map((g) => g.netEfficiencyScore)),
+          ...(failedCalAttacks.has(attack) ? { calibrationWarning: true } : {}),
         };
       });
+
+    // Identical-overlay diagnostic (Point 4.4)
+    const comparisonNotes: string[] = [];
+    if (variants.filter((v) => v.role === "overlay").length >= 2) {
+      const sigByVariant = new Map<string, string>();
+      const entriesByVariant = new Map<string, string[]>();
+      for (const v of variants) {
+        if (v.role !== "overlay") continue;
+        const vCells = cells.filter((c) => c.variant === v.label);
+        const sig = vCells
+          .map(
+            (c) =>
+              `${c.attack}:${c.held}/${c.runs}:${c.medianBreachTick}:${c.medianWaves}:${c.medianTowerEnergy}:${c.medianRepairEnergy}:${c.medianLowestRampartHits}:${c.medianStructuresLost}:${c.medianAttackerCost}:${c.medianScore}`,
+          )
+          .join(";");
+        sigByVariant.set(v.label, sig);
+        entriesByVariant.set(
+          v.label,
+          Array.from(new Set(rows.filter((r) => r.defenderLabel === v.label && r.entryX !== null).map((r) => `${r.entryX},${r.entryY}`))).sort(),
+        );
+      }
+      const overlayLabels = Array.from(sigByVariant.keys()).sort();
+      for (let i = 0; i < overlayLabels.length; i++) {
+        for (let j = i + 1; j < overlayLabels.length; j++) {
+          const a = overlayLabels[i];
+          const b = overlayLabels[j];
+          if (sigByVariant.get(a) !== sigByVariant.get(b)) continue;
+          const bpA = overlayRoomBps.get(a);
+          const bpB = overlayRoomBps.get(b);
+          if (bpA && bpB) {
+            const cmp = compareOverlayGeometry(bpA, bpB, "blue");
+            if (cmp.identicalAll) {
+              comparisonNotes.push(`${a} == ${b}: overlays are tile-identical (0 barrier diffs).`);
+            } else if (cmp.identicalOuter) {
+              comparisonNotes.push(
+                `${a} == ${b}: identical outer barrier line (${cmp.outerCountA} outer tiles); ${cmp.interiorDiffCount} interior-only diff(s) [${cmp.sampleInteriorDiffs.join(", ")}].`,
+              );
+            } else {
+              const pts = entriesByVariant.get(a)?.join("/") || "-";
+              comparisonNotes.push(
+                `${a} == ${b}: ${cmp.outerDiffCount} outer diff(s) exist [${cmp.sampleOuterDiffs.join(", ")}], but both shared attacked spot(s) ${pts} across ${seedCount} seed(s).`,
+              );
+            }
+          } else {
+            comparisonNotes.push(`${a} == ${b}: produced identical summary rows across all attacks.`);
+          }
+        }
+      }
+    }
 
     // Per-shape-tag table
     const tagGroups = new Map<string, MatrixRow[]>();
@@ -741,7 +1045,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
 
     const totalBotErrors = batchOut.results.reduce((a, r) => a + r.botErrors.length, 0);
     const totalRuleDiffs = batchOut.results.reduce((a, r) => a + r.ruleDiffsCount, 0);
-    const tableText = formatMatrixTable(cells, shapeTags, holdoutSplit, candidateVsPrev);
+    const tableText = formatMatrixTable(cells, shapeTags, holdoutSplit, candidateVsPrev, calibration, comparisonNotes);
 
     const summary: SiegeMatrixSummary = {
       profile: opts.profile ?? "custom",
@@ -757,9 +1061,11 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         calibratedTps,
         estimatedSeconds,
       },
+      calibration,
       cells,
       shapeTags,
       holdoutSplit,
+      comparisonNotes,
       ...(candidateVsPrev ? { candidateVsPrev } : {}),
       tableText,
       totalBotErrors,

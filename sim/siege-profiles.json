@@ -8,6 +8,7 @@
     "ticks": 20000,
     "boostTier": 3,
     "size": 1,
+    "waves": "continuous",
     "includeHoldout": false,
     "rotateByDate": true,
     "workers": 4
@@ -21,6 +22,7 @@
     "ticks": 20000,
     "boostTier": 3,
     "size": 1,
+    "waves": "continuous",
     "includeHoldout": true,
     "rotateByDate": false,
     "workers": "all"

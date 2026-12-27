@@ -151,6 +151,13 @@ export interface MatchResult {
   mapId?: string | null;
   shapeTags?: string[];
   isHoldout?: boolean;
+  safeModeTicks?: number;
+  firstRampartLostTick?: number | null;
+  entryX?: number | null;
+  entryY?: number | null;
+  entryReason?: string | null;
+  controllerDowngradeDelta?: number;
+  controllerUpgradeBlocked?: number;
   containmentLevel?: string;
 }
 
@@ -179,10 +186,10 @@ function calcBoostCountCost(body: string[], boosts?: Record<string, string>): nu
   return total;
 }
 
-function computeInteriorMask(world: WorldState, roomName: string, defenderId: string): Uint8Array {
+function computeInteriorMask(world: WorldState, roomName: string, defenderId: string): { mask: Uint8Array; hasInterior: boolean } {
   const mask = new Uint8Array(2500);
   const room = world.rooms[roomName];
-  if (!room) return mask;
+  if (!room) return { mask, hasInterior: false };
   const blocked = new Uint8Array(2500);
   for (let i = 0; i < 2500; i++) {
     if ((room.terrain[i] & 1) !== 0) blocked[i] = 1;
@@ -240,7 +247,7 @@ function computeInteriorMask(world: WorldState, roomName: string, defenderId: st
     }
   }
   if (!hasInterior) mask.fill(0);
-  return mask;
+  return { mask, hasInterior };
 }
 
 function cloneActiveRoomsForShadow(
@@ -490,9 +497,28 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
   }
 
+  for (const f of spec.factions) {
+    if (f.safeModes === undefined) continue;
+    const sm = Math.max(0, Math.floor(f.safeModes));
+    for (const s of Object.values(world.structures)) {
+      if (s.structureType !== "controller" || s.ownerId !== f.id) continue;
+      if (f.roomName && s.pos.roomName !== f.roomName) continue;
+      s.safeModeAvailable = sm;
+    }
+  }
+  if (spec.safeModes !== undefined && defenderFaction?.safeModes === undefined) {
+    const sm = Math.max(0, Math.floor(spec.safeModes));
+    for (const s of Object.values(world.structures)) {
+      if (s.structureType === "controller" && s.ownerId === defenderId) {
+        s.safeModeAvailable = sm;
+      }
+    }
+  }
+
   const scheduler = new EventScheduler({
     defaultRoomName: effectiveRoomName,
     events: spec.events,
+    reinforcements: spec.reinforcements,
   });
 
   if (spec.supply) {
@@ -610,13 +636,15 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const ruleDiffs: RuleDiff[] = [];
   let ruleDiffsTotalCount = 0;
   const lastShadowDiffVal = new Map<string, string>();
-  const interiorMask = computeInteriorMask(world, effectiveRoomName, defenderId);
+  const { mask: interiorMask, hasInterior } = computeInteriorMask(world, effectiveRoomName, defenderId);
   const initialDefenderStructTypes = new Map<string, string>();
   let initialBlueSpawns = 0;
   let initialRedSpawns = 0;
   let initialBlueRamparts = 0;
   let initialCoreIds = new Set<string>();
   let initialSafeModeAvail = 0;
+  let initialCtrlLevel = 0;
+  let initialCtrlDowngrade = 0;
   let prevSafeModeActive = false;
   for (const id in world.structures) {
     const s = world.structures[id];
@@ -631,6 +659,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         initialBlueRamparts++;
       } else if (s.structureType === "controller" && s.pos.roomName === effectiveRoomName) {
         initialSafeModeAvail = s.safeModeAvailable ?? 0;
+        initialCtrlLevel = s.level ?? 0;
+        initialCtrlDowngrade = s.ticksToDowngrade ?? 0;
         prevSafeModeActive = (s.safeMode ?? 0) > 0;
       }
     } else if (s.ownerId === "red" && s.structureType === "spawn") {
@@ -640,9 +670,11 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const initialBlueBodyCost = world.factions["blue"]?.ledger.bodyEnergyCost ?? 0;
 
   let firstBreachTick: number | null = null;
+  let firstRampartLostTick: number | null = null;
   let coreLostTick: number | null = null;
   let towerDepletedTick: number | null = null;
   let safeModesUsed = 0;
+  let safeModeTicks = 0;
   let lastLowestRampartHits: number | null = initialBlueRamparts > 0 ? 0 : null;
   let maxDefenderModelCpu = 0;
   let maxDefenderWallMs = 0;
@@ -772,6 +804,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           }
           if (s.pos.roomName === effectiveRoomName) {
             const activeSm = (s.safeMode ?? 0) > 0;
+            if (activeSm) safeModeTicks++;
             if (activeSm && !prevSafeModeActive) safeModesUsed++;
             prevSafeModeActive = activeSm;
             const availDelta = Math.max(0, initialSafeModeAvail - (s.safeModeAvailable ?? 0));
@@ -785,15 +818,21 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
     if (initialBlueRamparts > 0) {
       lastLowestRampartHits = blueRamparts < initialBlueRamparts ? 0 : (lowestRampart === Infinity ? 0 : lowestRampart);
+      if (firstRampartLostTick === null && blueRamparts < initialBlueRamparts) {
+        firstRampartLostTick = world.time;
+      }
     }
 
-    let justBreached = false;
-    if (firstBreachTick === null && (hostileBreachedInterior || (initialBlueRamparts > 0 && blueRamparts < initialBlueRamparts))) {
-      firstBreachTick = world.time;
-      justBreached = true;
-    }
     if (coreLostTick === null && initialCoreIds.size > 0 && coreAliveCount < initialCoreIds.size) {
       coreLostTick = world.time;
+    }
+    let justBreached = false;
+    if (
+      firstBreachTick === null &&
+      (hostileBreachedInterior || coreLostTick !== null || (!hasInterior && firstRampartLostTick !== null))
+    ) {
+      firstBreachTick = world.time;
+      justBreached = true;
     }
     if (towerDepletedTick === null && spec.goal === "defense" && towerEnergyTotal < 10) {
       towerDepletedTick = world.time;
@@ -845,16 +884,17 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
 
     if (spec.goal === "defense" && !spec.disableEarlyStop) {
-      if (redAlive === 0 && redPowerAlive === 0 && redSpawns === 0 && !scheduler.hasPendingWaves(world.time)) {
+      const activeNukes = Object.keys(world.nukes).length;
+      if ((initialBlueSpawns > 0 && blueSpawns === 0) || (spec.suite === "siege" && coreLostTick !== null)) {
+        winner = "red";
+        outcome = blueSpawns === 0 ? "breached_spawn_lost" : "core_lost";
+        terminationReason = blueSpawns === 0 ? "all_spawns_destroyed" : "core_lost";
+        return true;
+      }
+      if (redAlive === 0 && redPowerAlive === 0 && redSpawns === 0 && !scheduler.hasPendingWaves(world.time, activeNukes)) {
         winner = "blue";
         outcome = "held";
         terminationReason = "raiders_eliminated";
-        return true;
-      }
-      if (initialBlueSpawns > 0 && blueSpawns === 0) {
-        winner = "red";
-        outcome = "breached_spawn_lost";
-        terminationReason = "all_spawns_destroyed";
         return true;
       }
     } else if (spec.goal === "keeper_harvest") {
@@ -1100,12 +1140,27 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
   let rclReached = 0;
   let rclProgress = 0;
+  let finalCtrlLevel = 0;
+  let finalCtrlDowngrade = 0;
+  let controllerUpgradeBlocked = 0;
+  let foundCenterCtrl = false;
   for (const s of Object.values(world.structures)) {
-    if (s.ownerId === "blue" && s.structureType === "controller" && (s.level ?? 0) >= rclReached) {
-      rclReached = s.level ?? 0;
-      rclProgress = s.progress ?? 0;
+    if (s.ownerId === "blue" && s.structureType === "controller") {
+      if ((s.level ?? 0) >= rclReached) {
+        rclReached = s.level ?? 0;
+        rclProgress = s.progress ?? 0;
+      }
+      if (s.pos.roomName === effectiveRoomName) {
+        foundCenterCtrl = true;
+        finalCtrlLevel = s.level ?? 0;
+        finalCtrlDowngrade = s.ticksToDowngrade ?? 0;
+        controllerUpgradeBlocked = s.upgradeBlocked ?? 0;
+      }
     }
   }
+  const controllerDowngradeDelta = foundCenterCtrl
+    ? Math.max(0, (initialCtrlLevel - finalCtrlLevel) * 20000 + (initialCtrlDowngrade - finalCtrlDowngrade) - ticksRun)
+    : 0;
 
   const allBotErrors = Object.values(world.factions).flatMap((f) => f.botErrors);
   const allBotLogs = Object.values(world.factions).flatMap((f) => f.botConsoleLogs);
@@ -1117,14 +1172,30 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const totalCost = blueBodyCost + blueBoostCost + blueTowerEnergy;
 
   if (spec.goal === "defense") {
+    if (winner === "draw") {
+      if (coreLostTick === null && firstBreachTick === null) {
+        winner = "blue";
+        outcome = "held";
+        terminationReason = "held_max_ticks";
+      } else if (coreLostTick === null && firstBreachTick !== null) {
+        outcome = "breached_timeout";
+      } else {
+        winner = "red";
+        outcome = "core_lost";
+      }
+    }
     if (winner === "blue") {
       netEfficiencyScore = Number((1000 - blueStructLost * 150 - blueTowerEnergy * 0.05 - spawnEnergySpent * 0.1).toFixed(2));
-      failureDiagnosis = `Held room; raiders eliminated at tick ${world.time} (lost ${blueStructLost} structures, spent ${blueTowerEnergy} tower energy).`;
+      failureDiagnosis =
+        terminationReason === "held_max_ticks"
+          ? `Held room for ${world.time} ticks (lost ${blueStructLost} structures, spent ${blueTowerEnergy} tower energy).`
+          : `Held room; raiders eliminated at tick ${world.time} (lost ${blueStructLost} structures, spent ${blueTowerEnergy} tower energy).`;
     } else if (winner === "red") {
       netEfficiencyScore = Number((-500 - blueStructLost * 100 - redDmg * 0.001).toFixed(2));
       const breachNote = firstBreachTick ? `Rampart breached at tick ${firstBreachTick}; ` : "";
       const towerNote = towerDepletedTick ? `tower energy depleted at tick ${towerDepletedTick}; ` : "";
-      failureDiagnosis = `${breachNote}${towerNote}all spawns destroyed at tick ${world.time}.`;
+      const endNote = outcome === "core_lost" ? `core lost at tick ${coreLostTick ?? world.time}.` : `all spawns destroyed at tick ${world.time}.`;
+      failureDiagnosis = `${breachNote}${towerNote}${endNote}`;
     } else {
       netEfficiencyScore = Number((100 + blueDmg * 0.01 - blueStructLost * 150 - blueTowerEnergy * 0.05).toFixed(2));
       failureDiagnosis = `${firstBreachTick ? `Breached at tick ${firstBreachTick}; ` : "Walls held; "}fight timed out at tick ${world.time}.`;
@@ -1246,13 +1317,20 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       consoleResults: scheduler.consoleResults,
       flagsPlaced: scheduler.flagsPlaced,
       breachTick: firstBreachTick,
+      firstRampartLostTick,
       coreLostTick,
       structuresLostByType,
       lowestRampartHits: lastLowestRampartHits,
       spawnEnergySpent,
       safeModesUsed,
+      safeModeTicks,
       attackerLosses,
       defenderCpu,
+      entryX: spec.entryX ?? null,
+      entryY: spec.entryY ?? null,
+      entryReason: spec.entryReason ?? null,
+      controllerDowngradeDelta,
+      controllerUpgradeBlocked,
       ...(containmentLevel ? { containmentLevel } : {}),
       ...(loadedStamp ? { loadedStamp } : {}),
     }),
@@ -1263,13 +1341,20 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     remoteEnergyDelivered: scheduler.remoteEnergyDelivered,
     consoleResults: scheduler.consoleResults,
     breachTick: firstBreachTick,
+    firstRampartLostTick,
     coreLostTick,
     structuresLostByType,
     lowestRampartHits: lastLowestRampartHits,
     spawnEnergySpent,
     safeModesUsed,
+    safeModeTicks,
     attackerLosses,
     defenderCpu,
+    entryX: spec.entryX ?? null,
+    entryY: spec.entryY ?? null,
+    entryReason: spec.entryReason ?? null,
+    controllerDowngradeDelta,
+    controllerUpgradeBlocked,
     matchKey: spec.matchKey ?? null,
     mapId: spec.mapIdLabel ?? loadedStamp?.mapId ?? spec.mapId ?? null,
     shapeTags: spec.shapeTags ?? [],

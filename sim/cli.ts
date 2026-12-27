@@ -84,7 +84,7 @@ Usage:
   npm run sim -- run <suite-or-file> --bot <path> [--opponent <path> ...]
                      [--seat name=path ...] [--base FILE] [--ramparts A,B,...]
                      [--maps POOL_JSON] [--terrain-dir DIR] [--offline] [--unsafe-opponents]
-                     [--stock SPEC] [--income closed|"remote: N every M ticks"]
+                     [--stock SPEC] [--income closed|"remote: N every M ticks"] [--safe-modes N]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N]
@@ -93,6 +93,7 @@ Usage:
   npm run siege -- [--profile routine|full] [--base FILE] [--ramparts A,B,...] [--attacks A,B,...]
                    [--pool DIR] [--maps POOL_JSON] [--terrain-dir DIR] [--map-ids A,B] [--holdout]
                    [--bot PATH | --candidate PATH --prev PATH] [--boost-tier 0..3] [--size N]
+                   [--waves N|budget:ENERGY|continuous] [--safe-modes N] [--no-calibration-row]
                    [--seeds N] [--ticks N] [--workers N] [--date YYYY-MM-DD]
                    [--mirror] [--swap-seats] [--resume DB] [--out DIR] [--db PATH]
                    [--offline] [--unsafe-opponents] [--no-calibrate] [--shadow N]
@@ -294,6 +295,9 @@ async function main(): Promise<void> {
       attacks: splitCsv("attacks"),
       boostTier: numFlag(flags, "boost-tier") as BoostTier | undefined,
       size: numFlag(flags, "size"),
+      waves: strFlag(flags, "waves"),
+      safeModes: numFlag(flags, "safe-modes"),
+      noCalibrationRow: Boolean(flags["no-calibration-row"]),
       poolPath: strFlag(flags, "pool"),
       mapPoolPath: strFlag(flags, "maps"),
       terrainDir: strFlag(flags, "terrain-dir"),
@@ -426,6 +430,7 @@ async function main(): Promise<void> {
     const terrainDirFlag = strFlag(flags, "terrain-dir");
     const offlineFlag = Boolean(flags.offline);
     const unsafeOpponents = Boolean(flags["unsafe-opponents"]);
+    const safeModesFlag = numFlag(flags, "safe-modes");
     const stockFlags = multiFlags.stock ?? [];
     const incomeFlag = strFlag(flags, "income");
     let cliSupply = undefined;
@@ -489,6 +494,7 @@ async function main(): Promise<void> {
         ...(terrainDirFlag ? { terrainDir: terrainDirFlag } : {}),
         ...(offlineFlag ? { offline: offlineFlag } : {}),
         ...(unsafeOpponents ? { unsafeOpponents: true } : {}),
+        ...(safeModesFlag !== undefined ? { safeModes: safeModesFlag } : {}),
         ...(mergedSupply ? { supply: mergedSupply } : {}),
       };
       if (parsedSeats.length > 0) {

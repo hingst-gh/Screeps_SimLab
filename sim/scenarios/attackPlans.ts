@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { calcBodyCost } from "../engine/worldState.ts";
 import { getAdjacentRoomName } from "../engine/coords.ts";
-import type { ScriptedEvent, WaveCreepSpec } from "./types.ts";
+import type { ScriptedEvent, WaveCreepSpec, WaveReinforcementSpec, WavesSpec } from "./types.ts";
 
 export const ATTACK_PLAN_NAMES = [
   "melee-breach",
@@ -37,6 +37,9 @@ export interface BuiltAttackPlan {
   bundlePath: string;
   initialMemory: { plan: Record<string, any> };
   events: ScriptedEvent[];
+  reinforcement?: WaveReinforcementSpec;
+  defaultWaveInterval: number;
+  defaultBudgetEnergy: number;
   estimatedCost: AttackPlanCostEstimate;
 }
 
@@ -52,6 +55,7 @@ export interface BuildAttackPlanOptions {
   secondaryEntrySide?: EntrySide;
   startTick?: number;
   waves?: number;
+  wavesMode?: WavesSpec;
   waveInterval?: number;
   travelDistance?: number;
   retreatThreshold?: number;
@@ -61,6 +65,12 @@ export interface BuildAttackPlanOptions {
   operatorOps?: number;
   positions?: Array<{ x: number; y: number }>;
   secondaryPositions?: Array<{ x: number; y: number }>;
+  targetPos?: { x: number; y: number };
+  standPos?: { x: number; y: number };
+  secondaryTargetPos?: { x: number; y: number };
+  secondaryStandPos?: { x: number; y: number };
+  entryReason?: string;
+  respectSafeMode?: boolean;
 }
 
 const BOOST_BY_TIER: Record<BoostTier, Record<string, string>> = {
@@ -192,6 +202,59 @@ function addCompounds(dst: Record<string, number>, src: Record<string, number>, 
   }
 }
 
+export function parseWavesSpec(raw: string | number): WavesSpec {
+  if (typeof raw === "number") {
+    if (!Number.isInteger(raw) || raw < 1) {
+      throw new Error(`Invalid --waves value '${raw}' (expected integer >= 1, 'budget:<ENERGY>', or 'continuous')`);
+    }
+    return { kind: "count", count: raw };
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "continuous") {
+    return { kind: "continuous" };
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (!Number.isInteger(n) || n < 1) {
+      throw new Error(`Invalid --waves count '${raw}' (must be >= 1)`);
+    }
+    return { kind: "count", count: n };
+  }
+  const m = trimmed.match(/^budget:(\d+)$/);
+  if (m) {
+    const energy = Number(m[1]);
+    if (!Number.isInteger(energy) || energy <= 0) {
+      throw new Error(`Invalid --waves budget '${raw}' (energy must be a positive integer)`);
+    }
+    return { kind: "budget", energy };
+  }
+  throw new Error(`Invalid --waves value '${raw}' (expected integer >= 1, 'budget:<ENERGY>', or 'continuous')`);
+}
+
+export function formatWavesSpec(spec: WavesSpec): string {
+  if (spec.kind === "continuous") return "continuous";
+  if (spec.kind === "budget") return `budget:${spec.energy}`;
+  return String(spec.count);
+}
+
+function buildDefaultQuadPositions(side: EntrySide, size: number): Array<{ x: number; y: number }> {
+  const out: Array<{ x: number; y: number }> = [];
+  for (let q = 0; q < size; q++) {
+    const offset = q === 0 ? 0 : (q % 2 === 1 ? 1 : -1) * Math.ceil(q / 2) * 3;
+    const base = Math.max(2, Math.min(46, 24 + offset));
+    if (side === "left") {
+      out.push({ x: 1, y: base }, { x: 2, y: base }, { x: 1, y: base + 1 }, { x: 2, y: base + 1 });
+    } else if (side === "right") {
+      out.push({ x: 47, y: base }, { x: 48, y: base }, { x: 47, y: base + 1 }, { x: 48, y: base + 1 });
+    } else if (side === "top") {
+      out.push({ x: base, y: 1 }, { x: base + 1, y: 1 }, { x: base, y: 2 }, { x: base + 1, y: 2 });
+    } else {
+      out.push({ x: base, y: 47 }, { x: base + 1, y: 47 }, { x: base, y: 48 }, { x: base + 1, y: 48 });
+    }
+  }
+  return out;
+}
+
 export function isAttackPlanName(name: string): name is AttackPlanName {
   return (ATTACK_PLAN_NAMES as readonly string[]).includes(name);
 }
@@ -214,9 +277,14 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
   const secondaryStagingRoom =
     opts.secondaryStagingRoom ?? getAdjacentRoomName(opts.targetRoom, sideToDir(secondarySide)) ?? opts.targetRoom;
   const startTick = Math.max(1, Math.floor(opts.startTick ?? 1));
-  const waves = Math.max(1, Math.floor(opts.waves ?? 1));
-  const waveInterval = Math.max(1, Math.floor(opts.waveInterval ?? 1600));
   const travelDistance = Math.max(0, Math.floor(opts.travelDistance ?? 0));
+  const baseTtl = planName === "controller-attack" ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME;
+  const defaultWaveInterval = Math.max(50, baseTtl - travelDistance - 300);
+  const waveInterval = Math.max(1, Math.floor(opts.waveInterval ?? (opts.wavesMode ? defaultWaveInterval : 1600)));
+  const useDynamicReinforcement = opts.wavesMode !== undefined;
+  const waves = useDynamicReinforcement
+    ? (opts.wavesMode!.kind === "count" ? Math.max(1, Math.floor(opts.wavesMode!.count)) : 1)
+    : Math.max(1, Math.floor(opts.waves ?? 1));
   const nukePos = opts.nukePos ?? { x: 25, y: 25 };
   const nukeLandDelay = Math.max(1, Math.floor(opts.nukeLandDelay ?? 50));
   const nukeLandTick = startTick + nukeLandDelay;
@@ -227,12 +295,9 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
   let nukeEnergy = 0;
   const compounds: Record<string, number> = {};
 
-  for (let w = 0; w < waves; w++) {
-    const tick = startTick + w * waveInterval;
-    const tag = `w${w + 1}`;
+  const buildWaveCreeps = (tag: string): { primary: WaveCreepSpec[]; secondary: WaveCreepSpec[] } => {
     const wavePrimary: WaveCreepSpec[] = [];
     const waveSecondary: WaveCreepSpec[] = [];
-
     if (planName === "melee-breach") {
       const m = makeMeleeBody(tier);
       const h = makeHealerBody(tier);
@@ -266,20 +331,6 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
         wavePrimary.push({ name: `ca_${tag}_h${i}`, body: h.body, boosts: filterBoosts(h.body, h.boosts), roleHint: "healer" });
       }
     } else if (planName === "nuke-squad") {
-      if (w === 0) {
-        events.push({
-          tick: startTick,
-          kind: "spawn_nuke",
-          ownerId,
-          roomName: opts.targetRoom,
-          launchRoomName: stagingRoom,
-          x: nukePos.x,
-          y: nukePos.y,
-          timeToLand: nukeLandDelay,
-        });
-        nukeEnergy += C.NUKER_ENERGY_CAPACITY;
-        compounds[C.RESOURCE_GHODIUM] = (compounds[C.RESOURCE_GHODIUM] ?? 0) + C.NUKER_GHODIUM_CAPACITY;
-      }
       const m = makeMeleeBody(tier);
       const h = makeHealerBody(tier);
       for (let i = 0; i < size; i++) {
@@ -287,22 +338,6 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
         wavePrimary.push({ name: `ns_${tag}_h${i}`, body: h.body, boosts: filterBoosts(h.body, h.boosts), roleHint: "healer" });
       }
     } else if (planName === "operator-squad") {
-      if (w === 0) {
-        events.push({
-          tick: startTick,
-          kind: "spawn_power_creep",
-          ownerId,
-          roomName: opts.targetRoom,
-          name: `op_${ownerId}`,
-          level: opts.operatorLevel ?? 22,
-          edge: side,
-          ops: opts.operatorOps ?? 200,
-          powers: {
-            [C.PWR_DISRUPT_TOWER]: 5,
-            [C.PWR_DISRUPT_SPAWN]: 5,
-          },
-        });
-      }
       const m = makeMeleeBody(tier);
       const h = makeHealerBody(tier);
       for (let i = 0; i < size; i++) {
@@ -319,49 +354,119 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
         waveSecondary.push({ name: `ds_${tag}_B_h${i}`, body: h.body, boosts: filterBoosts(h.body, h.boosts), roleHint: "healer" });
       }
     }
+    return { primary: wavePrimary, secondary: waveSecondary };
+  };
 
-    if (w === 0) {
-      primaryCreeps = wavePrimary;
-      secondaryCreeps = waveSecondary;
-    }
+  if (planName === "nuke-squad") {
+    events.push({
+      tick: startTick,
+      kind: "spawn_nuke",
+      ownerId,
+      roomName: opts.targetRoom,
+      launchRoomName: stagingRoom,
+      x: nukePos.x,
+      y: nukePos.y,
+      timeToLand: nukeLandDelay,
+    });
+    nukeEnergy += C.NUKER_ENERGY_CAPACITY;
+    compounds[C.RESOURCE_GHODIUM] = (compounds[C.RESOURCE_GHODIUM] ?? 0) + C.NUKER_GHODIUM_CAPACITY;
+  } else if (planName === "operator-squad") {
+    events.push({
+      tick: startTick,
+      kind: "spawn_power_creep",
+      ownerId,
+      roomName: opts.targetRoom,
+      name: `op_${ownerId}`,
+      level: opts.operatorLevel ?? 22,
+      edge: side,
+      ops: opts.operatorOps ?? 200,
+      powers: {
+        [C.PWR_DISRUPT_TOWER]: 5,
+        [C.PWR_DISRUPT_SPAWN]: 5,
+      },
+    });
+  }
 
-    // For ranged-quad with no explicit positions, pack neatly into a 2x2 square on the entry apron.
-    let wavePositions = opts.positions;
-    if (!wavePositions && planName === "ranged-quad" && wavePrimary.length >= 4) {
-      if (side === "left") wavePositions = [{ x: 1, y: 24 }, { x: 2, y: 24 }, { x: 1, y: 25 }, { x: 2, y: 25 }];
-      else if (side === "right") wavePositions = [{ x: 47, y: 24 }, { x: 48, y: 24 }, { x: 47, y: 25 }, { x: 48, y: 25 }];
-      else if (side === "top") wavePositions = [{ x: 24, y: 1 }, { x: 25, y: 1 }, { x: 24, y: 2 }, { x: 25, y: 2 }];
-      else wavePositions = [{ x: 24, y: 47 }, { x: 25, y: 47 }, { x: 24, y: 48 }, { x: 25, y: 48 }];
-    }
+  // Generate default ranged-quad 2x2 positions covering ALL quads when none were supplied.
+  const wavePositions =
+    opts.positions ?? (planName === "ranged-quad" ? buildDefaultQuadPositions(side, size) : undefined);
 
-    if (wavePrimary.length > 0) {
-      events.push({
-        tick,
-        kind: "spawn_wave",
-        ownerId,
-        roomName: opts.targetRoom,
-        edge: side,
-        ...(wavePositions ? { positions: wavePositions } : {}),
-        travelDistance,
-        creeps: wavePrimary,
-      });
-    }
-    if (waveSecondary.length > 0) {
-      events.push({
-        tick,
-        kind: "spawn_wave",
-        ownerId,
-        roomName: opts.targetRoom,
-        edge: secondarySide,
-        ...(opts.secondaryPositions ? { positions: opts.secondaryPositions } : {}),
-        travelDistance,
-        creeps: waveSecondary,
-      });
+  let reinforcement: WaveReinforcementSpec | undefined;
+  const nearPos = opts.standPos ?? opts.targetPos;
+  const secondaryNearPos = opts.secondaryStandPos ?? opts.secondaryTargetPos;
+
+  if (useDynamicReinforcement) {
+    const template = buildWaveCreeps("w1");
+    primaryCreeps = template.primary;
+    secondaryCreeps = template.secondary;
+    const wm = opts.wavesMode!;
+    reinforcement = {
+      ownerId,
+      roomName: opts.targetRoom,
+      startTick,
+      interval: waveInterval,
+      travelDistance,
+      mode: wm.kind,
+      ...(wm.kind === "count" ? { maxWaves: Math.max(1, Math.floor(wm.count)) } : {}),
+      ...(wm.kind === "budget" ? { budgetEnergy: Math.max(1, Math.floor(wm.energy)) } : {}),
+      initialCommittedEnergy: nukeEnergy,
+      edge: side,
+      ...(wavePositions ? { positions: wavePositions } : {}),
+      ...(nearPos ? { nearPos } : {}),
+      creeps: primaryCreeps,
+      ...(secondaryCreeps.length > 0
+        ? {
+            secondaryEdge: secondarySide,
+            ...(opts.secondaryPositions ? { secondaryPositions: opts.secondaryPositions } : {}),
+            ...(secondaryNearPos ? { secondaryNearPos } : {}),
+            secondaryCreeps,
+          }
+        : {}),
+      respectSafeMode: opts.respectSafeMode ?? true,
+      namePrefix: planName.replace(/[^a-z0-9]/gi, "").slice(0, 4),
+    };
+  } else {
+    for (let w = 0; w < waves; w++) {
+      const tick = startTick + w * waveInterval;
+      const tag = `w${w + 1}`;
+      const { primary: wavePrimary, secondary: waveSecondary } = buildWaveCreeps(tag);
+      if (w === 0) {
+        primaryCreeps = wavePrimary;
+        secondaryCreeps = waveSecondary;
+      }
+      if (wavePrimary.length > 0) {
+        events.push({
+          tick,
+          kind: "spawn_wave",
+          ownerId,
+          roomName: opts.targetRoom,
+          edge: side,
+          ...(wavePositions ? { positions: wavePositions } : {}),
+          ...(nearPos ? { nearPos } : {}),
+          travelDistance,
+          creeps: wavePrimary,
+        });
+      }
+      if (waveSecondary.length > 0) {
+        events.push({
+          tick,
+          kind: "spawn_wave",
+          ownerId,
+          roomName: opts.targetRoom,
+          edge: secondarySide,
+          ...(opts.secondaryPositions ? { positions: opts.secondaryPositions } : {}),
+          ...(secondaryNearPos ? { nearPos: secondaryNearPos } : {}),
+          travelDistance,
+          creeps: waveSecondary,
+        });
+      }
     }
   }
 
   const c1 = calcWaveCost(primaryCreeps);
   const c2 = calcWaveCost(secondaryCreeps);
+  const unitWaveEnergy = c1.bodyEnergy + c1.boostEnergy + c2.bodyEnergy + c2.boostEnergy;
+  const defaultBudgetEnergy = nukeEnergy + Math.ceil(20000 / defaultWaveInterval) * unitWaveEnergy;
   const bodyEnergy = (c1.bodyEnergy + c2.bodyEnergy) * waves;
   const boostEnergy = (c1.boostEnergy + c2.boostEnergy) * waves;
   addCompounds(compounds, c1.compounds, waves);
@@ -382,10 +487,18 @@ export function buildAttackPlan(opts: BuildAttackPlanOptions): BuiltAttackPlan {
         nukePos,
         nukeLandTick,
         travelDistance,
+        ...(opts.targetPos ? { targetPos: opts.targetPos } : {}),
+        ...(opts.standPos ? { standPos: opts.standPos } : {}),
+        ...(opts.secondaryTargetPos ? { secondaryTargetPos: opts.secondaryTargetPos } : {}),
+        ...(opts.secondaryStandPos ? { secondaryStandPos: opts.secondaryStandPos } : {}),
+        ...(opts.entryReason ? { entryReason: opts.entryReason } : {}),
         ...(opts.retreatThreshold !== undefined ? { retreatThreshold: opts.retreatThreshold } : {}),
       },
     },
     events,
+    ...(reinforcement ? { reinforcement } : {}),
+    defaultWaveInterval,
+    defaultBudgetEnergy,
     estimatedCost: {
       energy: bodyEnergy + boostEnergy + nukeEnergy,
       bodyEnergy,

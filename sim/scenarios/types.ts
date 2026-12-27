@@ -43,6 +43,33 @@ export interface WaveCreepSpec {
   roleHint?: string;
 }
 
+export type WavesSpec =
+  | { kind: "count"; count: number }
+  | { kind: "budget"; energy: number }
+  | { kind: "continuous" };
+
+export interface WaveReinforcementSpec {
+  ownerId: string;
+  roomName: string;
+  startTick: number;
+  interval: number;
+  travelDistance?: number;
+  mode: "count" | "budget" | "continuous";
+  maxWaves?: number;
+  budgetEnergy?: number;
+  initialCommittedEnergy?: number;
+  edge: "top" | "right" | "bottom" | "left";
+  positions?: Array<{ x: number; y: number }>;
+  nearPos?: { x: number; y: number };
+  creeps: WaveCreepSpec[];
+  secondaryEdge?: "top" | "right" | "bottom" | "left";
+  secondaryPositions?: Array<{ x: number; y: number }>;
+  secondaryNearPos?: { x: number; y: number };
+  secondaryCreeps?: WaveCreepSpec[];
+  respectSafeMode?: boolean;
+  namePrefix?: string;
+}
+
 export type ScriptedEvent =
   | { tick: number; kind: "cut_remote_income"; roomName?: string; seat?: string }
   | {
@@ -53,6 +80,7 @@ export type ScriptedEvent =
       roomName?: string;
       edge?: "top" | "right" | "bottom" | "left";
       positions?: Array<{ x: number; y: number }>;
+      nearPos?: { x: number; y: number };
       travelDistance?: number;
       creeps: WaveCreepSpec[];
     }
@@ -110,6 +138,7 @@ export interface FactionControllerSpec {
   gcl?: number | { level: number; progress?: number; progressTotal?: number };
   gpl?: number | { level: number; progress?: number; progressTotal?: number };
   initialSegments?: Record<number | string, string>;
+  safeModes?: number;
   isOpponent?: boolean;
 }
 
@@ -148,7 +177,9 @@ export interface ScenarioSpec {
   mapPoolPath?: string;
   terrainDir?: string;
   events?: ScriptedEvent[];
+  reinforcements?: WaveReinforcementSpec[];
   supply?: DefenderSupplySpec;
+  safeModes?: number;
   roomStatus?: Record<string, RoomStatusInfo>;
   offline?: boolean;
   disableEarlyStop?: boolean;
@@ -157,6 +188,9 @@ export interface ScenarioSpec {
   mapIdLabel?: string;
   shapeTags?: string[];
   isHoldout?: boolean;
+  entryX?: number;
+  entryY?: number;
+  entryReason?: string;
 }
 
 export interface SweepConfigFile {

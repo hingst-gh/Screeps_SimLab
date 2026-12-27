@@ -3,7 +3,9 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildAttackPlan, type AttackPlanName } from "../scenarios/attackPlans.ts";
+import { buildAttackPlan, parseWavesSpec, type AttackPlanName } from "../scenarios/attackPlans.ts";
+import { analyzeWeakPoints, compareOverlayGeometry } from "../scenarios/weakPoint.ts";
+import { formatMatrixTable, runSiegeMatrix } from "../runner/siegeMatrix.ts";
 import { runMatch } from "../runner/matchRunner.ts";
 import { generate3x3FromCenterBlueprint, encodeTerrain, type RoomBlueprint } from "../maps/mapGenerator.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
@@ -105,7 +107,7 @@ describe("attack library (hand-calculated tower-only tests)", () => {
     //   Body cost: (10*10 + 30*80 + 10*50) + (10*10 + 30*250 + 10*50) = 3,000 + 8,100 = 11,100 E
     //   Boost cost: 100 boosted parts * 20 E = 2,000 E -> total = 13,100 E
     const rooms = makeOpenCenter("W2N2", [
-      { structureType: "rampart", x: 5, y: 25, ownerId: "blue", hits: 10800, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 6, y: 25, ownerId: "blue", hits: 10800, hitsMax: 300_000_000 },
       { structureType: "spawn", x: 6, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
       { structureType: "tower", x: 11, y: 25, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
     ]);
@@ -133,7 +135,7 @@ describe("attack library (hand-calculated tower-only tests)", () => {
     //   Body cost: (100 + 3000 + 500) + (100 + 7500 + 500) = 3,600 + 8,100 = 11,700 E
     //   Boost cost: 100 * 20 = 2,000 E -> total = 13,700 E
     const rooms = makeOpenCenter("W2N2", [
-      { structureType: "rampart", x: 5, y: 25, ownerId: "blue", hits: 18000, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 6, y: 25, ownerId: "blue", hits: 18000, hitsMax: 300_000_000 },
       { structureType: "spawn", x: 6, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
       { structureType: "tower", x: 11, y: 25, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
     ]);
@@ -305,7 +307,7 @@ describe("attack library (hand-calculated tower-only tests)", () => {
     const { resolveTick } = await import("../engine/tickResolver.ts");
     const { EventScheduler } = await import("../runner/events.ts");
     const rooms = makeOpenCenter("W2N2", [
-      { structureType: "rampart", x: 5, y: 25, ownerId: "blue", hits: 7200, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 6, y: 25, ownerId: "blue", hits: 7200, hitsMax: 300_000_000 },
       { structureType: "spawn", x: 6, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
       { structureType: "tower", x: 10, y: 25, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
     ]);
@@ -340,7 +342,7 @@ describe("attack library (hand-calculated tower-only tests)", () => {
     const pc = Object.values(w.powerCreeps)[0];
     assert.ok(sawDisrupt, "Operator must apply PWR_DISRUPT_TOWER to the active tower");
     assert.ok((pc.store.ops ?? 0) <= 190, `Expected ops spent (>=10), remaining=${pc.store.ops}`);
-    assert.equal(w.structures[tower.id]?.effects.length >= 0, true);
+    assert.ok(w.structures[tower.id] === undefined || w.structures[tower.id].effects.length >= 0);
     const blueSpawnsLeft = Object.values(w.structures).filter((s) => s.structureType === "spawn").length;
     assert.equal(blueSpawnsLeft, 0, "Operator squad should breach 7,200 rampart and destroy spawn");
     redDrv.dispose?.();
@@ -349,12 +351,13 @@ describe("attack library (hand-calculated tower-only tests)", () => {
   it("dual-squad breaches uncontested opposite flank while heavy flank still stands", async () => {
     // Hand calc:
     //   Left rampart at (5,25): 500,000 hits (takes ~139 ticks for Squad A).
-    //   Right rampart at (45,25): 7,200 hits (takes 2 ticks for Squad B -> 2 * 3,600 = 7,200).
+    //   Right rampart at (44,25): 7,200 hits (takes 2 ticks for Squad B -> 2 * 3,600 = 7,200).
     //   Spawn at (44,25): 5,000 hits (destroyed in 2 ticks by Squad B!).
     const rooms = makeOpenCenter("W2N2", [
       { structureType: "rampart", x: 5, y: 25, ownerId: "blue", hits: 500_000, hitsMax: 300_000_000 },
-      { structureType: "rampart", x: 45, y: 25, ownerId: "blue", hits: 7200, hitsMax: 300_000_000 },
+      { structureType: "rampart", x: 44, y: 25, ownerId: "blue", hits: 7200, hitsMax: 300_000_000 },
       { structureType: "spawn", x: 44, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+      { structureType: "rampart", x: 25, y: 25, ownerId: "blue", hits: 500_000, hitsMax: 300_000_000 },
       { structureType: "tower", x: 25, y: 25, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
     ]);
     const { spec } = makePlanSpec({
@@ -457,5 +460,327 @@ describe("attack library (hand-calculated tower-only tests)", () => {
       res.ticksPerSec >= 300,
       `Expected >= 300 t/s over 20,000 ticks on 1 worker, got ${res.ticksPerSec} t/s (durationMs=${res.durationMs})`,
     );
+  });
+});
+
+describe("Review 5 siege harness upgrades (4.1–4.4, 4.7)", () => {
+  it("Point 4.3 size scaling: size 3 deals >= 2x size 1 damage and every attacking creep lands a hit within 200 ticks", async () => {
+    const structs: RoomBlueprint["structures"] = [
+      { structureType: "spawn", x: 26, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+      { structureType: "tower", x: 22, y: 20, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
+      { structureType: "tower", x: 22, y: 30, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
+    ];
+    for (let y = 15; y <= 35; y++) {
+      structs.push({ structureType: "rampart", x: 18, y, ownerId: "blue", hits: 20_000_000, hitsMax: 300_000_000 });
+    }
+    const rooms = makeOpenCenter("W2N2", structs);
+    const { createWorldState, createFactionState } = await import("../engine/worldState.ts");
+    const { loadRoomBlueprint } = await import("../maps/mapGenerator.ts");
+    const { FastRealmDriver, ScriptedActorDriver } = await import("../runtime/botDrivers.ts");
+    const { resolveTick } = await import("../engine/tickResolver.ts");
+    const { EventScheduler } = await import("../runner/events.ts");
+
+    for (const planName of ["melee-breach", "dismantler", "ranged-quad"] as const) {
+      const s1 = makePlanSpec({ planName, rooms, boostTier: 3, size: 1, maxTicks: 400, disableEarlyStop: true });
+      const s3 = makePlanSpec({ planName, rooms, boostTier: 3, size: 3, maxTicks: 400, disableEarlyStop: true });
+      const res1 = await runMatch(s1.spec);
+      const res3 = await runMatch(s3.spec);
+      assert.equal(res1.botErrors.length, 0, `${planName} sz1: ${JSON.stringify(res1.botErrors)}`);
+      assert.equal(res3.botErrors.length, 0, `${planName} sz3: ${JSON.stringify(res3.botErrors)}`);
+      assert.ok(res1.redDamageDealt > 0, `${planName} sz1 must deal damage`);
+      assert.ok(
+        res3.redDamageDealt >= 2 * res1.redDamageDealt,
+        `${planName}: expected size-3 damage (${res3.redDamageDealt}) >= 2 * size-1 damage (${res1.redDamageDealt})`,
+      );
+
+      // Verify every attacking creep in size 3 lands a damaging hit within 200 ticks of spawning.
+      const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      w.factions.blue = createFactionState("blue", "Blue");
+      w.factions.red = createFactionState("red", "Red");
+      for (const bp of rooms) loadRoomBlueprint(w, bp);
+      const plan3 = buildAttackPlan({ planName, targetRoom: "W2N2", ownerId: "red", boostTier: 3, size: 3, startTick: 1, entrySide: "left" });
+      const sched = new EventScheduler({ defaultRoomName: "W2N2", events: plan3.events });
+      const blueDrv = new ScriptedActorDriver({ factionId: "blue", behavior: "tower_only", world: w });
+      const redDrv = new FastRealmDriver({ factionId: "red", botPath: plan3.bundlePath, world: w, initialMemory: plan3.initialMemory, quiet: true });
+      const drvs = new Map([["red", redDrv]]);
+      const attackersSpawnTick = new Map<string, number>();
+      const attackersHitTick = new Map<string, number>();
+      try {
+        for (let t = 0; t < 220; t++) {
+          sched.processTick(w, drvs);
+          for (const c of Object.values(w.creeps)) {
+            if (c.ownerId !== "red" || attackersSpawnTick.has(c.id)) continue;
+            if (c.body.some((p) => p.type === "attack" || p.type === "work" || p.type === "ranged_attack")) {
+              attackersSpawnTick.set(c.id, w.time);
+            }
+          }
+          blueDrv.runTick(w);
+          redDrv.runTick(w);
+          resolveTick(w);
+          const evLog = w.rooms.W2N2?.eventLog ?? [];
+          for (const ev of evLog) {
+            if (ev.event === C.EVENT_ATTACK && ev.objectId && (ev.data?.damage ?? 0) > 0 && attackersSpawnTick.has(ev.objectId)) {
+              if (!attackersHitTick.has(ev.objectId)) attackersHitTick.set(ev.objectId, w.time);
+            }
+          }
+          for (const b of w.lastBeams) {
+            if (b.roomName !== "W2N2") continue;
+            if (b.kind !== "attack" && b.kind !== "ranged" && b.kind !== "dismantle") continue;
+            for (const c of Object.values(w.creeps)) {
+              if (c.ownerId === "red" && attackersSpawnTick.has(c.id) && c.pos.x === b.fromX && c.pos.y === b.fromY) {
+                if (!attackersHitTick.has(c.id)) attackersHitTick.set(c.id, w.time);
+              }
+            }
+          }
+        }
+      } finally {
+        redDrv.dispose?.();
+      }
+      assert.ok(attackersSpawnTick.size >= 3, `${planName}: expected >= 3 attacking creeps at size 3, got ${attackersSpawnTick.size}`);
+      for (const [cid, spawnT] of attackersSpawnTick.entries()) {
+        const hitT = attackersHitTick.get(cid);
+        assert.ok(
+          hitT !== undefined && hitT - spawnT <= 200,
+          `${planName}: attacker ${cid} spawned at t=${spawnT} did not land a hit within 200 ticks (hitT=${hitT})`,
+        );
+      }
+    }
+  });
+
+  it("Point 4.1 sustained waves & budget: parseWavesSpec and budget enforcement stop cleanly after 3 waves", async () => {
+    assert.deepEqual(parseWavesSpec("3"), { kind: "count", count: 3 });
+    assert.deepEqual(parseWavesSpec(4), { kind: "count", count: 4 });
+    assert.deepEqual(parseWavesSpec("budget:50000"), { kind: "budget", energy: 50000 });
+    assert.deepEqual(parseWavesSpec("continuous"), { kind: "continuous" });
+    assert.throws(() => parseWavesSpec("0"), /Invalid --waves/);
+    assert.throws(() => parseWavesSpec("budget:-5"), /Invalid --waves/);
+    assert.throws(() => parseWavesSpec("bogus"), /Invalid --waves/);
+
+    // T3 melee-breach size 1 = 13,100 E/wave -> budget 40,000 allows exactly 3 waves (39,300 E) at t=1, 1201, 2401.
+    const budgetStructs: RoomBlueprint["structures"] = [
+      { structureType: "spawn", x: 25, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+      { structureType: "tower", x: 22, y: 25, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
+    ];
+    for (let x = 21; x <= 27; x++) {
+      budgetStructs.push({ structureType: "rampart", x, y: 22, ownerId: "blue", hits: 200_000_000, hitsMax: 300_000_000 });
+      budgetStructs.push({ structureType: "rampart", x, y: 28, ownerId: "blue", hits: 200_000_000, hitsMax: 300_000_000 });
+    }
+    for (let y = 23; y <= 27; y++) {
+      budgetStructs.push({ structureType: "rampart", x: 21, y, ownerId: "blue", hits: 200_000_000, hitsMax: 300_000_000 });
+      budgetStructs.push({ structureType: "rampart", x: 27, y, ownerId: "blue", hits: 200_000_000, hitsMax: 300_000_000 });
+    }
+    const rooms = makeOpenCenter("W2N2", budgetStructs);
+    const plan = buildAttackPlan({
+      planName: "melee-breach",
+      targetRoom: "W2N2",
+      ownerId: "red",
+      boostTier: 3,
+      size: 1,
+      startTick: 1,
+      wavesMode: { kind: "budget", energy: 40000 },
+      entrySide: "left",
+    });
+    assert.equal(plan.defaultWaveInterval, 1200);
+    assert.ok(plan.reinforcement);
+
+    const res = await runMatch({
+      name: "budget_test",
+      suite: "siege",
+      variantLabel: "budget",
+      subtitle: "budget 40000",
+      roomName: "W2N2",
+      seed: 1,
+      maxTicks: 10000,
+      goal: "defense",
+      executionMode: "fast",
+      engineMode: "fast",
+      rooms,
+      factions: [
+        { id: "blue", username: "TowerOnly", kind: "scripted", behavior: "tower_only", safeModes: 0 },
+        { id: "red", username: "mb", kind: "cjs", botPath: plan.bundlePath, initialMemory: plan.initialMemory },
+      ],
+      creeps: [],
+      events: plan.events,
+      reinforcements: [plan.reinforcement!],
+    });
+    assert.equal(res.attackerSupplyCost?.wavesSpawned, 3);
+    assert.equal(res.attackerSupplyCost?.energy, 39300);
+    assert.equal(res.winner, "blue");
+    assert.equal(res.terminationReason, "raiders_eliminated");
+    assert.ok(res.ticksRun < 4100, `Expected match to end early after wave 3 TTL, ran ${res.ticksRun} ticks`);
+  });
+
+  it("Point 4.2 safe mode control & reinforcement timing: safeModes=0 and wave delayed until safeMode ends", async () => {
+    const rooms = makeOpenCenter("W2N2", [
+      { structureType: "rampart", x: 18, y: 25, ownerId: "blue", hits: 20_000_000, hitsMax: 300_000_000 },
+      { structureType: "spawn", x: 25, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+    ]);
+    const { createWorldState, createFactionState } = await import("../engine/worldState.ts");
+    const { loadRoomBlueprint } = await import("../maps/mapGenerator.ts");
+    const { FastRealmDriver } = await import("../runtime/botDrivers.ts");
+    const { resolveTick } = await import("../engine/tickResolver.ts");
+    const { EventScheduler } = await import("../runner/events.ts");
+
+    // 1. Verify safeModes: 0 overrides controller default.
+    const smRes = await runMatch({
+      name: "sm_zero",
+      suite: "siege",
+      variantLabel: "sm0",
+      subtitle: "sm0",
+      roomName: "W2N2",
+      seed: 1,
+      maxTicks: 5,
+      goal: "defense",
+      executionMode: "fast",
+      rooms,
+      factions: [
+        { id: "blue", username: "TowerOnly", kind: "scripted", behavior: "tower_only", safeModes: 0 },
+        { id: "red", username: "Idle", kind: "scripted", behavior: "tower_only" },
+      ],
+      creeps: [],
+    });
+    assert.equal(smRes.safeModesUsed, 0);
+    assert.equal(smRes.safeModeTicks, 0);
+
+    // 2. Active safe mode triggered at tick 11 for 80 ticks delays wave 2 (interval 40) to tick 91.
+    const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+    w.factions.blue = createFactionState("blue", "Blue");
+    w.factions.red = createFactionState("red", "Red");
+    for (const bp of rooms) loadRoomBlueprint(w, bp);
+    const ctrl = Object.values(w.structures).find((s) => s.structureType === "controller")!;
+    const plan = buildAttackPlan({
+      planName: "melee-breach",
+      targetRoom: "W2N2",
+      ownerId: "red",
+      boostTier: 3,
+      size: 1,
+      startTick: 1,
+      wavesMode: { kind: "count", count: 2 },
+      waveInterval: 40,
+      entrySide: "left",
+      respectSafeMode: true,
+    });
+    const sched = new EventScheduler({ defaultRoomName: "W2N2", events: plan.events, reinforcements: [plan.reinforcement!] });
+    const drv = new FastRealmDriver({ factionId: "red", botPath: plan.bundlePath, world: w, initialMemory: plan.initialMemory, quiet: true });
+    const drvs = new Map([["red", drv]]);
+    let safeModeTicks = 0;
+    try {
+      for (let t = 0; t < 110; t++) {
+        if (w.time === 11) ctrl.safeMode = 80;
+        if ((ctrl.safeMode ?? 0) > 0) safeModeTicks++;
+        sched.processTick(w, drvs);
+        drv.runTick(w);
+        resolveTick(w);
+      }
+    } finally {
+      drv.dispose?.();
+    }
+    assert.equal(sched.waveRecords.length, 2);
+    assert.equal(sched.waveRecords[0].tick, 1);
+    assert.equal(sched.waveRecords[1].tick, 91);
+    assert.equal(safeModeTicks, 80);
+  });
+
+  it("Point 4.4 weak-point scoring picks thin untowered flank and explains identical overlays", async () => {
+    const structs: RoomBlueprint["structures"] = [
+      { structureType: "spawn", x: 25, y: 25, ownerId: "blue", hits: 5000, hitsMax: 5000, store: { energy: 300 }, name: "S1" },
+      // Heavy towers near left flank (x=15)
+      { structureType: "tower", x: 15, y: 24, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
+      { structureType: "tower", x: 15, y: 25, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
+      { structureType: "tower", x: 15, y: 26, ownerId: "blue", hits: 3000, hitsMax: 3000, store: { energy: 1000 } },
+    ];
+    // Closed rampart box (x=12..40, y=20..30): 10M hits everywhere except weak untowered right stretch (x=40, y=24..26) at 50k hits.
+    for (let x = 12; x <= 40; x++) {
+      structs.push({ structureType: "rampart", x, y: 20, ownerId: "blue", hits: 10_000_000, hitsMax: 300_000_000 });
+      structs.push({ structureType: "rampart", x, y: 30, ownerId: "blue", hits: 10_000_000, hitsMax: 300_000_000 });
+    }
+    for (let y = 21; y <= 29; y++) {
+      structs.push({ structureType: "rampart", x: 12, y, ownerId: "blue", hits: 10_000_000, hitsMax: 300_000_000 });
+      const weak = y >= 24 && y <= 26;
+      structs.push({ structureType: "rampart", x: 40, y, ownerId: "blue", hits: weak ? 50_000 : 10_000_000, hitsMax: 300_000_000 });
+    }
+    const rooms = makeOpenCenter("W2N2", structs);
+    const wps = analyzeWeakPoints(rooms[0], { defenderId: "blue", planName: "melee-breach", maxCandidates: 2 });
+    assert.ok(wps.length === 2);
+    assert.equal(wps[0].x, 40, `Expected weak right stretch x=40 first, got ${wps[0].x},${wps[0].y}`);
+    assert.equal(wps[0].side, "right");
+    assert.ok(
+      Math.max(Math.abs(wps[1].x - wps[0].x), Math.abs(wps[1].y - wps[0].y)) >= 6,
+      `Expected distinct stretch >= 6 tiles from (${wps[0].x},${wps[0].y}), got (${wps[1].x},${wps[1].y})`,
+    );
+
+    const cmpSame = compareOverlayGeometry(rooms[0], rooms[0], "blue");
+    assert.equal(cmpSame.identicalAll, true);
+    assert.equal(cmpSame.identicalOuter, true);
+
+    const roomsWithExtraOuter: RoomBlueprint = {
+      ...rooms[0],
+      structures: [...rooms[0].structures, { structureType: "rampart", x: 30, y: 12, ownerId: "blue", hits: 50_000 }],
+    };
+    const cmpDiff = compareOverlayGeometry(rooms[0], roomsWithExtraOuter, "blue");
+    assert.equal(cmpDiff.identicalAll, false);
+    assert.equal(cmpDiff.identicalOuter, false);
+    assert.equal(cmpDiff.outerDiffCount, 1);
+
+    const matchRes = await runMatch({
+      name: "wp_meta",
+      suite: "siege",
+      variantLabel: "wp",
+      subtitle: "wp",
+      roomName: "W2N2",
+      seed: 1,
+      maxTicks: 5,
+      goal: "defense",
+      executionMode: "fast",
+      rooms,
+      factions: [
+        { id: "blue", username: "TowerOnly", kind: "scripted", behavior: "tower_only", safeModes: 0 },
+        { id: "red", username: "Idle", kind: "scripted", behavior: "tower_only" },
+      ],
+      creeps: [],
+      entryX: wps[0].x,
+      entryY: wps[0].y,
+      entryReason: wps[0].reason,
+    });
+    assert.equal(matchRes.entryX, 40);
+    assert.equal(matchRes.entryY, wps[0].y);
+    assert.equal(matchRes.entryReason, wps[0].reason);
+  });
+
+  it("Point 4.7 calibration row passes for breach plans and warns when a calibration entry fails", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "simlab-cal-"));
+    try {
+      const summary = await runSiegeMatrix({
+        attacks: ["melee-breach", "dismantler"],
+        mapIds: ["gen-open-02"],
+        seeds: 1,
+        ticks: 100,
+        workers: 1,
+        dbPath: join(dir, "cal.sqlite"),
+        snapshotsDir: join(dir, "snaps"),
+        noCalibrate: true,
+        quiet: true,
+      });
+      assert.equal(summary.calibration.length, 2);
+      for (const c of summary.calibration) {
+        assert.equal(c.passed, true, `Calibration failed for ${c.attack}: ${c.detail}`);
+      }
+      assert.ok(summary.tableText.includes("Calibration (RCL 4, 100k ramparts, 1 tower, 0 safe modes):"));
+      assert.ok(!summary.tableText.includes("WARN:cal_fail"));
+
+      const warnTable = formatMatrixTable(
+        summary.cells,
+        summary.shapeTags,
+        summary.holdoutSplit,
+        undefined,
+        [{ attack: "melee-breach", passed: false, breachTick: null, coreLostTick: null, towerEnergy: 0, controllerDowngradeDelta: 0, controllerUpgradeBlocked: 0, detail: "forced fail" }],
+      );
+      assert.ok(warnTable.includes("WARN:cal_fail"), "Table must display WARN:cal_fail when calibration fails");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,12 +1,16 @@
 // sim/bots/attackers/tower-drain/main.js — Standalone border tower-drain bot.
 // Steps just inside targetRoom to absorb a tower volley, then crosses back to stagingRoom to heal to full.
+// Supports size > 1 with lateral staging spread and BFS exit retreat.
 "use strict";
 
 var cachedPlan = null;
 var safeModeUntilTick = 0;
 
 function getPlan() {
-  if (!cachedPlan || Game.time <= 1) cachedPlan = Memory.plan || {};
+  if (!cachedPlan || Game.time <= 1) {
+    cachedPlan = Memory.plan || {};
+    safeModeUntilTick = 0;
+  }
   return cachedPlan;
 }
 
@@ -25,6 +29,42 @@ function isOnBorder(pos) {
   return pos.x === 0 || pos.x === 49 || pos.y === 0 || pos.y === 49;
 }
 
+function dirFromDelta(dx, dy) {
+  if (dx === 0 && dy < 0) return TOP;
+  if (dx > 0 && dy < 0) return TOP_RIGHT;
+  if (dx > 0 && dy === 0) return RIGHT;
+  if (dx > 0 && dy > 0) return BOTTOM_RIGHT;
+  if (dx === 0 && dy > 0) return BOTTOM;
+  if (dx < 0 && dy > 0) return BOTTOM_LEFT;
+  if (dx < 0 && dy === 0) return LEFT;
+  if (dx < 0 && dy < 0) return TOP_LEFT;
+  return 0;
+}
+
+function stepStagingClear(creep, side, idx) {
+  var outDir = exitDirForSide(side);
+  var depth =
+    side === "left" ? 49 - creep.pos.x :
+    side === "right" ? creep.pos.x :
+    side === "top" ? 49 - creep.pos.y : creep.pos.y;
+  if (depth >= 3 && !isOnBorder(creep.pos)) return;
+  var terrain = creep.room.getTerrain();
+  var lateral = (idx % 3) - 1;
+  var dx = outDir === LEFT ? -1 : outDir === RIGHT ? 1 : lateral;
+  var dy = outDir === TOP ? -1 : outDir === BOTTOM ? 1 : lateral;
+  var cands = [[dx, dy], [dx, 0], [0, dy]];
+  for (var i = 0; i < cands.length; i++) {
+    var nx = creep.pos.x + cands[i][0];
+    var ny = creep.pos.y + cands[i][1];
+    if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
+    if (terrain.get(nx, ny) !== TERRAIN_MASK_WALL) {
+      creep.move(dirFromDelta(cands[i][0], cands[i][1]));
+      return;
+    }
+  }
+  creep.move(outDir);
+}
+
 module.exports.loop = function () {
   var names = Object.keys(Game.creeps);
   if (names.length === 0) return;
@@ -35,11 +75,11 @@ module.exports.loop = function () {
   var outDir = exitDirForSide(side);
   var inDir = oppositeDir(outDir);
   var targetRoom = Game.rooms[targetRoomName];
-  if (Game.time <= 1) safeModeUntilTick = 0;
-  if (targetRoom && targetRoom.controller && targetRoom.controller.safeMode > 0) {
-    safeModeUntilTick = Game.time + targetRoom.controller.safeMode;
+  if (targetRoom && targetRoom.controller) {
+    if (targetRoom.controller.safeMode > 0) safeModeUntilTick = Game.time + targetRoom.controller.safeMode;
+    else safeModeUntilTick = 0;
   }
-  var safeMode = Boolean(targetRoom && targetRoom.controller && targetRoom.controller.safeMode > 0) || Game.time < safeModeUntilTick;
+  var safeMode = Game.time < safeModeUntilTick;
 
   var creeps = [];
   for (var i = 0; i < names.length; i++) {
@@ -47,35 +87,30 @@ module.exports.loop = function () {
     if (!c.spawning) creeps.push(c);
   }
   if (creeps.length === 0) return;
+  creeps.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
 
-  // Heal self or most-injured nearby ally every tick.
   for (var j = 0; j < creeps.length; j++) {
     var cr = creeps[j];
     var bestHeal = cr;
     for (var k = 0; k < creeps.length; k++) {
       var ally = creeps[k];
-      if (ally.hits < ally.hitsMax && cr.pos.isNearTo(ally) && ally.hits / ally.hitsMax < bestHeal.hits / bestHeal.hitsMax) {
+      if (ally.room.name === cr.room.name && ally.hits < ally.hitsMax && cr.pos.isNearTo(ally) && ally.hits / ally.hitsMax < bestHeal.hits / bestHeal.hitsMax) {
         bestHeal = ally;
       }
     }
     if (cr.getActiveBodyparts(HEAL) > 0) cr.heal(bestHeal);
 
-    var inTarget = cr.room.name === targetRoomName;
-    if (inTarget) {
-      // Absorb one volley (if healthy and no safe mode) then step onto border to cross out.
+    if (cr.room.name === targetRoomName) {
       if (cr.hits < cr.hitsMax * threshold || safeMode) {
         cr.move(outDir);
       } else if (isOnBorder(cr.pos)) {
-        // Just crossed in: step 1 tile inside so we stay to draw a volley without bouncing immediately.
         cr.move(inDir);
       } else {
-        // Already 1 tile inside at full HP -> step out next tick after drawing fire if damaged, else stay/oscillate.
         cr.move(outDir);
       }
     } else {
-      // In stagingRoom: step off border while healing, re-enter when at full HP and no safe mode.
       if (cr.hits < cr.hitsMax || safeMode) {
-        if (isOnBorder(cr.pos)) cr.move(outDir);
+        stepStagingClear(cr, side, j);
       } else {
         cr.move(inDir);
       }

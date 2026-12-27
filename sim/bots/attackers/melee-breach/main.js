@@ -1,16 +1,25 @@
 // sim/bots/attackers/melee-breach/main.js — Standalone melee breach + healer squad.
-// Reads Memory.plan once into module heap to avoid per-tick Memory serialization overhead.
+// Supports arbitrary size/waves via (wave, idx) pairing, per-attacker slot reservation,
+// cached outside-reachable geometry, cross-pair healing, and BFS safe-mode retreat.
 "use strict";
 
 var cachedPlan = null;
-var cachedTargetId = null;
-var cachedTargetScanTick = -100;
-var retreatUntilFull = false;
 var safeModeUntilTick = 0;
+var retreatByPair = Object.create(null);
+var lastPosByCreep = Object.create(null);
+var stallByCreep = Object.create(null);
+var geomCache = null;
+var distCache = Object.create(null);
 
 function getPlan() {
   if (!cachedPlan || Game.time <= 1) {
     cachedPlan = Memory.plan || {};
+    safeModeUntilTick = 0;
+    retreatByPair = Object.create(null);
+    lastPosByCreep = Object.create(null);
+    stallByCreep = Object.create(null);
+    geomCache = null;
+    distCache = Object.create(null);
   }
   return cachedPlan;
 }
@@ -26,277 +35,657 @@ function oppositeDir(dir) {
   return ((dir + 3) % 8) + 1;
 }
 
-function stepDir(from, to) {
-  var dx = Math.sign(to.x - from.x);
-  var dy = Math.sign(to.y - from.y);
-  if (dx === 0 && dy === -1) return TOP;
-  if (dx === 1 && dy === -1) return TOP_RIGHT;
-  if (dx === 1 && dy === 0) return RIGHT;
-  if (dx === 1 && dy === 1) return BOTTOM_RIGHT;
-  if (dx === 0 && dy === 1) return BOTTOM;
-  if (dx === -1 && dy === 1) return BOTTOM_LEFT;
-  if (dx === -1 && dy === 0) return LEFT;
-  if (dx === -1 && dy === -1) return TOP_LEFT;
-  return 0;
-}
-
 function isOnBorder(pos) {
   return pos.x === 0 || pos.x === 49 || pos.y === 0 || pos.y === 49;
 }
 
-function moveTowardBorder(creep, side) {
-  var dir = exitDirForSide(side);
-  return creep.move(dir);
+function dirFromDelta(dx, dy) {
+  if (dx === 0 && dy < 0) return TOP;
+  if (dx > 0 && dy < 0) return TOP_RIGHT;
+  if (dx > 0 && dy === 0) return RIGHT;
+  if (dx > 0 && dy > 0) return BOTTOM_RIGHT;
+  if (dx === 0 && dy > 0) return BOTTOM;
+  if (dx < 0 && dy > 0) return BOTTOM_LEFT;
+  if (dx < 0 && dy === 0) return LEFT;
+  if (dx < 0 && dy < 0) return TOP_LEFT;
+  return 0;
+}
+
+function parsePairKey(name) {
+  var m = name.match(/_(w\d+)_(?:[a-zA-Z]+)(\d+)$/);
+  if (m) return m[1] + "_" + m[2];
+  return null;
+}
+
+function isWalkableStruct(s) {
+  var t = s.structureType;
+  if (t === STRUCTURE_ROAD || t === STRUCTURE_CONTAINER) return true;
+  if (t === STRUCTURE_RAMPART && (s.my || s.isPublic)) return true;
+  return false;
+}
+
+function buildGeom(room, side) {
+  var structs = room.find(FIND_STRUCTURES);
+  if (geomCache && geomCache.roomName === room.name && geomCache.side === side &&
+      geomCache.structCount === structs.length && Game.time - geomCache.tick < 25) {
+    return geomCache;
+  }
+  var terrain = room.getTerrain();
+  var blocked = new Uint8Array(2500);
+  var standable = new Uint8Array(2500);
+  for (var y = 0; y < 50; y++) {
+    for (var x = 0; x < 50; x++) {
+      var idx = y * 50 + x;
+      if (terrain.get(x, y) === TERRAIN_MASK_WALL) blocked[idx] = 1;
+      else standable[idx] = 1;
+    }
+  }
+  var sources = room.find(FIND_SOURCES);
+  for (var si = 0; si < sources.length; si++) {
+    standable[sources[si].pos.y * 50 + sources[si].pos.x] = 0;
+  }
+  var minerals = room.find(FIND_MINERALS);
+  for (var mni = 0; mni < minerals.length; mni++) {
+    standable[minerals[mni].pos.y * 50 + minerals[mni].pos.x] = 0;
+  }
+
+  var barriers = [];
+  var cores = [];
+  var others = [];
+  var barrierByTile = new Uint8Array(2500);
+  for (var i = 0; i < structs.length; i++) {
+    var s = structs[i];
+    if (s.hits !== undefined && s.hits <= 0) continue;
+    var t = s.structureType;
+    var idx2 = s.pos.y * 50 + s.pos.x;
+    if (t === STRUCTURE_WALL || (t === STRUCTURE_RAMPART && !s.my && !s.isPublic)) {
+      blocked[idx2] = 1;
+      standable[idx2] = 0;
+      barrierByTile[idx2] = 1;
+      barriers.push(s);
+    } else if (!isWalkableStruct(s)) {
+      standable[idx2] = 0;
+    }
+    if (s.owner && !s.my) {
+      if (t === STRUCTURE_SPAWN || t === STRUCTURE_TOWER || t === STRUCTURE_STORAGE || t === STRUCTURE_TERMINAL) {
+        cores.push(s);
+      } else if (t !== STRUCTURE_CONTROLLER && t !== STRUCTURE_RAMPART && t !== STRUCTURE_WALL && s.hits > 0) {
+        others.push(s);
+      }
+    }
+  }
+
+  // Outside reachable BFS from ALL open room borders.
+  var outside = new Uint8Array(2500);
+  var distToExit = new Int16Array(2500);
+  for (var di = 0; di < 2500; di++) distToExit[di] = -1;
+  var q = new Int32Array(2500);
+  var head = 0;
+  var tail = 0;
+  for (var k = 1; k < 49; k++) {
+    var pts = [[k, 0], [k, 49], [0, k], [49, k]];
+    for (var pi = 0; pi < 4; pi++) {
+      var bx = pts[pi][0];
+      var by = pts[pi][1];
+      var bIdx = by * 50 + bx;
+      if (!blocked[bIdx] && !outside[bIdx]) {
+        outside[bIdx] = 1;
+        q[tail++] = bIdx;
+      }
+    }
+  }
+  while (head < tail) {
+    var cur = q[head++];
+    var cx = cur % 50;
+    var cy = (cur - cx) / 50;
+    for (var dy = -1; dy <= 1; dy++) {
+      var ny = cy + dy;
+      if (ny < 0 || ny > 49) continue;
+      for (var dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        var nx = cx + dx;
+        if (nx < 0 || nx > 49) continue;
+        var nIdx = ny * 50 + nx;
+        if (!blocked[nIdx] && !outside[nIdx]) {
+          outside[nIdx] = 1;
+          q[tail++] = nIdx;
+        }
+      }
+    }
+  }
+
+  // Distance to exit strictly on `side` for safe-mode / HP retreats.
+  head = 0;
+  tail = 0;
+  for (var ek = 1; ek < 49; ek++) {
+    var ex = side === "left" ? 0 : side === "right" ? 49 : ek;
+    var ey = side === "top" ? 0 : side === "bottom" ? 49 : ek;
+    var eIdx = ey * 50 + ex;
+    if (!blocked[eIdx] && distToExit[eIdx] === -1) {
+      distToExit[eIdx] = 0;
+      q[tail++] = eIdx;
+    }
+  }
+  while (head < tail) {
+    var eCur = q[head++];
+    var ex2 = eCur % 50;
+    var ey2 = (eCur - ex2) / 50;
+    var nd = distToExit[eCur] + 1;
+    for (var edy = -1; edy <= 1; edy++) {
+      var eny = ey2 + edy;
+      if (eny < 0 || eny > 49) continue;
+      for (var edx = -1; edx <= 1; edx++) {
+        if (edx === 0 && edy === 0) continue;
+        var enx = ex2 + edx;
+        if (enx < 0 || enx > 49) continue;
+        var enIdx = eny * 50 + enx;
+        if (!blocked[enIdx] && distToExit[enIdx] === -1) {
+          distToExit[enIdx] = nd;
+          q[tail++] = enIdx;
+        }
+      }
+    }
+  }
+
+  var hasReachableStand = function (sx, sy) {
+    for (var ady = -1; ady <= 1; ady++) {
+      var any = sy + ady;
+      if (any < 1 || any > 48) continue;
+      for (var adx = -1; adx <= 1; adx++) {
+        if (adx === 0 && ady === 0) continue;
+        var anx = sx + adx;
+        if (anx < 1 || anx > 48) continue;
+        var aIdx = any * 50 + anx;
+        if (standable[aIdx] && outside[aIdx]) return true;
+      }
+    }
+    return false;
+  };
+
+  var corePrio = function (st) {
+    if (st === STRUCTURE_SPAWN) return 0;
+    if (st === STRUCTURE_TOWER) return 1;
+    if (st === STRUCTURE_STORAGE) return 2;
+    if (st === STRUCTURE_TERMINAL) return 3;
+    return 4;
+  };
+
+  var reachableCores = [];
+  for (var ci = 0; ci < cores.length; ci++) {
+    var cs = cores[ci];
+    if (barrierByTile[cs.pos.y * 50 + cs.pos.x]) continue;
+    if (hasReachableStand(cs.pos.x, cs.pos.y)) reachableCores.push({ obj: cs, prio: corePrio(cs.structureType) });
+  }
+  var reachableOthers = [];
+  for (var oi = 0; oi < others.length; oi++) {
+    var os = others[oi];
+    if (barrierByTile[os.pos.y * 50 + os.pos.x]) continue;
+    if (hasReachableStand(os.pos.x, os.pos.y)) reachableOthers.push({ obj: os, prio: 5 });
+  }
+  var reachableBarriers = [];
+  for (var bi = 0; bi < barriers.length; bi++) {
+    var bs = barriers[bi];
+    if (hasReachableStand(bs.pos.x, bs.pos.y)) reachableBarriers.push(bs);
+  }
+
+  distCache = Object.create(null);
+  geomCache = {
+    roomName: room.name,
+    side: side,
+    structCount: structs.length,
+    tick: Game.time,
+    standable: standable,
+    blocked: blocked,
+    outside: outside,
+    distToExit: distToExit,
+    reachableCores: reachableCores,
+    reachableOthers: reachableOthers,
+    reachableBarriers: reachableBarriers,
+  };
+  return geomCache;
+}
+
+function getDistField(geom, gx, gy) {
+  var key = gx + "," + gy;
+  var cached = distCache[key];
+  if (cached) return cached;
+  var dist = new Int16Array(2500);
+  for (var i = 0; i < 2500; i++) dist[i] = -1;
+  var q = new Int32Array(2500);
+  var head = 0;
+  var tail = 0;
+  var gIdx = gy * 50 + gx;
+  if (geom.standable[gIdx]) {
+    dist[gIdx] = 0;
+    q[tail++] = gIdx;
+  }
+  while (head < tail) {
+    var cur = q[head++];
+    var cx = cur % 50;
+    var cy = (cur - cx) / 50;
+    var nd = dist[cur] + 1;
+    for (var dy = -1; dy <= 1; dy++) {
+      var ny = cy + dy;
+      if (ny < 0 || ny > 49) continue;
+      for (var dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        var nx = cx + dx;
+        if (nx < 0 || nx > 49) continue;
+        var nIdx = ny * 50 + nx;
+        if (geom.standable[nIdx] && dist[nIdx] === -1) {
+          dist[nIdx] = nd;
+          q[tail++] = nIdx;
+        }
+      }
+    }
+  }
+  distCache[key] = dist;
+  return dist;
+}
+
+function stepByDistField(creep, geom, dist, occupied) {
+  var x = creep.pos.x;
+  var y = creep.pos.y;
+  var curD = dist[y * 50 + x];
+  var bestD = curD >= 0 ? curD : 9999;
+  var bestDx = 0;
+  var bestDy = 0;
+  for (var dy = -1; dy <= 1; dy++) {
+    var ny = y + dy;
+    if (ny < 0 || ny > 49) continue;
+    for (var dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      var nx = x + dx;
+      if (nx < 0 || nx > 49) continue;
+      var nIdx = ny * 50 + nx;
+      if (!geom.standable[nIdx] || occupied[nIdx]) continue;
+      var d = dist[nIdx];
+      if (d >= 0 && d < bestD) {
+        bestD = d;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+  if (bestDx !== 0 || bestDy !== 0) {
+    creep.move(dirFromDelta(bestDx, bestDy));
+    return true;
+  }
+  return false;
+}
+
+function stepRetreatStaging(creep, side, idx) {
+  var outDir = exitDirForSide(side);
+  var x = creep.pos.x;
+  var y = creep.pos.y;
+  var depth =
+    side === "left" ? 49 - x :
+    side === "right" ? x :
+    side === "top" ? 49 - y : y;
+  if (depth >= 4 && !isOnBorder(creep.pos)) return;
+  var terrain = creep.room.getTerrain();
+  var lateral = (idx % 3) - 1;
+  var dx = outDir === LEFT ? -1 : outDir === RIGHT ? 1 : lateral;
+  var dy = outDir === TOP ? -1 : outDir === BOTTOM ? 1 : lateral;
+  var candidates = [[dx, dy]];
+  if (outDir === LEFT || outDir === RIGHT) {
+    candidates.push([dx, 0], [dx, 1], [dx, -1], [0, lateral || 1]);
+  } else {
+    candidates.push([0, dy], [1, dy], [-1, dy], [lateral || 1, 0]);
+  }
+  for (var i = 0; i < candidates.length; i++) {
+    var nx = x + candidates[i][0];
+    var ny = y + candidates[i][1];
+    if (nx < 1 || nx > 48 || ny < 1 || ny > 48) continue;
+    if (terrain.get(nx, ny) !== TERRAIN_MASK_WALL) {
+      creep.move(dirFromDelta(candidates[i][0], candidates[i][1]));
+      return;
+    }
+  }
+  creep.move(outDir);
 }
 
 function pickTowerFocus(creeps) {
-  var best = null;
-  for (var i = 0; i < creeps.length; i++) {
+  var best = creeps[0];
+  for (var i = 1; i < creeps.length; i++) {
     var c = creeps[i];
-    if (!best) {
-      best = c;
-      continue;
-    }
     var ch = c.getActiveBodyparts(HEAL);
     var bh = best.getActiveBodyparts(HEAL);
-    if (ch !== bh) {
-      if (ch > bh) best = c;
-      continue;
+    if (ch > bh || (ch === bh && (c.hits < best.hits || (c.hits === best.hits && c.id < best.id)))) {
+      best = c;
     }
-    if (c.hits !== best.hits) {
-      if (c.hits < best.hits) best = c;
-      continue;
-    }
-    if (c.id < best.id) best = c;
   }
   return best;
-}
-
-function pickBreachTarget(room, refPos) {
-  if (cachedTargetId && Game.time - cachedTargetScanTick < 10) {
-    var existing = Game.getObjectById(cachedTargetId);
-    if (existing && existing.room && existing.room.name === room.name && existing.hits > 0) {
-      return existing;
-    }
-  }
-  cachedTargetScanTick = Game.time;
-  var hostiles = room.find(FIND_HOSTILE_CREEPS);
-  if (hostiles.length > 0) {
-    var adjHostile = null;
-    var bestD = 99;
-    for (var hi = 0; hi < hostiles.length; hi++) {
-      var d = refPos.getRangeTo(hostiles[hi]);
-      if (d < bestD && d <= 2) {
-        bestD = d;
-        adjHostile = hostiles[hi];
-      }
-    }
-    if (adjHostile) {
-      cachedTargetId = adjHostile.id;
-      return adjHostile;
-    }
-  }
-  var structs = room.find(FIND_STRUCTURES);
-  var walls = [];
-  var core = [];
-  var other = [];
-  for (var i = 0; i < structs.length; i++) {
-    var s = structs[i];
-    if (s.structureType === STRUCTURE_RAMPART || s.structureType === STRUCTURE_WALL) {
-      if (s.structureType === STRUCTURE_RAMPART && s.my) continue;
-      if (s.hits > 0) walls.push(s);
-    } else if (
-      s.owner && !s.my &&
-      (s.structureType === STRUCTURE_SPAWN ||
-        s.structureType === STRUCTURE_TOWER ||
-        s.structureType === STRUCTURE_STORAGE ||
-        s.structureType === STRUCTURE_TERMINAL)
-    ) {
-      core.push(s);
-    } else if (s.owner && !s.my && s.structureType !== STRUCTURE_CONTROLLER && s.hits > 0) {
-      other.push(s);
-    }
-  }
-  // Prefer weakest rampart/wall first; if already adjacent to core, hit core immediately.
-  if (core.length > 0) {
-    for (var ci = 0; ci < core.length; ci++) {
-      if (refPos.getRangeTo(core[ci]) <= 1) {
-        cachedTargetId = core[ci].id;
-        return core[ci];
-      }
-    }
-  }
-  if (walls.length > 0) {
-    walls.sort(function (a, b) {
-      if (a.hits !== b.hits) return a.hits - b.hits;
-      return refPos.getRangeTo(a) - refPos.getRangeTo(b) || (a.id < b.id ? -1 : 1);
-    });
-    cachedTargetId = walls[0].id;
-    return walls[0];
-  }
-  if (core.length > 0) {
-    core.sort(function (a, b) {
-      return refPos.getRangeTo(a) - refPos.getRangeTo(b) || (a.id < b.id ? -1 : 1);
-    });
-    cachedTargetId = core[0].id;
-    return core[0];
-  }
-  if (other.length > 0) {
-    other.sort(function (a, b) {
-      return refPos.getRangeTo(a) - refPos.getRangeTo(b) || (a.id < b.id ? -1 : 1);
-    });
-    cachedTargetId = other[0].id;
-    return other[0];
-  }
-  cachedTargetId = null;
-  return null;
 }
 
 module.exports.loop = function () {
   var names = Object.keys(Game.creeps);
   if (names.length === 0) {
-    retreatUntilFull = false;
+    retreatByPair = Object.create(null);
     return;
   }
   var plan = getPlan();
   var targetRoomName = plan.targetRoom;
   var side = plan.entrySide || "left";
   var threshold = typeof plan.retreatThreshold === "number" ? plan.retreatThreshold : 0.65;
-  var inDir = oppositeDir(exitDirForSide(side));
+  var outDir = exitDirForSide(side);
+  var inDir = oppositeDir(outDir);
 
-  var allCreeps = [];
-  var vanguards = [];
+  var all = [];
+  var attackers = [];
   var healers = [];
-  var injuredAny = false;
-  var lowHp = false;
-  var anyInTarget = false;
   for (var i = 0; i < names.length; i++) {
     var c = Game.creeps[names[i]];
     if (c.spawning) continue;
-    allCreeps.push(c);
-    if (c.hits < c.hitsMax) injuredAny = true;
-    if (c.hits < c.hitsMax * threshold) lowHp = true;
-    if (c.room.name === targetRoomName) anyInTarget = true;
-    if (c.getActiveBodyparts(ATTACK) > 0) vanguards.push(c);
+    all.push(c);
+    var prev = lastPosByCreep[c.name];
+    var curKey = c.pos.roomName + ":" + c.pos.x + "," + c.pos.y;
+    if (prev === curKey && c.fatigue === 0) stallByCreep[c.name] = (stallByCreep[c.name] || 0) + 1;
+    else stallByCreep[c.name] = 0;
+    lastPosByCreep[c.name] = curKey;
+
+    if (c.getActiveBodyparts(ATTACK) > 0) attackers.push(c);
     else healers.push(c);
   }
-  if (allCreeps.length === 0) return;
+  if (all.length === 0) return;
+  attackers.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
+  healers.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
 
   var targetRoom = Game.rooms[targetRoomName];
-  if (Game.time <= 1) safeModeUntilTick = 0;
-  if (targetRoom && targetRoom.controller && targetRoom.controller.safeMode > 0) {
-    safeModeUntilTick = Game.time + targetRoom.controller.safeMode;
+  if (targetRoom && targetRoom.controller) {
+    if (targetRoom.controller.safeMode > 0) safeModeUntilTick = Game.time + targetRoom.controller.safeMode;
+    else safeModeUntilTick = 0;
   }
-  var safeMode = Boolean(targetRoom && targetRoom.controller && targetRoom.controller.safeMode > 0) || Game.time < safeModeUntilTick;
-  if (lowHp || safeMode) retreatUntilFull = true;
-  else if (!injuredAny && !safeMode) retreatUntilFull = false;
+  var safeMode = Game.time < safeModeUntilTick;
 
-  // Deterministic pre-heal target: lowest-HP injured creep, else predicted tower focus.
-  var wounded = allCreeps.filter(function (c) { return c.hits < c.hitsMax; });
-  wounded.sort(function (a, b) {
-    var ra = a.hits / a.hitsMax;
-    var rb = b.hits / b.hitsMax;
-    if (ra !== rb) return ra - rb;
-    return a.id < b.id ? -1 : 1;
-  });
-  var preHealTarget = wounded[0] || pickTowerFocus(allCreeps);
-
-  // Move healers together and heal before anything else.
-  var lead = vanguards[0] || allCreeps[0];
-  var allFatigueFree = allCreeps.every(function (c) { return c.fatigue === 0; });
-
-  if (retreatUntilFull) {
-    var outDir = exitDirForSide(side);
-    for (var ri = 0; ri < allCreeps.length; ri++) {
-      var rc = allCreeps[ri];
-      if (rc.getActiveBodyparts(HEAL) > 0) {
-        var rt = preHealTarget;
-        if (rt && rc.pos.isNearTo(rt)) rc.heal(rt);
-        else if (rt && rc.pos.inRangeTo(rt, 3)) rc.rangedHeal(rt);
-        else rc.heal(rc);
-      }
-      if (rc.room.name === targetRoomName) {
-        moveTowardBorder(rc, side);
-      } else {
-        var nearEdge =
-          (side === "left" && rc.pos.x >= 47) ||
-          (side === "right" && rc.pos.x <= 2) ||
-          (side === "top" && rc.pos.y >= 47) ||
-          (side === "bottom" && rc.pos.y <= 2);
-        if (nearEdge) {
-          rc.move(isOnBorder(rc.pos) && ri % 2 === 1 ? ((outDir % 8) + 1) : outDir);
-        }
-      }
-    }
-    return;
-  }
-
-  // Re-enter target room if sitting in staging room.
-  if (!anyInTarget) {
-    for (var ei = 0; ei < allCreeps.length; ei++) {
-      var ec = allCreeps[ei];
-      if (ec.getActiveBodyparts(HEAL) > 0 && preHealTarget && ec.pos.isNearTo(preHealTarget)) ec.heal(preHealTarget);
-      ec.move(inDir);
-    }
-    return;
-  }
-
-  // If a creep just entered onto the border tile, step inward immediately so it doesn't bounce back.
-  var onBorderMove = false;
-  for (var bi = 0; bi < allCreeps.length; bi++) {
-    if (allCreeps[bi].room.name === targetRoomName && isOnBorder(allCreeps[bi].pos)) {
-      onBorderMove = true;
-    }
-  }
-
-  var tgt = targetRoom ? pickBreachTarget(targetRoom, lead.pos) : null;
-  var prevLeadPos = lead.pos;
-
-  for (var vi = 0; vi < vanguards.length; vi++) {
-    var v = vanguards[vi];
-    if (v.room.name !== targetRoomName || isOnBorder(v.pos)) {
-      v.move(inDir);
-      continue;
-    }
-    if (v.getActiveBodyparts(HEAL) > 0 && preHealTarget) {
-      if (v.pos.isNearTo(preHealTarget)) v.heal(preHealTarget);
-      else if (v.pos.inRangeTo(preHealTarget, 3)) v.rangedHeal(preHealTarget);
-    }
-    if (tgt) {
-      var atkRes = v.attack(tgt);
-      if (atkRes === ERR_NOT_IN_RANGE && allFatigueFree) {
-        // Keep tight with healers: only step if healers are within range 2
-        var healersClose = healers.length === 0 || healers.every(function (h) {
-          return h.room.name === targetRoomName && h.pos.inRangeTo(v.pos, 2);
-        });
-        if (healersClose || onBorderMove) {
-          v.moveTo(tgt, { range: 1, reusePath: 10, maxRooms: 1 });
-        }
-      }
-    }
-  }
-
+  // Pair attackers and healers by (wave, idx); unassigned healers attach sequentially.
+  var healerByPair = Object.create(null);
+  var usedHealer = Object.create(null);
+  var pairs = [];
   for (var hi = 0; hi < healers.length; hi++) {
-    var h = healers[hi];
-    var hTgt = preHealTarget;
-    if (hTgt && h.pos.isNearTo(hTgt)) h.heal(hTgt);
-    else if (hTgt && h.pos.inRangeTo(hTgt, 3)) h.rangedHeal(hTgt);
-    else h.heal(h);
-
-    if (h.room.name !== targetRoomName || isOnBorder(h.pos)) {
-      h.move(inDir);
-      continue;
+    var pk = parsePairKey(healers[hi].name);
+    if (pk && !healerByPair[pk]) healerByPair[pk] = healers[hi];
+  }
+  for (var ai = 0; ai < attackers.length; ai++) {
+    var atk = attackers[ai];
+    var apk = parsePairKey(atk.name);
+    var h = (apk && healerByPair[apk]) || null;
+    if (h) usedHealer[h.name] = 1;
+    pairs.push({ key: apk || atk.name, attacker: atk, healer: h });
+  }
+  var pairIdx = 0;
+  for (var uh = 0; uh < healers.length; uh++) {
+    if (usedHealer[healers[uh].name]) continue;
+    if (pairs.length > 0 && !pairs[pairIdx % pairs.length].healer) {
+      pairs[pairIdx % pairs.length].healer = healers[uh];
+      pairIdx++;
+    } else {
+      pairs.push({ key: healers[uh].name, attacker: null, healer: healers[uh] });
     }
-    if (allFatigueFree && lead && lead !== h) {
-      var rng = h.pos.getRangeTo(lead);
-      if (rng > 1) {
-        var dir = stepDir(h.pos, prevLeadPos);
-        if (dir) h.move(dir);
-        else h.moveTo(lead, { range: 1, reusePath: 8, maxRooms: 1 });
-      } else if (tgt && lead.pos.getRangeTo(tgt) > 1 && hi === 0) {
-        // Step into vanguard's tile synchronously so formation never splits.
-        var followDir = stepDir(h.pos, prevLeadPos);
-        if (followDir) h.move(followDir);
+  }
+
+  // Update per-pair retreat flags.
+  for (var p = 0; p < pairs.length; p++) {
+    var pr = pairs[p];
+    var members = [];
+    if (pr.attacker) members.push(pr.attacker);
+    if (pr.healer) members.push(pr.healer);
+    var anyHurt = false;
+    var anyLow = false;
+    for (var mi = 0; mi < members.length; mi++) {
+      if (members[mi].hits < members[mi].hitsMax) anyHurt = true;
+      if (members[mi].hits < members[mi].hitsMax * threshold) anyLow = true;
+    }
+    if (anyLow || safeMode) retreatByPair[pr.key] = true;
+    else if (!anyHurt && !safeMode) retreatByPair[pr.key] = false;
+  }
+
+  // Cross-pair healing: prioritize lowest-HP-ratio creep within range 1, else range 3, else pre-heal partner.
+  var preHealDefault = pickTowerFocus(all);
+  for (var ch = 0; ch < healers.length; ch++) {
+    var hc = healers[ch];
+    if (hc.getActiveBodyparts(HEAL) === 0) continue;
+    var bestNear = null;
+    var bestNearRatio = 1;
+    var bestRanged = null;
+    var bestRangedRatio = 1;
+    for (var ti = 0; ti < all.length; ti++) {
+      var cand = all[ti];
+      if (cand.room.name !== hc.room.name || cand.hits >= cand.hitsMax) continue;
+      var ratio = cand.hits / cand.hitsMax;
+      var r = hc.pos.getRangeTo(cand);
+      if (r <= 1 && (ratio < bestNearRatio || (ratio === bestNearRatio && (!bestNear || cand.id < bestNear.id)))) {
+        bestNear = cand;
+        bestNearRatio = ratio;
+      } else if (r <= 3 && (ratio < bestRangedRatio || (ratio === bestRangedRatio && (!bestRanged || cand.id < bestRanged.id)))) {
+        bestRanged = cand;
+        bestRangedRatio = ratio;
+      }
+    }
+    if (bestNear) hc.heal(bestNear);
+    else if (bestRanged) hc.rangedHeal(bestRanged);
+    else {
+      var fallbackTgt = preHealDefault;
+      for (var fp = 0; fp < pairs.length; fp++) {
+        if (pairs[fp].healer === hc && pairs[fp].attacker && pairs[fp].attacker.room.name === hc.room.name) {
+          fallbackTgt = pairs[fp].attacker;
+          break;
+        }
+      }
+      if (fallbackTgt && hc.pos.isNearTo(fallbackTgt)) hc.heal(fallbackTgt);
+      else if (fallbackTgt && hc.pos.inRangeTo(fallbackTgt, 3)) hc.rangedHeal(fallbackTgt);
+      else hc.heal(hc);
+    }
+  }
+
+  var geom = targetRoom ? buildGeom(targetRoom, side) : null;
+  var occupied = new Uint8Array(2500);
+  if (targetRoom) {
+    var allRoomCreeps = targetRoom.find(FIND_CREEPS);
+    for (var oc = 0; oc < allRoomCreeps.length; oc++) {
+      occupied[allRoomCreeps[oc].pos.y * 50 + allRoomCreeps[oc].pos.x] = 1;
+    }
+  }
+
+  // Build ordered target list for active attackers.
+  var targetOrder = [];
+  if (geom) {
+    var refPos = (attackers[0] && attackers[0].room.name === targetRoomName) ? attackers[0].pos : (plan.targetPos || { x: 25, y: 25 });
+    var tp = plan.targetPos || null;
+    if (geom.reachableCores.length > 0) {
+      geom.reachableCores.sort(function (a, b) {
+        return a.prio - b.prio ||
+          Math.max(Math.abs(a.obj.pos.x - refPos.x), Math.abs(a.obj.pos.y - refPos.y)) -
+          Math.max(Math.abs(b.obj.pos.x - refPos.x), Math.abs(b.obj.pos.y - refPos.y)) ||
+          (a.obj.id < b.obj.id ? -1 : 1);
+      });
+      for (var rci = 0; rci < geom.reachableCores.length; rci++) targetOrder.push(geom.reachableCores[rci].obj);
+      for (var roi = 0; roi < geom.reachableOthers.length; roi++) targetOrder.push(geom.reachableOthers[roi].obj);
+    } else if (geom.reachableBarriers.length > 0) {
+      var primary = geom.reachableBarriers[0];
+      if (tp) {
+        var bestDist = 999;
+        for (var pbi = 0; pbi < geom.reachableBarriers.length; pbi++) {
+          var b = geom.reachableBarriers[pbi];
+          var d = Math.max(Math.abs(b.pos.x - tp.x), Math.abs(b.pos.y - tp.y));
+          if (d < bestDist || (d === bestDist && b.hits < primary.hits)) {
+            bestDist = d;
+            primary = b;
+          }
+        }
+      } else {
+        for (var pbi2 = 0; pbi2 < geom.reachableBarriers.length; pbi2++) {
+          var b2 = geom.reachableBarriers[pbi2];
+          if (b2.hits < primary.hits || (b2.hits === primary.hits &&
+              Math.max(Math.abs(b2.pos.x - refPos.x), Math.abs(b2.pos.y - refPos.y)) <
+              Math.max(Math.abs(primary.pos.x - refPos.x), Math.abs(primary.pos.y - refPos.y)))) {
+            primary = b2;
+          }
+        }
+      }
+      targetOrder = geom.reachableBarriers.slice().sort(function (a, b) {
+        var da = Math.max(Math.abs(a.pos.x - primary.pos.x), Math.abs(a.pos.y - primary.pos.y));
+        var db = Math.max(Math.abs(b.pos.x - primary.pos.x), Math.abs(b.pos.y - primary.pos.y));
+        return da - db || a.hits - b.hits || (a.id < b.id ? -1 : 1);
+      });
+    }
+  }
+
+  // Reserve a unique reachable adjacent stand slot per attacking creep.
+  var reservedSlots = Object.create(null);
+  var assignment = Object.create(null);
+  if (geom && targetOrder.length > 0) {
+    for (var ra = 0; ra < attackers.length; ra++) {
+      var ac = attackers[ra];
+      var chosen = null;
+      for (var ti2 = 0; ti2 < targetOrder.length && !chosen; ti2++) {
+        var tg = targetOrder[ti2];
+        var bestSlot = null;
+        var bestScore = 99999;
+        for (var dy = -1; dy <= 1; dy++) {
+          var sy = tg.pos.y + dy;
+          if (sy < 1 || sy > 48) continue;
+          for (var dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            var sx = tg.pos.x + dx;
+            if (sx < 1 || sx > 48) continue;
+            var sIdx = sy * 50 + sx;
+            if (!geom.standable[sIdx] || !geom.outside[sIdx] || reservedSlots[sIdx]) continue;
+            var sc = ac.room.name === targetRoomName
+              ? Math.max(Math.abs(sx - ac.pos.x), Math.abs(sy - ac.pos.y))
+              : (geom.distToExit[sIdx] >= 0 ? geom.distToExit[sIdx] : 100);
+            if (sc < bestScore) {
+              bestScore = sc;
+              bestSlot = { x: sx, y: sy, idx: sIdx };
+            }
+          }
+        }
+        if (bestSlot) {
+          chosen = { target: tg, slot: bestSlot };
+          reservedSlots[bestSlot.idx] = ac.name;
+        }
+      }
+      if (!chosen) {
+        chosen = { target: targetOrder[0], slot: null };
+      }
+      assignment[ac.name] = chosen;
+    }
+  }
+
+  // Opportunistic target lookup for an attacker blocked from its assigned slot.
+  var findAdjacentAttackTarget = function (ac) {
+    var nearHostiles = ac.pos.findInRange(FIND_HOSTILE_CREEPS, 1);
+    if (nearHostiles.length > 0) return nearHostiles[0];
+    var nearStructs = ac.pos.findInRange(FIND_STRUCTURES, 1);
+    var bestB = null;
+    for (var si = 0; si < nearStructs.length; si++) {
+      var st = nearStructs[si];
+      if (st.hits <= 0 || st.structureType === STRUCTURE_CONTROLLER) continue;
+      if (st.my) continue;
+      if (st.structureType === STRUCTURE_SPAWN || st.structureType === STRUCTURE_TOWER ||
+          st.structureType === STRUCTURE_STORAGE || st.structureType === STRUCTURE_TERMINAL) {
+        return st;
+      }
+      if (st.structureType === STRUCTURE_RAMPART || st.structureType === STRUCTURE_WALL || (st.owner && !st.my)) {
+        if (!bestB || st.hits < bestB.hits) bestB = st;
+      }
+    }
+    return bestB;
+  };
+
+  var moveTowardExit = function (cr) {
+    if (geom && !stepByDistField(cr, geom, geom.distToExit, occupied)) {
+      if (isOnBorder(cr.pos) || cr.pos.x <= 1 || cr.pos.x >= 48 || cr.pos.y <= 1 || cr.pos.y >= 48) {
+        cr.move(outDir);
+      } else {
+        cr.move(outDir);
+      }
+    } else if (!geom) {
+      cr.move(outDir);
+    }
+  };
+
+  // Drive attackers and healers pair-by-pair.
+  for (var pi = 0; pi < pairs.length; pi++) {
+    var pair = pairs[pi];
+    var isRetreating = Boolean(retreatByPair[pair.key]);
+    var a = pair.attacker;
+    var h2 = pair.healer;
+
+    if (a) {
+      if (isRetreating) {
+        if (a.room.name === targetRoomName) moveTowardExit(a);
+        else stepRetreatStaging(a, side, pi * 2);
+      } else if (a.room.name !== targetRoomName || isOnBorder(a.pos)) {
+        a.move(inDir);
+      } else {
+        var asgn = assignment[a.name];
+        var didAttack = false;
+        if (asgn && asgn.target) {
+          if (a.pos.isNearTo(asgn.target)) {
+            a.attack(asgn.target);
+            didAttack = true;
+          }
+        }
+        if (!didAttack) {
+          var opp = findAdjacentAttackTarget(a);
+          if (opp) a.attack(opp);
+        }
+        if (asgn && asgn.slot && (a.pos.x !== asgn.slot.x || a.pos.y !== asgn.slot.y) && a.fatigue === 0) {
+          var waitForHealer = h2 && h2.room.name === targetRoomName && !a.pos.inRangeTo(h2, 2) && (stallByCreep[a.name] || 0) < 2;
+          if (!waitForHealer && geom) {
+            var df = getDistField(geom, asgn.slot.x, asgn.slot.y);
+            if (!stepByDistField(a, geom, df, occupied) || (stallByCreep[a.name] || 0) >= 1) {
+              a.moveTo(asgn.slot.x, asgn.slot.y, { range: 0, reusePath: 0, maxRooms: 1, ignoreCreeps: false });
+            }
+          }
+        }
+      }
+    }
+
+    if (h2) {
+      if (isRetreating) {
+        if (h2.room.name === targetRoomName) moveTowardExit(h2);
+        else stepRetreatStaging(h2, side, pi * 2 + 1);
+      } else if (h2.room.name !== targetRoomName || isOnBorder(h2.pos)) {
+        h2.move(inDir);
+      } else if (a && a.room.name === targetRoomName && geom && h2.fatigue === 0) {
+        var hCurIdx = h2.pos.y * 50 + h2.pos.x;
+        var standingOnReserved = Boolean(reservedSlots[hCurIdx]);
+        var targetRef = assignment[a.name] && assignment[a.name].target;
+        var distToA = h2.pos.getRangeTo(a);
+        if (distToA > 1 || standingOnReserved) {
+          var bestTile = null;
+          var bestTileScore = -9999;
+          for (var hdy = -1; hdy <= 1; hdy++) {
+            var hny = a.pos.y + hdy;
+            if (hny < 1 || hny > 48) continue;
+            for (var hdx = -1; hdx <= 1; hdx++) {
+              if (hdx === 0 && hdy === 0) continue;
+              var hnx = a.pos.x + hdx;
+              if (hnx < 1 || hnx > 48) continue;
+              var hnIdx = hny * 50 + hnx;
+              if (!geom.standable[hnIdx] || !geom.outside[hnIdx] || reservedSlots[hnIdx]) continue;
+              if (occupied[hnIdx] && (hnx !== h2.pos.x || hny !== h2.pos.y)) continue;
+              var scH = targetRef ? Math.max(Math.abs(hnx - targetRef.pos.x), Math.abs(hny - targetRef.pos.y)) * 2 : 0;
+              scH -= Math.max(Math.abs(hnx - h2.pos.x), Math.abs(hny - h2.pos.y));
+              if (scH > bestTileScore) {
+                bestTileScore = scH;
+                bestTile = { x: hnx, y: hny };
+              }
+            }
+          }
+          if (bestTile) {
+            if (h2.pos.x !== bestTile.x || h2.pos.y !== bestTile.y) {
+              var hdf = getDistField(geom, bestTile.x, bestTile.y);
+              if (!stepByDistField(h2, geom, hdf, occupied) || (stallByCreep[h2.name] || 0) >= 1) {
+                h2.moveTo(bestTile.x, bestTile.y, { range: 0, reusePath: 0, maxRooms: 1, ignoreCreeps: false });
+              }
+            }
+          } else {
+            h2.moveTo(a, { range: 1, reusePath: 0, maxRooms: 1, ignoreCreeps: false });
+          }
+        }
       }
     }
   }

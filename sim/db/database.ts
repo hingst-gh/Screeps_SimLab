@@ -81,6 +81,11 @@ export interface RunInsert {
   map_id?: string | null;
   shape_tags_json?: string;
   is_holdout?: number;
+  safe_mode_ticks?: number;
+  first_rampart_lost_tick?: number | null;
+  entry_x?: number | null;
+  entry_y?: number | null;
+  entry_reason?: string | null;
 }
 
 const ALLOWED_SORT_COLS = new Set([
@@ -207,6 +212,11 @@ export class SimDatabase {
         map_id TEXT,
         shape_tags_json TEXT NOT NULL DEFAULT '[]',
         is_holdout INTEGER NOT NULL DEFAULT 0,
+        safe_mode_ticks INTEGER NOT NULL DEFAULT 0,
+        first_rampart_lost_tick INTEGER,
+        entry_x INTEGER,
+        entry_y INTEGER,
+        entry_reason TEXT,
         FOREIGN KEY (experiment_id) REFERENCES experiments(id)
       );
 
@@ -284,6 +294,11 @@ export class SimDatabase {
       ["map_id", "TEXT"],
       ["shape_tags_json", "TEXT NOT NULL DEFAULT '[]'"],
       ["is_holdout", "INTEGER NOT NULL DEFAULT 0"],
+      ["safe_mode_ticks", "INTEGER NOT NULL DEFAULT 0"],
+      ["first_rampart_lost_tick", "INTEGER"],
+      ["entry_x", "INTEGER"],
+      ["entry_y", "INTEGER"],
+      ["entry_reason", "TEXT"],
     ];
     for (const [col, spec] of additions) {
       if (!existingCols.has(col)) {
@@ -342,7 +357,8 @@ export class SimDatabase {
         bot_console_json, bot_errors_json, notify_json, final_stats_json,
         breach_tick, core_lost_tick, lowest_rampart_hits, spawn_energy_spent, safe_modes_used,
         attacker_losses, attacker_cost_json, defender_cpu_avg, defender_cpu_max,
-        match_key, map_id, shape_tags_json, is_holdout
+        match_key, map_id, shape_tags_json, is_holdout,
+        safe_mode_ticks, first_rampart_lost_tick, entry_x, entry_y, entry_reason
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
@@ -357,7 +373,8 @@ export class SimDatabase {
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?
       )
     `);
     const res = stmt.run(
@@ -376,6 +393,8 @@ export class SimDatabase {
       run.spawn_energy_spent ?? 0, run.safe_modes_used ?? 0, run.attacker_losses ?? 0,
       run.attacker_cost_json ?? "{}", run.defender_cpu_avg ?? 0, run.defender_cpu_max ?? 0,
       run.match_key ?? null, run.map_id ?? null, run.shape_tags_json ?? "[]", run.is_holdout ?? 0,
+      run.safe_mode_ticks ?? 0, run.first_rampart_lost_tick ?? null,
+      run.entry_x ?? null, run.entry_y ?? null, run.entry_reason ?? null,
     );
     return Number(res.lastInsertRowid);
   }
