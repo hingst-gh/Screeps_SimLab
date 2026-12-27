@@ -181,9 +181,9 @@ export class SpatialIndex {
     if (!tl) { tl = []; this.structuresByTile.set(tk, tl); }
     tl.push(s);
     const st = s.structureType;
-    if (st === "rampart") this.rampartsByTile.set(tk, s);
-    else if (st === "road") this.roadsByTile.set(tk, s);
-    else if (st === "container") this.containersByTile.set(tk, s);
+    if (st === "rampart") { if (!this.rampartsByTile.has(tk)) this.rampartsByTile.set(tk, s); }
+    else if (st === "road") { if (!this.roadsByTile.has(tk)) this.roadsByTile.set(tk, s); }
+    else if (st === "container") { if (!this.containersByTile.has(tk)) this.containersByTile.set(tk, s); }
     else if (st === "controller") this.controllersByRoom.set(rn, s);
     else if (st === "spawn") this.spawns.push(s);
   }
@@ -196,10 +196,25 @@ export class SpatialIndex {
       if (idx >= 0) tl.splice(idx, 1);
     }
     const st = s.structureType;
-    if (st === "rampart") this.rampartsByTile.delete(tk);
-    else if (st === "road") this.roadsByTile.delete(tk);
-    else if (st === "container") this.containersByTile.delete(tk);
-    else if (st === "spawn") {
+    if (st === "rampart") {
+      if (this.rampartsByTile.get(tk) === s) {
+        const next = tl?.find((x) => x.structureType === "rampart");
+        if (next) this.rampartsByTile.set(tk, next);
+        else this.rampartsByTile.delete(tk);
+      }
+    } else if (st === "road") {
+      if (this.roadsByTile.get(tk) === s) {
+        const next = tl?.find((x) => x.structureType === "road");
+        if (next) this.roadsByTile.set(tk, next);
+        else this.roadsByTile.delete(tk);
+      }
+    } else if (st === "container") {
+      if (this.containersByTile.get(tk) === s) {
+        const next = tl?.find((x) => x.structureType === "container");
+        if (next) this.containersByTile.set(tk, next);
+        else this.containersByTile.delete(tk);
+      }
+    } else if (st === "spawn") {
       const idx = this.spawns.indexOf(s);
       if (idx >= 0) this.spawns.splice(idx, 1);
     }

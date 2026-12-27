@@ -4,8 +4,8 @@
 // - VmSandboxDriver (Approach A): Isolated node:vm sandbox per CJS bot (safe multi-bot PvP/co-op).
 // - ScriptedActorDriver: Zero-overhead native TS tactical squads.
 
-import { readFileSync, existsSync } from "node:fs";
-import { resolve, dirname, join } from "node:path";
+import { readFileSync, existsSync, statSync } from "node:fs";
+import { resolve, dirname, join, relative, isAbsolute } from "node:path";
 import { createRequire } from "node:module";
 import vm from "node:vm";
 import { createScreepsRealm, MEMORY_BYTE_LIMIT, type CpuMode, type ScreepsRealm } from "../engine/apiFactory.ts";
@@ -23,6 +23,22 @@ export const WATCHDOG_BATCH_TICKS = 100;
 
 export type ExecutionMode = "auto" | "vm" | "fast";
 export type ResolvedExecutionMode = "vm" | "fast";
+
+export function resolveBotEntry(botPath: string): { entryFile: string; botDir: string } {
+  const abs = resolve(botPath);
+  if (!existsSync(abs)) {
+    throw new Error(`Bot path not found: ${abs}`);
+  }
+  const st = statSync(abs);
+  if (st.isDirectory()) {
+    const entryFile = join(abs, "main.js");
+    if (!existsSync(entryFile) || !statSync(entryFile).isFile()) {
+      throw new Error(`Bot folder '${abs}' is missing main.js`);
+    }
+    return { entryFile, botDir: abs };
+  }
+  return { entryFile: abs, botDir: dirname(abs) };
+}
 
 export function resolveExecutionMode(
   requested: ExecutionMode,
@@ -111,26 +127,51 @@ function recordBotError(world: WorldState, factionId: string, message: string, s
   }
 }
 
-function makeBotRequire(baseDir: string, evalFile: (filePath: string, req: (id: string) => any) => any) {
-  const cache = new Map<string, any>();
-  const req = (id: string): any => {
+function isInsideDir(baseDir: string, targetPath: string): boolean {
+  const rel = relative(baseDir, targetPath);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function makeBotRequire(
+  baseDir: string,
+  evalFile: (filePath: string, mod: { exports: any }, req: (id: string) => any) => void,
+) {
+  const cache = new Map<string, { exports: any }>();
+  const makeScopedRequire = (fromDir: string) => (id: string): any => {
     if (id === "lodash" || id === "lodash/lodash") return realLodash;
-    if (cache.has(id)) return cache.get(id);
-    const candidates = [
-      resolve(baseDir, id),
-      resolve(baseDir, `${id}.js`),
-      join(resolve(baseDir, id), "index.js"),
-    ];
-    for (const candidate of candidates) {
-      if (existsSync(candidate)) {
-        const exportsObj = evalFile(candidate, req);
-        cache.set(id, exportsObj);
-        return exportsObj;
+    if (typeof id !== "string" || id.length === 0) {
+      throw new Error(`Unknown module '${String(id)}'`);
+    }
+    if (isAbsolute(id)) {
+      throw new Error(`Unknown module '${id}'`);
+    }
+    const dirs = id.startsWith("./") || id.startsWith("../") ? [fromDir, baseDir] : [baseDir];
+    for (const dir of dirs) {
+      const candidates = [
+        resolve(dir, id),
+        resolve(dir, `${id}.js`),
+        join(resolve(dir, id), "index.js"),
+      ];
+      for (const candidate of candidates) {
+        if (!isInsideDir(baseDir, candidate)) continue;
+        const cached = cache.get(candidate);
+        if (cached) return cached.exports;
+        if (existsSync(candidate) && statSync(candidate).isFile()) {
+          const mod = { exports: {} as any };
+          cache.set(candidate, mod);
+          try {
+            evalFile(candidate, mod, makeScopedRequire(dirname(candidate)));
+          } catch (err) {
+            cache.delete(candidate);
+            throw err;
+          }
+          return mod.exports;
+        }
       }
     }
-    throw new Error(`SimLab bot require() could not resolve module '${id}' from ${baseDir}`);
+    throw new Error(`Unknown module '${id}'`);
   };
-  return req;
+  return makeScopedRequire(baseDir);
 }
 
 function recordCpu(
@@ -287,11 +328,12 @@ export class FastRealmDriver implements BotDriver {
   readonly factionId: string;
   readonly kind = "fast" as const;
   private realm: ScreepsRealm;
-  private loopFn!: () => void;
+  private loopFn: () => void = () => {};
   private savedGlobals = new Map<string, { had: boolean; value: any }>();
   private origMathRandom: () => number;
   private worldRef: WorldState;
   private botPath: string;
+  private botDir: string;
   private weights?: Record<string, number>;
   private quiet: boolean;
   private cpuMode: CpuMode;
@@ -300,6 +342,8 @@ export class FastRealmDriver implements BotDriver {
   private cachedMemory: Record<string, any> | null = null;
   private cachedMemoryRaw = "";
   private memoryDirty = false;
+  private bundleEvaluated = false;
+  private pendingReset = false;
 
   constructor(opts: {
     factionId: string;
@@ -313,7 +357,9 @@ export class FastRealmDriver implements BotDriver {
   }) {
     this.factionId = opts.factionId;
     this.worldRef = opts.world;
-    this.botPath = resolve(opts.botPath);
+    const entry = resolveBotEntry(opts.botPath);
+    this.botPath = entry.entryFile;
+    this.botDir = entry.botDir;
     this.weights = opts.weights;
     this.quiet = opts.quiet ?? true;
     this.cpuMode = opts.cpuMode ?? "model";
@@ -338,19 +384,14 @@ export class FastRealmDriver implements BotDriver {
         this.worldRef.intents.push({ ...i, seq: this.worldRef.intentSeq++ });
       },
     });
-
-    this.evaluateBundle();
   }
 
-  private evaluateBundle(): void {
-    const botDir = dirname(this.botPath);
-    const code = readFileSync(this.botPath, "utf8");
+  private installRealmGlobals(): void {
     const g = globalThis as Record<string, any>;
     const toInstall: Record<string, any> = {
       ...this.realm.globals,
       _: realLodash,
       global: g,
-      __SIM_WEIGHTS__: this.weights ?? null,
     };
     for (const key of Object.keys(toInstall)) {
       if (!this.savedGlobals.has(key)) {
@@ -361,6 +402,20 @@ export class FastRealmDriver implements BotDriver {
       }
       g[key] = toInstall[key];
     }
+    if (this.weights) {
+      if (!this.savedGlobals.has("__SIM_WEIGHTS__")) {
+        this.savedGlobals.set("__SIM_WEIGHTS__", {
+          had: Object.prototype.hasOwnProperty.call(g, "__SIM_WEIGHTS__"),
+          value: g.__SIM_WEIGHTS__,
+        });
+      }
+      Object.defineProperty(g, "__SIM_WEIGHTS__", {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: this.weights,
+      });
+    }
     for (const key of ["Game", "Memory", "RawMemory", "InterShardMemory"]) {
       if (!this.savedGlobals.has(key)) {
         this.savedGlobals.set(key, {
@@ -370,10 +425,13 @@ export class FastRealmDriver implements BotDriver {
       }
     }
     Math.random = this.seededRandom;
+  }
 
+  private evaluateBundle(): void {
+    const botDir = this.botDir;
+    const code = readFileSync(this.botPath, "utf8");
     const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet);
-    const evalFile = (filePath: string, reqFn: (id: string) => any) => {
-      const mod: { exports: any } = { exports: {} };
+    const evalFile = (filePath: string, mod: { exports: any }, reqFn: (id: string) => any) => {
       const fileCode = readFileSync(filePath, "utf8");
       const fn = new Function(
         "exports",
@@ -385,7 +443,6 @@ export class FastRealmDriver implements BotDriver {
         fileCode,
       );
       fn(mod.exports, reqFn, mod, filePath, dirname(filePath), capturedConsole);
-      return mod.exports;
     };
 
     const req = makeBotRequire(botDir, evalFile);
@@ -421,13 +478,19 @@ export class FastRealmDriver implements BotDriver {
   resetGlobal(world: WorldState): void {
     this.flushMemory(world);
     this.worldRef = world;
-    this.evaluateBundle();
+    this.pendingReset = true;
+    this.bundleEvaluated = false;
   }
 
   runTick(world: WorldState): TickRunResult {
     this.worldRef = world;
-    if (this.globalResetTicks.has(world.time)) {
-      this.resetGlobal(world);
+    const forceReset = this.globalResetTicks.has(world.time);
+    const shouldEval = !this.bundleEvaluated || this.pendingReset || forceReset;
+    if (forceReset && this.bundleEvaluated) {
+      this.flushMemory(world);
+    }
+    if (shouldEval) {
+      this.installRealmGlobals();
     }
     const faction = world.factions[this.factionId];
     const g = globalThis as Record<string, any>;
@@ -471,6 +534,11 @@ export class FastRealmDriver implements BotDriver {
     let error: string | undefined;
     let timedOut = false;
     try {
+      if (shouldEval) {
+        this.pendingReset = false;
+        this.evaluateBundle();
+        this.bundleEvaluated = true;
+      }
       this.loopFn();
     } catch (e: any) {
       if (isWatchdogTimeoutError(e)) {
@@ -527,11 +595,12 @@ export class VmSandboxDriver implements BotDriver {
   readonly factionId: string;
   readonly kind = "vm" as const;
   private realm: ScreepsRealm;
-  private sandbox!: vm.Context;
-  private sandboxObj!: Record<string, any>;
+  private sandbox: vm.Context | null = null;
+  private sandboxObj: Record<string, any> | null = null;
   private loopScript: vm.Script;
   private worldRef: WorldState;
   private botPath: string;
+  private botDir: string;
   private weights?: Record<string, number>;
   private quiet: boolean;
   private timeoutMs: number;
@@ -541,6 +610,8 @@ export class VmSandboxDriver implements BotDriver {
   private cachedMemory: Record<string, any> | null = null;
   private cachedMemoryRaw = "";
   private memoryDirty = false;
+  private bundleEvaluated = false;
+  private pendingReset = false;
 
   constructor(opts: {
     factionId: string;
@@ -555,7 +626,9 @@ export class VmSandboxDriver implements BotDriver {
   }) {
     this.factionId = opts.factionId;
     this.worldRef = opts.world;
-    this.botPath = resolve(opts.botPath);
+    const entry = resolveBotEntry(opts.botPath);
+    this.botPath = entry.entryFile;
+    this.botDir = entry.botDir;
     this.weights = opts.weights;
     this.quiet = opts.quiet ?? true;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_WATCHDOG_MS;
@@ -581,20 +654,14 @@ export class VmSandboxDriver implements BotDriver {
         this.worldRef.intents.push({ ...i, seq: this.worldRef.intentSeq++ });
       },
     });
-
-    this.evaluateBundle();
   }
 
-  private evaluateBundle(): void {
-    const botDir = dirname(this.botPath);
-    const code = readFileSync(this.botPath, "utf8");
+  private initSandbox(): void {
     const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet);
-
     const sandboxObj: Record<string, any> = {
       ...this.realm.globals,
       _: realLodash,
       console: capturedConsole,
-      __SIM_WEIGHTS__: this.weights ?? null,
       Memory: {},
       Game: {},
       RawMemory: {},
@@ -602,39 +669,63 @@ export class VmSandboxDriver implements BotDriver {
       setTimeout,
       clearTimeout,
     };
+    if (this.weights) {
+      Object.defineProperty(sandboxObj, "__SIM_WEIGHTS__", {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: this.weights,
+      });
+    }
     // Seed Math.random inside the VM context without mutating host Math.random
     sandboxObj.global = sandboxObj;
     sandboxObj.globalThis = sandboxObj;
     this.sandboxObj = sandboxObj;
     this.sandbox = vm.createContext(sandboxObj);
-    this.sandbox.__sim_rng = this.seededRandom;
+    Object.defineProperty(sandboxObj, "__sim_rng", { configurable: true, writable: true, enumerable: false, value: this.seededRandom });
     vm.runInContext("Math.random = __sim_rng;", this.sandbox, { timeout: this.timeoutMs });
+    delete sandboxObj.__sim_rng;
+  }
 
-    const evalFile = (filePath: string, reqFn: (id: string) => any) => {
-      const fCode = readFileSync(filePath, "utf8");
-      const mod: { exports: any } = { exports: {} };
-      this.sandbox.__sim_mod = mod;
-      this.sandbox.__sim_req = reqFn;
-      this.sandbox.__sim_filename = filePath;
-      this.sandbox.__sim_dirname = dirname(filePath);
-      const wrapped = `(function(exports, require, module, __filename, __dirname){\n${fCode}\n})(__sim_mod.exports, __sim_req, __sim_mod, __sim_filename, __sim_dirname);`;
-      vm.runInContext(wrapped, this.sandbox, { filename: filePath, timeout: this.timeoutMs });
-      return mod.exports;
+  private evaluateBundle(): void {
+    const sandbox = this.sandbox!;
+    const sandboxObj = this.sandboxObj!;
+    const botDir = this.botDir;
+    const code = readFileSync(this.botPath, "utf8");
+    const setHidden = (k: string, v: any) => {
+      Object.defineProperty(sandboxObj, k, { configurable: true, writable: true, enumerable: false, value: v });
     };
 
-    const req = makeBotRequire(botDir, evalFile);
-    const mainMod: { exports: any } = { exports: {} };
-    this.sandbox.__sim_mod = mainMod;
-    this.sandbox.__sim_req = req;
-    this.sandbox.__sim_filename = this.botPath;
-    this.sandbox.__sim_dirname = botDir;
-    const wrapped = `(function(exports, require, module, __filename, __dirname){\n${code}\n})(__sim_mod.exports, __sim_req, __sim_mod, __sim_filename, __sim_dirname);`;
-    vm.runInContext(wrapped, this.sandbox, { filename: this.botPath, timeout: this.timeoutMs });
+    const evalFile = (filePath: string, mod: { exports: any }, reqFn: (id: string) => any) => {
+      const fCode = readFileSync(filePath, "utf8");
+      setHidden("__sim_mod", mod);
+      setHidden("__sim_req", reqFn);
+      setHidden("__sim_filename", filePath);
+      setHidden("__sim_dirname", dirname(filePath));
+      const wrapped = `(function(exports, require, module, __filename, __dirname){\n${fCode}\n})(__sim_mod.exports, __sim_req, __sim_mod, __sim_filename, __sim_dirname);`;
+      vm.runInContext(wrapped, sandbox, { filename: filePath, timeout: this.timeoutMs });
+    };
 
-    if (typeof mainMod.exports?.loop !== "function") {
-      throw new Error(`Bot at ${this.botPath} does not export a 'loop' function`);
+    try {
+      const req = makeBotRequire(botDir, evalFile);
+      const mainMod: { exports: any } = { exports: {} };
+      setHidden("__sim_mod", mainMod);
+      setHidden("__sim_req", req);
+      setHidden("__sim_filename", this.botPath);
+      setHidden("__sim_dirname", botDir);
+      const wrapped = `(function(exports, require, module, __filename, __dirname){\n${code}\n})(__sim_mod.exports, __sim_req, __sim_mod, __sim_filename, __sim_dirname);`;
+      vm.runInContext(wrapped, sandbox, { filename: this.botPath, timeout: this.timeoutMs });
+
+      if (typeof mainMod.exports?.loop !== "function") {
+        throw new Error(`Bot at ${this.botPath} does not export a 'loop' function`);
+      }
+      setHidden("__sim_loop", mainMod.exports.loop);
+    } finally {
+      delete sandboxObj.__sim_mod;
+      delete sandboxObj.__sim_req;
+      delete sandboxObj.__sim_filename;
+      delete sandboxObj.__sim_dirname;
     }
-    this.sandbox.__sim_loop = mainMod.exports.loop;
   }
 
   flushMemory(world: WorldState = this.worldRef): string {
@@ -652,14 +743,22 @@ export class VmSandboxDriver implements BotDriver {
   resetGlobal(world: WorldState): void {
     this.flushMemory(world);
     this.worldRef = world;
-    this.evaluateBundle();
+    this.pendingReset = true;
+    this.bundleEvaluated = false;
   }
 
   runTick(world: WorldState): TickRunResult {
     this.worldRef = world;
-    if (this.globalResetTicks.has(world.time)) {
-      this.resetGlobal(world);
+    const forceReset = this.globalResetTicks.has(world.time);
+    const shouldEval = !this.bundleEvaluated || this.pendingReset || forceReset || !this.sandbox || !this.sandboxObj;
+    if (forceReset && this.bundleEvaluated) {
+      this.flushMemory(world);
     }
+    if (shouldEval) {
+      this.initSandbox();
+    }
+    const sandbox = this.sandbox!;
+    const sandboxObj = this.sandboxObj!;
     const faction = world.factions[this.factionId];
     const visibleRooms = computeFactionVision(world, this.factionId);
     const start = performance.now();
@@ -678,28 +777,33 @@ export class VmSandboxDriver implements BotDriver {
     });
 
     let overrideMem: Record<string, any> | undefined;
-    this.sandboxObj.Game = ctx.Game;
-    this.sandboxObj.RawMemory = ctx.RawMemory;
-    this.sandboxObj.InterShardMemory = ctx.InterShardMemory;
-    Object.defineProperty(this.sandboxObj, "Memory", {
+    sandboxObj.Game = ctx.Game;
+    sandboxObj.RawMemory = ctx.RawMemory;
+    sandboxObj.InterShardMemory = ctx.InterShardMemory;
+    Object.defineProperty(sandboxObj, "Memory", {
       configurable: true,
       get: () => {
         if (overrideMem !== undefined) return overrideMem;
         const m = ctx.getMemory();
         if (this.weights) mergeWeightsOverride(m, this.weights);
-        Object.defineProperty(this.sandboxObj, "Memory", { configurable: true, writable: true, enumerable: true, value: m });
+        Object.defineProperty(sandboxObj, "Memory", { configurable: true, writable: true, enumerable: true, value: m });
         return m;
       },
       set: (val: any) => {
         overrideMem = val;
-        Object.defineProperty(this.sandboxObj, "Memory", { configurable: true, writable: true, enumerable: true, value: val });
+        Object.defineProperty(sandboxObj, "Memory", { configurable: true, writable: true, enumerable: true, value: val });
       },
     });
 
     let error: string | undefined;
     let timedOut = false;
     try {
-      this.loopScript.runInContext(this.sandbox, { timeout: this.timeoutMs });
+      if (shouldEval) {
+        this.pendingReset = false;
+        this.evaluateBundle();
+        this.bundleEvaluated = true;
+      }
+      this.loopScript.runInContext(sandbox, { timeout: this.timeoutMs });
     } catch (e: any) {
       if (isWatchdogTimeoutError(e)) {
         timedOut = true;
@@ -729,6 +833,7 @@ export class VmSandboxDriver implements BotDriver {
   }
 
   inspectGlobal(expr: string): any {
+    if (!this.sandbox) return undefined;
     return vm.runInContext(expr, this.sandbox, { timeout: 500 });
   }
 

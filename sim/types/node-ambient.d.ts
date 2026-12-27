@@ -86,6 +86,8 @@ declare module "node:fs" {
   export function readdirSync(path: string): string[];
   export function mkdtempSync(prefix: string): string;
   export function rmSync(path: string, opts?: { recursive?: boolean; force?: boolean }): void;
+  export function statSync(path: string): { isDirectory(): boolean; isFile(): boolean; size: number };
+  export function copyFileSync(src: string, dest: string): void;
 }
 
 declare module "node:path" {
@@ -95,6 +97,7 @@ declare module "node:path" {
   export function basename(p: string, ext?: string): string;
   export function extname(p: string): string;
   export function isAbsolute(p: string): boolean;
+  export function relative(from: string, to: string): string;
 }
 
 declare module "node:url" {
@@ -114,6 +117,28 @@ declare module "node:zlib" {
 
 declare module "node:crypto" {
   export function randomBytes(size: number): Uint8Array & { readUInt32BE(offset: number): number };
+  export function createHash(algorithm: string): {
+    update(data: string | Uint8Array): { digest(encoding: "hex"): string };
+    digest(encoding: "hex"): string;
+  };
+}
+
+declare module "node:child_process" {
+  export interface ExecSyncOptions {
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+    encoding?: "utf8";
+    timeout?: number;
+    stdio?: "pipe" | "ignore" | "inherit";
+  }
+  export interface SpawnSyncResult {
+    status: number | null;
+    stdout: string;
+    stderr: string;
+    error?: Error;
+  }
+  export function execFileSync(file: string, args?: string[], options?: ExecSyncOptions): string;
+  export function spawnSync(file: string, args?: string[], options?: ExecSyncOptions): SpawnSyncResult;
 }
 
 declare module "node:vm" {

@@ -266,4 +266,113 @@ describe("end-to-end Sim Lab", () => {
       assert.equal(res.ruleDiffsCount, 0, JSON.stringify(res.ruleDiffs.slice(0, 5)));
     });
   });
+
+  it("deduplicates repeated shadow rule diffs while counting totals and exits non-zero on --fail-on-diff", async () => {
+    const { setTestMutation } = await import("../engine/tickResolver.ts");
+    const { spawnSync } = await import("node:child_process");
+    await withTempBot(
+      `exports.loop = function() {
+         var sp = Game.spawns[Object.keys(Game.spawns)[0]];
+         if (sp && !sp.spawning && !Memory.spawned) {
+           if (sp.spawnCreep(["work", "carry", "move"], "m1") === OK) Memory.spawned = true;
+         }
+         var c = Game.creeps.m1;
+         if (c && !c.spawning) c.suicide();
+       };`,
+      async (botPath) => {
+        const spec = buildSuite("economy", { botPath, limit: 1, maxTicks: 60, seed: 700, mode: "fast", shadowEvery: 10 })[0];
+        setTestMutation("tombstone_decay_plus1");
+        let res;
+        try {
+          res = await runMatch(spec);
+        } finally {
+          setTestMutation("none");
+        }
+        assert.ok(res.ruleDiffsCount > 0, "Expected mutation to trigger shadow diffs");
+        const parsedStats = JSON.parse(res.finalStatsJson);
+        assert.equal(parsedStats.ruleDiffsTotalCount, res.ruleDiffsCount);
+        assert.equal(parsedStats.ruleDiffsStoredCount, res.ruleDiffs.length);
+        // Verify dedup: no two consecutive identical diffs for the same (roomName, objectId, field)
+        const lastVal = new Map<string, string>();
+        for (const d of res.ruleDiffs) {
+          const k = `${d.roomName}|${d.objectId}|${d.field}`;
+          const v = `${JSON.stringify(d.fastValue)}=>${JSON.stringify(d.refValue)}`;
+          assert.notEqual(lastVal.get(k), v, `Duplicate consecutive shadow diff for ${k}: ${v}`);
+          lastVal.set(k, v);
+        }
+
+        // Verify CLI --fail-on-diff exits with non-zero status when diffs occur
+        const dir = mkdtempSync(join(tmpdir(), "simlab-cli-diff-"));
+        try {
+          const scenPath = join(dir, "scen.json");
+          const dbPath = join(dir, "test.sqlite");
+          writeFileSync(scenPath, JSON.stringify(spec), "utf8");
+          const script = `
+            import wt from "node:worker_threads";
+            import { syncBuiltinESMExports } from "node:module";
+            import { EventEmitter } from "node:events";
+            import { setTestMutation } from ${JSON.stringify(resolve("sim/engine/tickResolver.ts"))};
+            import { runMatch } from ${JSON.stringify(resolve("sim/runner/matchRunner.ts"))};
+            setTestMutation("tombstone_decay_plus1");
+            class InProcWorker extends EventEmitter {
+              postMessage(msg) {
+                if (msg.type === "run") {
+                  runMatch(msg.spec, { workerId: 1, runIndex: msg.runIndex, totalRuns: msg.totalRuns, snapshotEvery: msg.snapshotEvery, snapshotsDir: msg.snapshotsDir })
+                    .then((result) => this.emit("message", { type: "done", workerId: 1, jobId: msg.jobId, result }))
+                    .catch((err) => this.emit("message", { type: "error", workerId: 1, jobId: msg.jobId, error: String(err) }));
+                }
+              }
+              terminate() { return Promise.resolve(0); }
+            }
+            wt.Worker = InProcWorker;
+            syncBuiltinESMExports();
+            process.argv = [process.argv[0], ${JSON.stringify(resolve("sim/cli.ts"))}, "run", ${JSON.stringify(scenPath)}, "--workers", "1", "--shadow", "10", "--fail-on-diff", "--db", ${JSON.stringify(dbPath)}, "--json"];
+            await import(${JSON.stringify(resolve("sim/cli.ts"))});
+          `;
+          const failRun = spawnSync(process.argv[0], ["--experimental-strip-types", "--input-type=module", "-e", script], { encoding: "utf8" });
+          assert.equal(failRun.status, 1, `Expected exit 1 with --fail-on-diff, got ${failRun.status}: ${failRun.stderr}`);
+          const failJson = JSON.parse(failRun.stdout);
+          assert.ok(failJson.totalRuleDiffs > 0);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+  });
+
+  it("matches fast vs reference borderBounces across multi-room remote mining", async () => {
+    const botCode = `
+      exports.loop = function() {
+        var sp = Game.spawns[Object.keys(Game.spawns)[0]];
+        if (sp && !sp.spawning && Object.keys(Game.creeps).length === 0) {
+          sp.spawnCreep(["work", "carry", "move", "move"], "rem1");
+        }
+        var c = Game.creeps.rem1;
+        if (!c || c.spawning) return;
+        if (c.store.getUsedCapacity("energy") === 0) {
+          if (c.room.name !== "W4N5") {
+            c.moveTo(new RoomPosition(25, 25, "W4N5"));
+          } else {
+            var src = c.room.find(FIND_SOURCES)[0];
+            if (src && c.harvest(src) === ERR_NOT_IN_RANGE) c.moveTo(src);
+          }
+        } else {
+          if (c.room.name !== "W5N5") {
+            c.moveTo(new RoomPosition(25, 25, "W5N5"));
+          } else if (sp && c.transfer(sp, "energy") === ERR_NOT_IN_RANGE) {
+            c.moveTo(sp);
+          }
+        }
+      };
+    `;
+    await withTempBot(botCode, async (botPath) => {
+      const baseSpec = buildSuite("economy", { botPath, limit: 1, maxTicks: 220, seed: 700, mode: "fast" })[0];
+      const fastRes = await runMatch({ ...baseSpec, engineMode: "fast" });
+      const refRes = await runMatch({ ...baseSpec, engineMode: "reference" });
+      assert.equal(fastRes.botErrors.length, 0);
+      assert.equal(refRes.botErrors.length, 0);
+      assert.equal(refRes.borderBounces, fastRes.borderBounces);
+    });
+  });
 });
+

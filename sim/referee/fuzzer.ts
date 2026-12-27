@@ -178,6 +178,10 @@ function generateRandomIntentsForTick(
       }
     }
 
+    if (rng() < 0.04) {
+      push(cr.ownerId, "suicide", cr.id, {});
+    }
+
     // Logistics intents (transfer/withdraw/pickup/drop)
     if (hasPart("carry") && rng() < 0.25) {
       const logiRoll = rng();
@@ -200,8 +204,21 @@ function generateRandomIntentsForTick(
     if (s.structureType === "tower" && (s.store.energy ?? 0) >= 10 && rng() < 0.65) {
       const enemies = creeps.filter((c) => c.ownerId !== s.ownerId && c.pos.roomName === s.pos.roomName);
       if (enemies.length > 0) push(s.ownerId!, "tower_attack", s.id, { targetId: enemies[Math.floor(rng() * enemies.length)].id });
-    } else if (s.structureType === "spawn" && !s.spawning && (s.store.energy ?? 0) >= 200 && rng() < 0.15) {
-      push(s.ownerId!, "spawn_creep", s.id, { name: `fc_${world.time}_${s.id.slice(-3)}`, body: ["move", "carry", "work"] });
+    } else if (s.structureType === "spawn" && !s.spawning) {
+      const adjOwn = creeps.filter((c) => c.ownerId === s.ownerId && c.pos.roomName === s.pos.roomName && posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) <= 1);
+      if (adjOwn.length > 0 && rng() < 0.08) {
+        push(s.ownerId!, "recycle_creep", s.id, { targetId: adjOwn[Math.floor(rng() * adjOwn.length)].id });
+      } else if ((s.store.energy ?? 0) >= 200 && rng() < 0.15) {
+        push(s.ownerId!, "spawn_creep", s.id, { name: `fc_${world.time}_${s.id.slice(-3)}`, body: ["move", "carry", "work"] });
+      }
+    }
+  }
+
+  for (const cs of sites) {
+    if (rng() < 0.05) {
+      const ctrl = ctrls.find((c) => c.pos.roomName === cs.pos.roomName);
+      const actorFaction = rng() < 0.7 || !ctrl?.ownerId ? cs.ownerId : ctrl.ownerId;
+      push(actorFaction, "remove_site", cs.id, {});
     }
   }
 }
@@ -535,6 +552,62 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         ];
         pullTickIntents = [t0, t1Intents, t2Intents];
       }
+    } else if (archetype >= 0.81 && archetype < 0.90) {
+      // Review 2.1 & 2.4 archetype: recycle_creep, remove_site (progress > 1), no-CARRY harvest overflow,
+      // expiring tombstone onto existing ground pile, and short TTL (1..20t) death
+      if (!fastWorld.structures["sp1"]) {
+        fastWorld.structures["sp1"] = {
+          id: "sp1", structureType: "spawn", ownerId: "blue", name: "Spawn1", pos: { x: 20, y: 20, roomName: "W1N1" },
+          hits: 5000, hitsMax: 5000, store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+        };
+      }
+      const sp = fastWorld.structures["sp1"];
+      const recPos = { x: sp.pos.x + 1, y: sp.pos.y, roomName: "W1N1" };
+      const hasContainerAtRec = Object.values(fastWorld.structures).some(
+        (s) => s.structureType === "container" && s.pos.roomName === recPos.roomName && s.pos.x === recPos.x && s.pos.y === recPos.y,
+      );
+      if (rng() < 0.5 && !hasContainerAtRec) {
+        fastWorld.structures["rec_ct"] = {
+          id: "rec_ct", structureType: "container", pos: recPos,
+          hits: C.CONTAINER_HITS, hitsMax: C.CONTAINER_HITS, store: { energy: 1850 + Math.floor(rng() * 150) },
+          storeCapacity: C.CONTAINER_CAPACITY, ticksToDecay: C.CONTAINER_DECAY_TIME_OWNED, effects: [], notifyWhenAttacked: true,
+        };
+      }
+      const victim = spawnCreepRecord(fastWorld, {
+        name: "rec_v", ownerId: "blue", pos: recPos,
+        body: ["work", "work", "carry", "move"],
+        boosts: rng() < 0.5 ? { work: "LH" } : undefined,
+      });
+      victim.store.energy = Math.floor(rng() * 40);
+      victim.ticksToLive = 1 + Math.floor(rng() * 20);
+      // Site with progress > 1 for remove_site refund
+      const remSitePos = pickFree("W1N1", t1, 22, 26, 20, 24);
+      fastWorld.constructionSites["cs_rem"] = {
+        id: "cs_rem", ownerId: rng() < 0.5 ? "blue" : "red", pos: remSitePos,
+        structureType: "extension", progress: 10 + Math.floor(rng() * 500), progressTotal: 3000,
+      };
+      // No-CARRY creep harvesting beside source
+      const src = fastWorld.sources["src1"];
+      const mPos = { x: Math.min(48, src.pos.x + 1), y: src.pos.y, roomName: "W1N1" };
+      t1[mPos.y * 50 + mPos.x] = 0;
+      const miner = spawnCreepRecord(fastWorld, {
+        name: "nocarry_m", ownerId: "blue", pos: mPos, body: ["work", "work", "work", "move"],
+      });
+      miner.ticksToLive = 1 + Math.floor(rng() * 20);
+      // Expiring tombstone on top of existing ground pile
+      const tbPos = pickFree("W1N1", t1, 28, 32, 20, 24);
+      fastWorld.resources["pile_tb"] = { id: "pile_tb", pos: tbPos, resourceType: "energy", amount: 5 + Math.floor(rng() * 30) };
+      fastWorld.tombstones["tb_exp"] = {
+        id: "tb_exp", pos: tbPos, creepName: "dead_c", creepId: "dead_id", ownerId: "blue",
+        deathTime: 0, ticksToDecay: 1 + Math.floor(rng() * 5), store: { energy: 10 + Math.floor(rng() * 40) },
+      };
+      // Heavy short-TTL creep (10 claim + 10 heal = 8500 energy, lifeTime 600) so death-by-age yields non-zero corpse energy
+      const heavyPos = pickFree("W1N1", t1, 34, 38, 20, 24);
+      const heavy = spawnCreepRecord(fastWorld, {
+        name: "old_heavy", ownerId: "blue", pos: heavyPos,
+        body: [...Array(10).fill("claim"), ...Array(10).fill("heal")],
+      });
+      heavy.ticksToLive = 1 + Math.floor(rng() * 3);
     } else {
       const creepCount = 2 + Math.floor(rng() * 6);
       for (let k = 0; k < creepCount; k++) {
@@ -543,6 +616,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         const body = BODIES[Math.floor(rng() * BODIES.length)];
         const cr = spawnCreepRecord(fastWorld, { name: `c_${k}`, ownerId, pos, body });
         if (body.includes("carry")) cr.store.energy = Math.floor(rng() * 50);
+        if (rng() < 0.35) cr.ticksToLive = 1 + Math.floor(rng() * 20);
       }
     }
 
@@ -564,8 +638,16 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
 
       const activeRooms = new Set<string>();
       for (const c of Object.values(refWorld.creeps)) activeRooms.add(c.pos.roomName);
-      for (const s of Object.values(refWorld.structures)) if (s.ownerId) activeRooms.add(s.pos.roomName);
+      for (const s of Object.values(refWorld.structures)) {
+        if (s.ownerId || s.structureType === "road" || s.structureType === "container" || s.structureType === "rampart") {
+          activeRooms.add(s.pos.roomName);
+        }
+      }
       for (const cs of Object.values(refWorld.constructionSites)) activeRooms.add(cs.pos.roomName);
+      for (const r of Object.values(refWorld.resources)) activeRooms.add(r.pos.roomName);
+      for (const t of Object.values(refWorld.tombstones)) activeRooms.add(t.pos.roomName);
+      for (const ru of Object.values(refWorld.ruins)) activeRooms.add(ru.pos.roomName);
+      for (const n of Object.values(refWorld.nukes)) activeRooms.add(n.pos.roomName);
 
       const refResults: Array<{ rn: string; refObjects: Record<string, any> }> = [];
       for (const rn of activeRooms) {
@@ -605,6 +687,25 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       }
       if (exitedOutOfWorld && diffs.length === 0) break;
 
+      if (!exitedOutOfWorld) {
+        for (const fid of Object.keys(fastWorld.factions)) {
+          const fbb = fastWorld.factions[fid]?.ledger.borderBounces ?? 0;
+          const rbb = refWorld.factions[fid]?.ledger.borderBounces ?? 0;
+          if (fbb !== rbb) {
+            diffs.push({
+              roomName: "world",
+              tick: refWorld.time - 1,
+              objectId: fid,
+              objectType: "faction",
+              field: "borderBounces",
+              fastValue: fbb,
+              refValue: rbb,
+              intents: [],
+            });
+          }
+        }
+      }
+
       if (diffs.length > 0) {
         const failure = {
           seed,
@@ -622,7 +723,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         return { passed: false, casesRun: ci + 1, elapsedSec: (performance.now() - startMs) / 1000, failure };
       }
 
-      // Keep fastWorld and refWorld synced on auto-generated IDs (creeps, dropped resources, sites, structures)
+      // Keep fastWorld and refWorld synced on auto-generated IDs (creeps, dropped resources, sites, structures, tombstones)
       for (const fc of Object.values(fastWorld.creeps)) {
         if (!refWorld.creeps[fc.id]) {
           const match = Object.values(refWorld.creeps).find(
@@ -668,6 +769,23 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
             delete refWorld.structures[match.id];
             match.id = fst.id;
             refWorld.structures[fst.id] = match;
+          }
+        }
+      }
+      for (const ft of Object.values(fastWorld.tombstones)) {
+        if (!refWorld.tombstones[ft.id]) {
+          const match = Object.values(refWorld.tombstones).find(
+            (rt) =>
+              rt.pos.roomName === ft.pos.roomName &&
+              rt.pos.x === ft.pos.x &&
+              rt.pos.y === ft.pos.y &&
+              rt.creepName === ft.creepName &&
+              rt.deathTime === ft.deathTime,
+          );
+          if (match) {
+            delete refWorld.tombstones[match.id];
+            match.id = ft.id;
+            refWorld.tombstones[ft.id] = match;
           }
         }
       }

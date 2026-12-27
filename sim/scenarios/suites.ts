@@ -198,7 +198,7 @@ export function buildArena(opts: SuiteBuildOptions = {}): ScenarioSpec[] {
       shadowEvery: opts.shadowEvery,
       enableInvaders: false,
       enableKeepers: false,
-      enableDecay: false,
+      enableDecay: true,
       rooms,
       factions,
       creeps,

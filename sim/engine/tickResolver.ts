@@ -45,7 +45,10 @@ export type TestMutation =
   | "delayed_border"
   | "lair_4000"
   | "lair_short"
-  | "no_pull";
+  | "no_pull"
+  | "age_corpse_rate"
+  | "suicide_corpse_rate"
+  | "tombstone_decay_plus1";
 let activeTestMutation: TestMutation = "none";
 
 export function setTestMutation(m: TestMutation): void {
@@ -305,6 +308,7 @@ const STRUCT_AND_ROOM_INTENT_KINDS = new Set([
   "market_deal",
   "pc_use_power",
   "launch_nuke",
+  "remove_site",
 ]);
 
 export function resolveTick(world: WorldState, skipNpcAi = false): void {
@@ -381,9 +385,6 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
         progressTotal: cost,
         name,
       };
-    } else if (it.kind === "remove_site") {
-      const cs = world.constructionSites[it.actorId];
-      if (cs && cs.ownerId === it.factionId) delete world.constructionSites[it.actorId];
     } else if (it.kind === "create_flag") {
       const key = `${it.factionId}:${it.args.name}`;
       if (!world.flags[key]) {
@@ -466,9 +467,25 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     WORK_KINDS.has(k) ||
     STRUCT_AND_ROOM_INTENT_KINDS.has(k);
 
-  const factionActorGroups = new Map<string, Map<string, IntentRecord[]>>();
+  const getIntentRoomName = (it: IntentRecord): string => {
+    const c = world.creeps[it.actorId];
+    if (c) return c.pos.roomName;
+    const s = world.structures[it.actorId];
+    if (s) return s.pos.roomName;
+    const cs = world.constructionSites[it.actorId];
+    if (cs) return cs.pos.roomName;
+    const pc = world.powerCreeps[it.actorId];
+    if (pc?.pos) return pc.pos.roomName;
+    if (world.rooms[it.actorId]) return it.actorId;
+    return "__global__";
+  };
+
+  const roomGroups = new Map<string, Map<string, Map<string, IntentRecord[]>>>();
   for (let i = 0; i < rawIntents.length; i++) {
     const it = rawIntents[i];
+    const rn = getIntentRoomName(it);
+    let factionActorGroups = roomGroups.get(rn);
+    if (!factionActorGroups) { factionActorGroups = new Map(); roomGroups.set(rn, factionActorGroups); }
     let actorMap = factionActorGroups.get(it.factionId);
     if (!actorMap) { actorMap = new Map(); factionActorGroups.set(it.factionId, actorMap); }
     if (isStage1Kind(it.kind) && !actorMap.has(it.actorId)) {
@@ -478,6 +495,9 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   for (let i = 0; i < intents.length; i++) {
     const it = intents[i];
     if (!isStage1Kind(it.kind)) continue;
+    const rn = getIntentRoomName(it);
+    let factionActorGroups = roomGroups.get(rn);
+    if (!factionActorGroups) { factionActorGroups = new Map(); roomGroups.set(rn, factionActorGroups); }
     let actorMap = factionActorGroups.get(it.factionId);
     if (!actorMap) { actorMap = new Map(); factionActorGroups.set(it.factionId, actorMap); }
     let arr = actorMap.get(it.actorId);
@@ -485,88 +505,94 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     arr.push(it);
   }
 
-  const orderedFactions = orderFactionIdsLikeJs(factionActorGroups.keys());
-  for (let fi = 0; fi < orderedFactions.length; fi++) {
-    const actorMap = factionActorGroups.get(orderedFactions[fi])!;
-    for (const [actorId, arr] of actorMap.entries()) {
-      if (arr.length === 0) continue;
-      const isCreepActor = Boolean(world.creeps[actorId]);
-      if (isCreepActor && arr.length > 1) {
-        arr.sort((a, b) => (CREEP_ACTION_ORDER[a.kind] ?? 99) - (CREEP_ACTION_ORDER[b.kind] ?? 99) || a.seq - b.seq);
-      }
+  for (const factionActorGroups of roomGroups.values()) {
+    const orderedFactions = orderFactionIdsLikeJs(factionActorGroups.keys());
+    for (let fi = 0; fi < orderedFactions.length; fi++) {
+      const actorMap = factionActorGroups.get(orderedFactions[fi])!;
+      for (const [actorId, arr] of actorMap.entries()) {
+        if (arr.length === 0) continue;
+        const isCreepActor = Boolean(world.creeps[actorId]);
+        if (isCreepActor && arr.length > 1) {
+          arr.sort((a, b) => (CREEP_ACTION_ORDER[a.kind] ?? 99) - (CREEP_ACTION_ORDER[b.kind] ?? 99) || a.seq - b.seq);
+        }
 
-      for (let i = 0; i < arr.length; i++) {
-        const it = arr[i];
-        // Per creeps/intents.js:28: if creep already died (e.g. suicide), stop processing its actions
-        if (isCreepActor && !world.creeps[actorId]) break;
+        for (let i = 0; i < arr.length; i++) {
+          const it = arr[i];
+          // Per creeps/intents.js:28: if creep already died (e.g. suicide), stop processing its actions
+          if (isCreepActor && !world.creeps[actorId]) break;
 
-        if (LOGISTICS_KINDS.has(it.kind)) {
-          resolveLogisticsIntent(world, idx, it);
-        } else if (COMBAT_KINDS.has(it.kind)) {
-          resolveCombatIntent(world, idx, it, pendingCombat);
-        } else if (WORK_KINDS.has(it.kind)) {
-          resolveWorkIntent(world, idx, it, upgradedPerController);
-        } else if (it.kind === "move" || it.kind === "move_follow" || it.kind === "pc_move") {
-          const isPc = it.kind === "pc_move";
-          const actor = isPc ? world.powerCreeps[it.actorId] : world.creeps[it.actorId];
-          if (!actor || !actor.pos || actor.ownerId !== it.factionId) continue;
-          if (!isPc && (actor as CreepState).spawning) continue;
-          let tx = actor.pos.x;
-          let ty = actor.pos.y;
-          if (it.kind === "move_follow") {
-            const target = world.creeps[it.args.targetId];
-            if (!target || target.pos.roomName !== actor.pos.roomName || posRange(actor.pos.x, actor.pos.y, target.pos.x, target.pos.y) !== 1) {
-              continue;
+          if (LOGISTICS_KINDS.has(it.kind)) {
+            resolveLogisticsIntent(world, idx, it);
+          } else if (COMBAT_KINDS.has(it.kind)) {
+            resolveCombatIntent(world, idx, it, pendingCombat);
+          } else if (WORK_KINDS.has(it.kind)) {
+            resolveWorkIntent(world, idx, it, upgradedPerController);
+          } else if (it.kind === "move" || it.kind === "move_follow" || it.kind === "pc_move") {
+            const isPc = it.kind === "pc_move";
+            const actor = isPc ? world.powerCreeps[it.actorId] : world.creeps[it.actorId];
+            if (!actor || !actor.pos || actor.ownerId !== it.factionId) continue;
+            if (!isPc && (actor as CreepState).spawning) continue;
+            let tx = actor.pos.x;
+            let ty = actor.pos.y;
+            if (it.kind === "move_follow") {
+              const target = world.creeps[it.args.targetId];
+              if (!target || target.pos.roomName !== actor.pos.roomName || posRange(actor.pos.x, actor.pos.y, target.pos.x, target.pos.y) !== 1) {
+                continue;
+              }
+              tx = target.pos.x;
+              ty = target.pos.y;
+            } else {
+              const delta = DIRECTION_DELTAS[it.args.direction];
+              if (!delta) continue;
+              tx = actor.pos.x + delta[0];
+              ty = actor.pos.y + delta[1];
+              if (tx < 0 || tx > 49 || ty < 0 || ty > 49) continue;
             }
-            tx = target.pos.x;
-            ty = target.pos.y;
-          } else {
-            const delta = DIRECTION_DELTAS[it.args.direction];
-            if (!delta) continue;
-            tx = actor.pos.x + delta[0];
-            ty = actor.pos.y + delta[1];
-            if (tx < 0 || tx > 49 || ty < 0 || ty > 49) continue;
+            if (tx === actor.pos.x && ty === actor.pos.y) continue;
+            if (!canEnterTileForMoveAdd(actor.pos.roomName, tx, ty, actor.ownerId, isPc ? "pc" : "creep")) continue;
+            addMoveCandidate({
+              kind: isPc ? "pc" : "creep",
+              actor,
+              fromX: actor.pos.x,
+              fromY: actor.pos.y,
+              roomName: actor.pos.roomName,
+              toX: tx,
+              toY: ty,
+            });
+          } else if (it.kind === "say") {
+            const c = world.creeps[it.actorId];
+            if (c && c.ownerId === it.factionId) c.saying = it.args.message;
+          } else if (it.kind === "suicide") {
+            const c = world.creeps[it.actorId];
+            if (c && !c.spawning && c.ownerId === it.factionId) {
+              const dropRate = c.ownerId === "Invader"
+                ? 0
+                : activeTestMutation === "suicide_corpse_rate"
+                  ? 0.1
+                  : C.CREEP_CORPSE_RATE;
+              killCreep(world, idx, c, dropRate, startTtlByCreep.get(c.id));
+            }
+          } else if (it.kind === "pull") {
+            if (activeTestMutation === "no_pull") continue;
+            const puller = world.creeps[it.actorId];
+            const target = world.creeps[it.args.targetId];
+            if (!puller || !target || puller.spawning || target.spawning || puller.ownerId !== it.factionId) continue;
+            if (puller.pos.roomName !== target.pos.roomName) continue;
+            if (posRange(puller.pos.x, puller.pos.y, target.pos.x, target.pos.y) > 1) continue;
+            // Match @screeps/engine movement.js:69-75 recursive cycle check
+            let cur: string | undefined = target.id;
+            let cyclic = false;
+            while (cur) {
+              if (cur === puller.id) { cyclic = true; break; }
+              cur = pulling.get(cur);
+            }
+            if (!cyclic) {
+              pulling.set(puller.id, target.id);
+              pulledBy.set(target.id, puller.id);
+            }
+          } else if (STRUCT_AND_ROOM_INTENT_KINDS.has(it.kind)) {
+            resolveStructureOrPowerIntent(world, idx, it, newlySpawnedBySpawnIds, startTtlByCreep);
           }
-          if (tx === actor.pos.x && ty === actor.pos.y) continue;
-          if (!canEnterTileForMoveAdd(actor.pos.roomName, tx, ty, actor.ownerId, isPc ? "pc" : "creep")) continue;
-          addMoveCandidate({
-            kind: isPc ? "pc" : "creep",
-            actor,
-            fromX: actor.pos.x,
-            fromY: actor.pos.y,
-            roomName: actor.pos.roomName,
-            toX: tx,
-            toY: ty,
-          });
-        } else if (it.kind === "say") {
-          const c = world.creeps[it.actorId];
-          if (c && c.ownerId === it.factionId) c.saying = it.args.message;
-        } else if (it.kind === "suicide") {
-          const c = world.creeps[it.actorId];
-          if (c && !c.spawning && c.ownerId === it.factionId) {
-            const dropRate = c.ownerId === "Invader" ? 0 : C.CREEP_CORPSE_RATE;
-            killCreep(world, idx, c, dropRate, startTtlByCreep.get(c.id));
-          }
-        } else if (it.kind === "pull") {
-          if (activeTestMutation === "no_pull") continue;
-          const puller = world.creeps[it.actorId];
-          const target = world.creeps[it.args.targetId];
-          if (!puller || !target || puller.spawning || target.spawning || puller.ownerId !== it.factionId) continue;
-          if (puller.pos.roomName !== target.pos.roomName) continue;
-          if (posRange(puller.pos.x, puller.pos.y, target.pos.x, target.pos.y) > 1) continue;
-          // Match @screeps/engine movement.js:69-75 recursive cycle check
-          let cur: string | undefined = target.id;
-          let cyclic = false;
-          while (cur) {
-            if (cur === puller.id) { cyclic = true; break; }
-            cur = pulling.get(cur);
-          }
-          if (!cyclic) {
-            pulling.set(puller.id, target.id);
-            pulledBy.set(target.id, puller.id);
-          }
-        } else if (STRUCT_AND_ROOM_INTENT_KINDS.has(it.kind)) {
-          resolveStructureOrPowerIntent(world, idx, it, newlySpawnedBySpawnIds);
         }
       }
     }
@@ -650,7 +676,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   }
 
   // 3.2 Sources, minerals, deposits
-  tickSourcesMineralsDeposits(world);
+  tickSourcesMineralsDeposits(world, idx);
 
   // 3.3 Energy decay (pre-existing ground piles decay before tombstone/ruin/stomp/damage drops)
   tickEnergyDecay(world, idx, containerDecayNewResources);
@@ -727,7 +753,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       const road = idx.getRoadAt(cand.roomName, cand.toX, cand.toY);
       const isSwamp = room ? (room.terrain[cand.toY * 50 + cand.toX] & 2) !== 0 : false;
       const fatigueRate = road ? 1 : isSwamp ? 10 : 2;
-      if (road && world.structures[road.id]) {
+      if (world.config.enableDecay && road && world.structures[road.id]) {
         // S3: movement.js:219 wears road.nextDecayTime AFTER roads/tick.js already ran this tick.
         road.ticksToDecay = (road.ticksToDecay ?? C.ROAD_DECAY_TIME) - C.ROAD_WEAROUT * c.body.length;
       }
@@ -791,7 +817,8 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
 
     // TTL expiration (creeps/tick.js:73-76: gameTime >= ageTime - 1 <=> startTtl <= 1)
     if (startTtl <= 1) {
-      killCreep(world, idx, c, C.CREEP_CORPSE_RATE, startTtl);
+      const rate = activeTestMutation === "age_corpse_rate" ? 0.1 : C.CREEP_CORPSE_RATE;
+      killCreep(world, idx, c, rate, startTtl);
       continue;
     }
     c.ticksToLive = startTtl - 1;
@@ -889,7 +916,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       pc.pos.x = cand.toX;
       pc.pos.y = cand.toY;
       const road = idx.getRoadAt(cand.roomName, cand.toX, cand.toY);
-      if (road && world.structures[road.id]) {
+      if (world.config.enableDecay && road && world.structures[road.id]) {
         road.ticksToDecay = (road.ticksToDecay ?? C.ROAD_DECAY_TIME) - C.ROAD_WEAROUT_POWER_CREEP;
       }
       const safeOwner = getRoomSafeModeOwner(idx, cand.roomName);
@@ -1365,7 +1392,10 @@ function killCreep(
     ownerId: c.ownerId,
     deathTime: world.time,
     // decayTime = gameTime + body.length * 5; relative post-tick ticksToDecay = body.length * 5 - 1
-    ticksToDecay: Math.max(0, c.body.length * C.TOMBSTONE_DECAY_PER_PART - 1),
+    ticksToDecay: Math.max(
+      0,
+      c.body.length * C.TOMBSTONE_DECAY_PER_PART - (activeTestMutation === "tombstone_decay_plus1" ? 0 : 1),
+    ),
     store: tombStore,
   };
   const f = world.factions[c.ownerId];
@@ -1856,7 +1886,19 @@ function resolveStructureOrPowerIntent(
   idx: SpatialIndex,
   it: IntentRecord,
   newlySpawnedBySpawnIds: Set<string>,
+  startTtlByCreep: Map<string, number>,
 ): void {
+  if (it.kind === "remove_site") {
+    const cs = world.constructionSites[it.actorId];
+    if (!cs) return;
+    const ctrl = idx.controllersByRoom.get(cs.pos.roomName);
+    if (cs.ownerId !== it.factionId && !(ctrl && ctrl.ownerId === it.factionId)) return;
+    if (cs.progress > 1) {
+      dropResource(world, idx, cs.pos, "energy", Math.floor(cs.progress / 2));
+    }
+    delete world.constructionSites[it.actorId];
+    return;
+  }
   if (it.kind === "spawn_creep") {
     const sp = world.structures[it.actorId];
     if (!sp || sp.structureType !== "spawn" || sp.ownerId !== it.factionId || sp.spawning) return;
@@ -1904,14 +1946,13 @@ function resolveStructureOrPowerIntent(
       c.ticksToLive = Math.min(C.CREEP_LIFE_TIME, c.ticksToLive + Math.floor(600 / c.body.length));
     }
   } else if (it.kind === "recycle_creep") {
+    // Match @screeps/engine spawns/recycle-creep.js:6-23
     const sp = world.structures[it.actorId];
     const c = world.creeps[it.args.targetId];
-    if (!sp || !c || sp.ownerId !== it.factionId) return;
-    const refund = Math.min(125, Math.floor(calcBodyCost(c.body.map((p) => p.type)) * (c.ticksToLive / C.CREEP_LIFE_TIME)));
-    dropResource(world, idx, sp.pos, "energy", refund);
-    for (const [res, amt] of Object.entries(c.store)) if (amt > 0) dropResource(world, idx, c.pos, res, amt);
-    idx.removeCreep(c);
-    delete world.creeps[c.id];
+    if (!sp || sp.structureType !== "spawn" || sp.ownerId !== it.factionId) return;
+    if (!c || c.ownerId !== sp.ownerId || c.spawning) return;
+    if (sp.pos.roomName !== c.pos.roomName || posRange(sp.pos.x, sp.pos.y, c.pos.x, c.pos.y) > 1) return;
+    killCreep(world, idx, c, 1.0, startTtlByCreep.get(c.id));
   } else if (it.kind === "activate_safe_mode") {
     const ctrl = world.structures[it.actorId];
     if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== it.factionId) return;

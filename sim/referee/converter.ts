@@ -11,6 +11,7 @@ import {
   type IntentRecord,
   type CreepState,
   type StructureState,
+  type TombstoneState,
 } from "../engine/worldState.ts";
 import { loadReferenceEngine } from "./loadEngine.ts";
 
@@ -72,11 +73,19 @@ export function worldRoomToEnginePayload(
   const ensureUser = (uid: string | undefined) => {
     if (!uid) return;
     if (!users[uid]) {
+      const f = world.factions[uid];
+      const ownedRooms: string[] = [];
+      for (const st of Object.values(world.structures)) {
+        if (st.structureType === "controller" && st.ownerId === uid) ownedRooms.push(st.pos.roomName);
+      }
+      const gclTotal = f
+        ? C.GCL_MULTIPLY * Math.pow(Math.max(0, f.gcl.level - 1), C.GCL_POW) + f.gcl.progress
+        : 1e6;
       users[uid] = {
         _id: uid,
-        username: uid === "2" ? "Invader" : uid === "3" ? "Source Keeper" : world.factions[uid]?.username ?? uid,
-        gcl: 1e6,
-        rooms: [roomName],
+        username: uid === "2" ? "Invader" : uid === "3" ? "Source Keeper" : f?.username ?? uid,
+        gcl: gclTotal,
+        rooms: ownedRooms,
       };
     }
   };
@@ -129,10 +138,14 @@ export function worldRoomToEnginePayload(
     }
     if (s.structureType === "rampart") {
       obj.isPublic = Boolean(s.isPublic);
-      obj.nextDecayTime = gameTime + (s.ticksToDecay ?? C.RAMPART_DECAY_TIME);
+      obj.nextDecayTime = world.config.enableDecay
+        ? gameTime + (s.ticksToDecay ?? C.RAMPART_DECAY_TIME)
+        : gameTime + Math.max(2, s.ticksToDecay ?? C.RAMPART_DECAY_TIME);
     }
     if (s.structureType === "road" || s.structureType === "container") {
-      obj.nextDecayTime = s.ticksToDecay !== undefined ? gameTime + s.ticksToDecay : undefined;
+      obj.nextDecayTime = world.config.enableDecay
+        ? (s.ticksToDecay !== undefined ? gameTime + s.ticksToDecay : undefined)
+        : gameTime + Math.max(2, s.ticksToDecay ?? 1000);
     }
     if (s.structureType === "spawn") {
       obj.spawning = s.spawning
@@ -294,7 +307,7 @@ export function worldRoomToEnginePayload(
       fatigue: c.fatigue,
       store: { ...c.store },
       storeCapacity: c.storeCapacity,
-      ageTime: gameTime + c.ticksToLive,
+      ...(c.spawning ? {} : { ageTime: gameTime + c.ticksToLive }),
       spawning: c.spawning,
       ...(c.memorySourceId ? { memory_sourceId: c.memorySourceId } : {}),
       actionLog: {},
@@ -559,6 +572,7 @@ export function applyRefereeObjectsToWorld(
     if (s.pos.roomName === roomName) prevSourceEnergy.set(s.id, s.energy);
   }
   const prevCreepIds = new Set<string>();
+  const seenCreepIds = new Set<string>();
   const prevExitedOnTick = new Map<string, number | undefined>();
   for (const c of Object.values(world.creeps)) {
     if (c.pos.roomName === roomName) {
@@ -570,9 +584,6 @@ export function applyRefereeObjectsToWorld(
     (s) => s.pos.roomName === roomName && s.structureType === "controller",
   )?.ownerId;
 
-  for (const [id, c] of Object.entries(world.creeps)) {
-    if (c.pos.roomName === roomName) delete world.creeps[id];
-  }
   for (const [id, s] of Object.entries(world.structures)) {
     if (s.pos.roomName === roomName) delete world.structures[id];
   }
@@ -592,28 +603,52 @@ export function applyRefereeObjectsToWorld(
   for (const [id, o] of Object.entries(refObjects)) {
     if (!o) continue;
     if (o.type === "creep") {
+      seenCreepIds.add(id);
       const ownerId = fromRefUserId(o.user) ?? "blue";
       const body = (o.body ?? []).map((p: any) => ({ type: p.type, hits: p.hits, boost: p.boost }));
-      const ageTime = o.ageTime ?? world.time + 1500;
-      const creep: CreepState = {
-        id,
-        name: o.name ?? id,
-        ownerId,
-        pos: { x: o.x, y: o.y, roomName: o.room },
-        body,
-        hits: o.hits,
-        hitsMax: o.hitsMax,
-        fatigue: o.fatigue ?? 0,
-        store: { energy: 0, ...(o.store ?? {}) },
-        storeCapacity: o.storeCapacity ?? calcCreepCarryCapacity(body),
-        ticksToLive: Math.max(0, ageTime - world.time),
-        spawning: Boolean(o.spawning),
-        exitedOnTick: prevExitedOnTick.get(id),
-        memorySourceId: o.memory_sourceId,
-        notifyWhenAttacked: true,
-        effects: [],
-      };
-      world.creeps[id] = creep;
+      const ageTime = o.ageTime ?? world.time + (body.some((p: any) => p.type === C.CLAIM) ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME);
+      const existing = world.creeps[id];
+      const nextTtl = o.spawning
+        ? (body.some((p: any) => p.type === C.CLAIM) ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME)
+        : Math.max(0, ageTime - world.time);
+      if (existing) {
+        existing.name = o.name ?? id;
+        existing.ownerId = ownerId;
+        existing.pos = { x: o.x, y: o.y, roomName: o.room };
+        existing.body = body;
+        existing.hits = o.hits;
+        existing.hitsMax = o.hitsMax;
+        existing.fatigue = o.fatigue ?? 0;
+        existing.store = { energy: 0, ...(o.store ?? {}) };
+        existing.storeCapacity = o.storeCapacity ?? calcCreepCarryCapacity(body);
+        existing.ticksToLive = nextTtl;
+        existing.spawning = Boolean(o.spawning);
+        existing.exitedOnTick = prevExitedOnTick.get(id);
+        existing.memorySourceId = o.memory_sourceId;
+        existing.saying = o.actionLog?.say?.message;
+        existing.notifyWhenAttacked = true;
+        existing.effects = [];
+      } else {
+        world.creeps[id] = {
+          id,
+          name: o.name ?? id,
+          ownerId,
+          pos: { x: o.x, y: o.y, roomName: o.room },
+          body,
+          hits: o.hits,
+          hitsMax: o.hitsMax,
+          fatigue: o.fatigue ?? 0,
+          store: { energy: 0, ...(o.store ?? {}) },
+          storeCapacity: o.storeCapacity ?? calcCreepCarryCapacity(body),
+          ticksToLive: nextTtl,
+          spawning: Boolean(o.spawning),
+          exitedOnTick: prevExitedOnTick.get(id),
+          memorySourceId: o.memory_sourceId,
+          saying: o.actionLog?.say?.message,
+          notifyWhenAttacked: true,
+          effects: [],
+        };
+      }
       if (o.interRoom && world.rooms[o.interRoom.room]) {
         interRoomMoves.push({ creepId: id, room: o.interRoom.room, x: o.interRoom.x, y: o.interRoom.y });
       }
@@ -640,6 +675,7 @@ export function applyRefereeObjectsToWorld(
           }
         }
         world.sources[id].energy = o.energy;
+        if (o.energyCapacity != null) world.sources[id].energyCapacity = o.energyCapacity;
         if (o.nextRegenerationTime != null) {
           world.sources[id].ticksToRegeneration = Math.max(0, o.nextRegenerationTime - world.time);
         } else {
@@ -732,9 +768,10 @@ export function applyRefereeObjectsToWorld(
         ticksToDecay: o.nextDecayTime != null ? o.nextDecayTime - world.time : undefined,
       };
       if (o.type === "controller" && o.reservation) {
+        const resOwner = fromRefUserId(o.reservation.user) ?? "";
         s.reservation = {
-          ownerId: fromRefUserId(o.reservation.user) ?? "",
-          username: fromRefUserId(o.reservation.user) ?? "",
+          ownerId: resOwner,
+          username: world.factions[resOwner]?.username ?? resOwner,
           ticksToEnd: Math.max(0, o.reservation.endTime - world.time),
         };
       }
@@ -761,6 +798,10 @@ export function applyRefereeObjectsToWorld(
       }
       world.structures[id] = s;
     }
+  }
+
+  for (const oldId of prevCreepIds) {
+    if (!seenCreepIds.has(oldId)) delete world.creeps[oldId];
   }
 
   return interRoomMoves;
@@ -932,6 +973,46 @@ export function diffRoomStates(
       if (fv !== rv) {
         diffs.push({ roomName, tick, objectId: k, objectType: "energy", field: "amount", fastValue: fv, refValue: rv, intents: [] });
       }
+    }
+
+    // S7: Compare tombstones (exists, deathTime, ticksToDecay, store) matching by ID or (x,y,creepName,deathTime)
+    const fastTombs = Object.values(fastWorld.tombstones).filter((t) => t.pos.roomName === roomName);
+    const refTombs = Object.values(refObjects).filter((o: any) => o && o.type === "tombstone");
+    const matchedFastTombs = new Set<string>();
+    for (const rt of refTombs) {
+      let ft: TombstoneState | undefined = fastWorld.tombstones[rt._id];
+      if (!ft || ft.pos.roomName !== roomName) {
+        ft = fastTombs.find(
+          (t) =>
+            !matchedFastTombs.has(t.id) &&
+            t.pos.x === rt.x &&
+            t.pos.y === rt.y &&
+            t.creepName === (rt.creepName ?? rt._id) &&
+            t.deathTime === (rt.deathTime ?? tick),
+        );
+      }
+      if (!ft) {
+        diffs.push({
+          roomName, tick, objectId: rt._id, objectType: "tombstone", field: "exists",
+          fastValue: false, refValue: true, intents: [],
+        });
+        continue;
+      }
+      matchedFastTombs.add(ft.id);
+      push(rt._id, "tombstone", "deathTime", ft.deathTime, rt.deathTime ?? tick);
+      const refTtd = Math.max(0, (rt.decayTime ?? tick + 1) - (tick + 1));
+      push(rt._id, "tombstone", "ticksToDecay", ft.ticksToDecay, refTtd);
+      const resKeys = new Set([...Object.keys(ft.store ?? {}), ...Object.keys(rt.store ?? {})]);
+      for (const rk of resKeys) {
+        push(rt._id, "tombstone", `store.${rk}`, ft.store?.[rk] ?? 0, rt.store?.[rk] ?? 0);
+      }
+    }
+    for (const ft of fastTombs) {
+      if (matchedFastTombs.has(ft.id)) continue;
+      diffs.push({
+        roomName, tick, objectId: ft.id, objectType: "tombstone", field: "exists",
+        fastValue: true, refValue: false, intents: [],
+      });
     }
   }
 

@@ -351,7 +351,7 @@ export function tickInvaderTriggersAndCores(world: WorldState): void {
   }
 }
 
-export function tickSourcesMineralsDeposits(world: WorldState): void {
+export function tickSourcesMineralsDeposits(world: WorldState, idx: SpatialIndex): void {
   const sources = world.sources;
   for (const id in sources) {
     const src = sources[id];
@@ -375,6 +375,17 @@ export function tickSourcesMineralsDeposits(world: WorldState): void {
       }
     } else {
       src.ticksToRegeneration = C.ENERGY_REGEN_TIME;
+    }
+    const ctrl = idx.controllersByRoom.get(src.pos.roomName);
+    if (ctrl) {
+      if (!ctrl.ownerId && !ctrl.reservation && src.energyCapacity !== C.SOURCE_ENERGY_NEUTRAL_CAPACITY) {
+        src.energyCapacity = C.SOURCE_ENERGY_NEUTRAL_CAPACITY;
+        if (src.energy > C.SOURCE_ENERGY_NEUTRAL_CAPACITY) src.energy = C.SOURCE_ENERGY_NEUTRAL_CAPACITY;
+      } else if ((ctrl.ownerId || ctrl.reservation) && src.energyCapacity !== C.SOURCE_ENERGY_CAPACITY) {
+        src.energyCapacity = C.SOURCE_ENERGY_CAPACITY;
+      }
+    } else if (src.energyCapacity !== C.SOURCE_ENERGY_KEEPER_CAPACITY) {
+      src.energyCapacity = C.SOURCE_ENERGY_KEEPER_CAPACITY;
     }
   }
 
@@ -582,7 +593,7 @@ export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?:
   idx.rebuild(world);
   tickKeeperLairs(world);
   tickInvaderTriggersAndCores(world);
-  tickSourcesMineralsDeposits(world);
+  tickSourcesMineralsDeposits(world, idx);
   tickStructuresDecayAndTimers(world, idx);
   tickEnergyDecay(world, idx, skipResourceDecayIds);
   tickTombstonesAndRuins(world, idx);

@@ -110,14 +110,15 @@ describe("dual-mode bot runtime", () => {
         const blue = new VmSandboxDriver({ factionId: "blue", botPath: blueBotPath, world, quiet: true });
         const red = new VmSandboxDriver({ factionId: "red", botPath: RAIDER_BOT, world, quiet: true });
 
-        assert.equal(blue.inspectGlobal?.("Creep.prototype._blueTag"), "BLUE_ONLY");
-        assert.equal(blue.inspectGlobal?.("Creep.prototype._raiderTag"), undefined);
-        assert.equal(red.inspectGlobal?.("Creep.prototype._raiderTag"), "RAIDER_BOT_V1");
-        assert.equal(red.inspectGlobal?.("Creep.prototype._blueTag"), undefined);
-
         for (let t = 0; t < 20; t++) {
           assert.equal(blue.runTick(world).error, undefined);
           assert.equal(red.runTick(world).error, undefined);
+          if (t === 0) {
+            assert.equal(blue.inspectGlobal?.("Creep.prototype._blueTag"), "BLUE_ONLY");
+            assert.equal(blue.inspectGlobal?.("Creep.prototype._raiderTag"), undefined);
+            assert.equal(red.inspectGlobal?.("Creep.prototype._raiderTag"), "RAIDER_BOT_V1");
+            assert.equal(red.inspectGlobal?.("Creep.prototype._blueTag"), undefined);
+          }
           resolveTick(world);
         }
         blue.flushMemory(world);

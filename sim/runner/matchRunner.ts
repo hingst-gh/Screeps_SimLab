@@ -277,6 +277,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const timeseries: Array<{ tick: number; metrics: Record<string, any> }> = [];
   const errors: string[] = [];
   const ruleDiffs: RuleDiff[] = [];
+  let ruleDiffsTotalCount = 0;
+  const lastShadowDiffVal = new Map<string, string>();
   const initialBlueSpawns = Object.values(world.structures).filter(
     (s) => s.ownerId === "blue" && s.structureType === "spawn",
   ).length;
@@ -460,13 +462,57 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           const intentsCopy = world.intents.slice();
           world.intents = [];
           for (let i = 0; i < intentsCopy.length; i++) {
-            const f = world.factions[intentsCopy[i].factionId];
+            const it = intentsCopy[i];
+            const f = world.factions[it.factionId];
             if (f) f.ledger.ordersCount++;
+            if (it.kind === "create_flag") {
+              const key = `${it.factionId}:${it.args.name}`;
+              if (!world.flags[key]) {
+                world.flags[key] = {
+                  id: world.ids.nextId(),
+                  name: it.args.name,
+                  ownerId: it.factionId,
+                  pos: { x: it.args.x, y: it.args.y, roomName: it.actorId },
+                  color: it.args.color ?? C.COLOR_WHITE,
+                  secondaryColor: it.args.secondaryColor ?? C.COLOR_WHITE,
+                };
+              }
+            } else if (it.kind === "remove_flag") {
+              delete world.flags[`${it.factionId}:${it.actorId}`];
+            } else if (it.kind === "flag_color") {
+              const fl = world.flags[`${it.factionId}:${it.actorId}`];
+              if (fl) { fl.color = it.args.color; fl.secondaryColor = it.args.secondaryColor; }
+            } else if (it.kind === "flag_pos") {
+              const fl = world.flags[`${it.factionId}:${it.actorId}`];
+              if (fl && it.args.pos) fl.pos = { ...it.args.pos };
+            }
           }
           const activeRooms = new Set<string>();
           for (const c of Object.values(world.creeps)) activeRooms.add(c.pos.roomName);
-          for (const s of Object.values(world.structures)) if (s.ownerId) activeRooms.add(s.pos.roomName);
+          for (const s of Object.values(world.structures)) {
+            if (
+              s.ownerId ||
+              s.structureType === "road" ||
+              s.structureType === "container" ||
+              s.structureType === "rampart" ||
+              s.structureType === "keeperLair" ||
+              s.structureType === "invaderCore" ||
+              (s.structureType === "controller" && (s.reservation || s.safeMode || s.upgradeBlocked || s.ownerId))
+            ) {
+              activeRooms.add(s.pos.roomName);
+            }
+          }
           for (const cs of Object.values(world.constructionSites)) activeRooms.add(cs.pos.roomName);
+          for (const r of Object.values(world.resources)) activeRooms.add(r.pos.roomName);
+          for (const tb of Object.values(world.tombstones)) activeRooms.add(tb.pos.roomName);
+          for (const ru of Object.values(world.ruins)) activeRooms.add(ru.pos.roomName);
+          for (const nk of Object.values(world.nukes)) activeRooms.add(nk.pos.roomName);
+          for (const src of Object.values(world.sources)) {
+            if (src.energy < src.energyCapacity) activeRooms.add(src.pos.roomName);
+          }
+          for (const mn of Object.values(world.minerals)) {
+            if (mn.mineralAmount <= 0) activeRooms.add(mn.pos.roomName);
+          }
           for (const it of intentsCopy) if (world.rooms[it.actorId]) activeRooms.add(it.actorId);
           const refResults: Array<{ rn: string; refObjects: Record<string, any> }> = [];
           for (const rn of activeRooms) {
@@ -490,6 +536,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           if (doShadow) {
             const activeRooms = new Set<string>();
             for (const c of Object.values(world.creeps)) activeRooms.add(c.pos.roomName);
+            for (const s of Object.values(world.structures)) {
+              if (s.ownerId || s.structureType === "road" || s.structureType === "container" || s.structureType === "rampart") {
+                activeRooms.add(s.pos.roomName);
+              }
+            }
+            for (const tb of Object.values(world.tombstones)) activeRooms.add(tb.pos.roomName);
+            for (const r of Object.values(world.resources)) activeRooms.add(r.pos.roomName);
             shadowData = cloneActiveRoomsForShadow(world, activeRooms);
             intentsCopy = world.intents.slice();
           }
@@ -506,6 +559,11 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
                 intentsCopy,
               );
               for (const d of diffs) {
+                ruleDiffsTotalCount++;
+                const key = `${d.roomName}|${d.objectId}|${d.field}`;
+                const valSig = `${JSON.stringify(d.fastValue)}=>${JSON.stringify(d.refValue)}`;
+                if (lastShadowDiffVal.get(key) === valSig) continue;
+                lastShadowDiffVal.set(key, valSig);
                 if (ruleDiffs.length < 500) ruleDiffs.push(d);
               }
             }
@@ -654,7 +712,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     nonDeterministic,
     pathfinderFallback: isUsingPathfinderFallback(),
     ruleDiffs,
-    ruleDiffsCount: ruleDiffs.length,
+    ruleDiffsCount: ruleDiffsTotalCount,
     botConsoleLogs: allBotLogs.slice(0, 50),
     botErrors: allBotErrors.slice(0, 50),
     notifyCalls: allNotifies.slice(0, 50),
@@ -666,6 +724,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         intentCpuTotal: Number((bL?.intentCpuTotal ?? 0).toFixed(4)),
         intentCountTotal: bL?.intentCountTotal ?? 0,
       },
+      ruleDiffsTotalCount,
+      ruleDiffsStoredCount: ruleDiffs.length,
       first10Errors: allBotErrors.slice(0, 10),
       first10Console: allBotLogs.slice(0, 10),
     }),

@@ -75,7 +75,7 @@ Usage:
   npm run sim -- list-scenarios [--json]
   npm run sim -- run <suite-or-file> --bot <path> [--opponent <path> ...]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
-                     [--cpu model|wall] [--watchdog-ms N] [--fail-on-error]
+                     [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N]
                      [--live] [--port 4321] [--snapshot-every N] [--snapshots-dir PATH]
                      [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
@@ -173,6 +173,7 @@ async function main(): Promise<void> {
     const watchdogMs = numFlag(flags, "watchdog-ms");
     const shadowEvery = numFlag(flags, "shadow");
     const failOnError = Boolean(flags["fail-on-error"]);
+    const failOnDiff = Boolean(flags["fail-on-diff"]);
     const workers = numFlag(flags, "workers") ?? defaultWorkerCount();
     const maxTicks = numFlag(flags, "ticks");
     const limit = numFlag(flags, "limit");
@@ -312,7 +313,7 @@ async function main(): Promise<void> {
         `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}`,
       );
 
-      if (failOnError && totalErrors > 0) {
+      if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0)) {
         process.exitCode = 1;
       }
     } finally {

@@ -4,7 +4,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { writeFileSync, mkdtempSync, rmSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -20,7 +20,7 @@ import { runFuzzSuite } from "../referee/fuzzer.ts";
 import { diffRoomStates } from "../referee/converter.ts";
 import { emitNpcIntents, INVADER_BODIES, spawnInvaderWave } from "../engine/npcAi.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
-import { FastRealmDriver, runTicksWithWatchdog } from "../runtime/botDrivers.ts";
+import { FastRealmDriver, VmSandboxDriver, runTicksWithWatchdog } from "../runtime/botDrivers.ts";
 
 function setup(roomNames = ["W1N1", "W0N1"]) {
   const world = createWorldState(42, { enableInvaders: false, enableKeepers: false, enableDecay: false });
@@ -1092,10 +1092,174 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
       },
     );
   });
+
+  it("Review 2.1: recycle_creep refunds 100% into container/tombstone (0 ground drop) and remove_site drops floor(progress/2)", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    world.factions["red"] = createFactionState("red", "red");
+    ensureRoom(world, "W1N1");
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 2,
+      pos: { x: 5, y: 5, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    world.structures["sp"] = {
+      id: "sp", structureType: "spawn", ownerId: "blue", name: "Spawn1",
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 5000, hitsMax: 5000, store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["ct"] = {
+      id: "ct", structureType: "container",
+      pos: { x: 11, y: 10, roomName: "W1N1" }, hits: 250000, hitsMax: 250000, store: { energy: 0 }, storeCapacity: 2000, ticksToDecay: 500, effects: [], notifyWhenAttacked: true,
+    };
+    const victim = spawnCreepRecord(world, {
+      name: "rec", ownerId: "blue", pos: { x: 11, y: 10, roomName: "W1N1" },
+      body: ["work", "carry", "move"], boosts: { work: "XLH2O" },
+    });
+    victim.store.energy = 25;
+    // Also place a hostile construction site with progress=99 in blue's owned room (blue controller owner may remove)
+    world.constructionSites["cs_rm"] = {
+      id: "cs_rm", ownerId: "red", pos: { x: 20, y: 20, roomName: "W1N1" },
+      structureType: "road", progress: 99, progressTotal: 300,
+    };
+    world.intents.push({ factionId: "blue", kind: "recycle_creep", actorId: "sp", args: { targetId: victim.id }, seq: world.intentSeq++ });
+    world.intents.push({ factionId: "blue", kind: "remove_site", actorId: "cs_rm", args: {}, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.creeps[victim.id], undefined);
+    // 100% refund: body (100+50+50+20 boost energy = 220) + store (25) = 245 energy, 30 XLH2O; 0 ground drop at (11,10)
+    assert.equal(world.structures["ct"].store.energy, 245);
+    assert.equal(world.structures["ct"].store.XLH2O, 30);
+    const groundAtRecycle = Object.values(world.resources).filter((r) => r.pos.x === 11 && r.pos.y === 10);
+    assert.equal(groundAtRecycle.length, 0);
+    // remove_site drops floor(99 / 2) = 49 energy, decaying same tick (energy/tick runs in Stage 3 after Stage 1 -> floor(49 - ceil(49/1000)) = 48)
+    assert.equal(world.constructionSites["cs_rm"], undefined);
+    const dropAtSite = Object.values(world.resources).find((r) => r.pos.x === 20 && r.pos.y === 20 && r.resourceType === "energy");
+    assert.ok(dropAtSite);
+    assert.equal(dropAtSite!.amount, 48);
+  });
+
+  it("Review 2.2: road built in an unowned room decays on schedule with zero creeps present", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    ensureRoom(world, "W1N1");
+    world.constructionSites["cs_rd"] = {
+      id: "cs_rd", ownerId: "blue", pos: { x: 15, y: 15, roomName: "W1N1" },
+      structureType: "road", progress: 295, progressTotal: 300,
+    };
+    const b = spawnCreepRecord(world, { name: "b", ownerId: "blue", pos: { x: 14, y: 15, roomName: "W1N1" }, body: ["work", "carry"] });
+    b.store.energy = 10;
+    world.intents.push({ factionId: "blue", kind: "build", actorId: b.id, args: { targetId: "cs_rd" }, seq: world.intentSeq++ });
+    resolveTick(world);
+    const road = Object.values(world.structures).find((s) => s.structureType === "road" && s.pos.x === 15 && s.pos.y === 15)!;
+    assert.ok(road);
+    assert.equal(road.hits, C.ROAD_HITS);
+    // Remove all creeps from the room so zero creeps remain
+    delete world.creeps[b.id];
+    const initialTtd = road.ticksToDecay!;
+    for (let i = 0; i < initialTtd; i++) resolveTick(world);
+    assert.equal(road.hits, C.ROAD_HITS - C.ROAD_DECAY_AMOUNT);
+    assert.equal(road.ticksToDecay, C.ROAD_DECAY_TIME - 1);
+    // Decay down to destruction with zero creeps
+    road.hits = C.ROAD_DECAY_AMOUNT;
+    road.ticksToDecay = 1;
+    resolveTick(world);
+    assert.equal(world.structures[road.id], undefined);
+  });
+
+  it("Review 2.5 & 6.1(3): lazy module evaluation sees live Game & Memory on tick 1 and after global reset (fast + vm)", () => {
+    const code = `
+      var bootTime = Game.time;
+      var bootBucket = Game.cpu.bucket;
+      var bootFlag = Memory.booted || false;
+      Memory.booted = true;
+      exports.loop = function() {
+        Memory.lastBootTime = bootTime;
+        Memory.lastBootBucket = bootBucket;
+        Memory.lastBootFlag = bootFlag;
+        Memory.ticks = (Memory.ticks || 0) + 1;
+      };
+    `;
+    withTempBot(code, (botPath) => {
+      for (const Kind of [FastRealmDriver, VmSandboxDriver]) {
+        const world = createWorldState(1, { enableInvaders: false });
+        world.factions["blue"] = createFactionState("blue", "blue");
+        world.factions["blue"].cpuBucket = 4321;
+        ensureRoom(world, "W1N1");
+        const drv = new Kind({ factionId: "blue", botPath, world, quiet: true, globalResetAtTicks: [3] });
+        try {
+          for (let t = 0; t < 3; t++) {
+            const r = drv.runTick(world);
+            assert.equal(r.error, undefined, `${Kind.name}: ${r.error}`);
+            resolveTick(world);
+          }
+          drv.flushMemory(world);
+          const mem = JSON.parse(world.factions["blue"].rawMemory);
+          assert.equal(mem.ticks, 3);
+          assert.equal(mem.lastBootTime, 3, `${Kind.name} should re-eval module on tick 3 reset`);
+          assert.equal(mem.lastBootBucket, 4361); // 4321 + 2 * 20 cpuLimit from idle ticks 1 & 2
+          assert.equal(mem.lastBootFlag, true);
+        } finally {
+          drv.dispose?.();
+        }
+      }
+    });
+  });
+
+  it("Siege 6.1(4): multi-file folder bot supports flat & relative require and throws on missing module (fast + vm)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "simlab-multifile-"));
+    try {
+      mkdirSync(join(dir, "sub"), { recursive: true });
+      writeFileSync(join(dir, "helper.js"), "exports.val = 40; exports.sub = require('sub/mod').x;\n", "utf8");
+      writeFileSync(join(dir, "sub", "mod.js"), "exports.x = 2;\n", "utf8");
+      writeFileSync(
+        join(dir, "main.js"),
+        `var h = require('helper');
+         var h2 = require('./helper');
+         exports.loop = function() {
+           Memory.sum = h.val + h.sub;
+           Memory.same = (h === h2);
+           try {
+             require('missing_mod');
+             Memory.missingThrew = false;
+           } catch (e) {
+             Memory.missingThrew = /Unknown module/.test(String(e));
+           }
+         };`,
+        "utf8",
+      );
+      for (const Kind of [FastRealmDriver, VmSandboxDriver]) {
+        const world = createWorldState(1, { enableInvaders: false });
+        world.factions["blue"] = createFactionState("blue", "blue");
+        ensureRoom(world, "W1N1");
+        const drv = new Kind({ factionId: "blue", botPath: dir, world, quiet: true });
+        try {
+          const r = drv.runTick(world);
+          assert.equal(r.error, undefined, `${Kind.name}: ${r.error}`);
+          drv.flushMemory(world);
+          const mem = JSON.parse(world.factions["blue"].rawMemory);
+          assert.equal(mem.sum, 42);
+          assert.equal(mem.same, true);
+          assert.equal(mem.missingThrew, true);
+        } finally {
+          drv.dispose?.();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("fuzzer self-test (mutation detection)", () => {
-  for (const mut of ["no_hitback", "per_creep_l3", "delayed_border", "lair_4000", "lair_short", "no_pull"] as const) {
+  for (const mut of [
+    "no_hitback",
+    "per_creep_l3",
+    "delayed_border",
+    "lair_4000",
+    "lair_short",
+    "no_pull",
+    "age_corpse_rate",
+    "suicide_corpse_rate",
+    "tombstone_decay_plus1",
+  ] as const) {
     it(`detects mutation: ${mut}`, async () => {
       setTestMutation(mut);
       try {
