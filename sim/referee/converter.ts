@@ -12,6 +12,7 @@ import {
   type CreepState,
   type StructureState,
   type TombstoneState,
+  type ConstructionSiteState,
 } from "../engine/worldState.ts";
 import { loadReferenceEngine } from "./loadEngine.ts";
 
@@ -123,7 +124,9 @@ export function worldRoomToEnginePayload(
       obj.level = s.level ?? 0;
       obj.progress = s.progress ?? 0;
       obj.progressTotal = C.CONTROLLER_LEVELS[obj.level] ?? 0;
-      obj.downgradeTime = gameTime + (s.ticksToDowngrade ?? C.CONTROLLER_DOWNGRADE[obj.level] ?? 20000);
+      if (obj.user && obj.level > 0 && s.ticksToDowngrade !== undefined) {
+        obj.downgradeTime = gameTime + s.ticksToDowngrade;
+      }
       obj.safeMode = s.safeMode && s.safeMode > 0 ? gameTime + s.safeMode : undefined;
       obj.safeModeAvailable = s.safeModeAvailable ?? 0;
       obj.safeModeCooldown = s.safeModeCooldown && s.safeModeCooldown > 0 ? gameTime + s.safeModeCooldown : undefined;
@@ -139,7 +142,7 @@ export function worldRoomToEnginePayload(
     if (s.structureType === "rampart") {
       obj.isPublic = Boolean(s.isPublic);
       obj.nextDecayTime = world.config.enableDecay
-        ? gameTime + (s.ticksToDecay ?? C.RAMPART_DECAY_TIME)
+        ? (s.ticksToDecay !== undefined ? gameTime + s.ticksToDecay : undefined)
         : gameTime + Math.max(2, s.ticksToDecay ?? C.RAMPART_DECAY_TIME);
     }
     if (s.structureType === "road" || s.structureType === "container") {
@@ -158,7 +161,7 @@ export function worldRoomToEnginePayload(
           }
         : null;
     }
-    if (s.structureType === "link" || s.structureType === "terminal" || s.structureType === "lab" || s.structureType === "factory" || s.structureType === "extractor") {
+    if (s.structureType === "link" || s.structureType === "terminal" || s.structureType === "lab" || s.structureType === "factory" || s.structureType === "extractor" || s.structureType === "nuker") {
       obj.cooldown = s.cooldown ?? 0;
       obj.cooldownTime = (s.cooldown ?? 0) > 0 ? gameTime + (s.cooldown ?? 0) : 0;
     }
@@ -168,7 +171,9 @@ export function worldRoomToEnginePayload(
     if (s.structureType === "invaderCore") {
       obj.level = s.level ?? 0;
       obj.user = uid ?? REF_INVADER_USER;
-      obj.effects = (s.effects ?? []).map((e) => ({
+    }
+    if (s.effects && s.effects.length > 0) {
+      obj.effects = s.effects.map((e) => ({
         effect: e.effect,
         power: e.effect,
         level: e.level,
@@ -752,7 +757,15 @@ export function applyRefereeObjectsToWorld(
         storeCapacity: o.storeCapacityResource
           ? Object.values<number>(o.storeCapacityResource).reduce((a, b) => a + (Number(b) || 0), 0)
           : (o.storeCapacity ?? 0),
-        effects: [],
+        effects: Array.isArray(o.effects)
+          ? o.effects
+              .filter((e: any) => e && (e.endTime ?? 0) >= world.time)
+              .map((e: any) => ({
+                effect: e.power ?? e.effect,
+                level: e.level,
+                ticksRemaining: Math.max(0, (e.endTime ?? world.time) - world.time),
+              }))
+          : [],
         notifyWhenAttacked: true,
         name: o.name,
         level: o.level,
@@ -913,10 +926,35 @@ export function diffRoomStates(
       continue;
     }
     if (rs.hitsMax > 0) push(rs._id, rs.type, "hits", fs.hits, rs.hits);
-    if (rs.type === "rampart") push(rs._id, rs.type, "isPublic", Boolean(fs.isPublic), Boolean(rs.isPublic));
+    if (rs.type === "rampart") {
+      push(rs._id, rs.type, "isPublic", Boolean(fs.isPublic), Boolean(rs.isPublic));
+      push(rs._id, rs.type, "hitsMax", fs.hitsMax, rs.hitsMax);
+      if (fastWorld.config.enableDecay && !(rs.effects && rs.effects.some((e: any) => (e.power ?? e.effect) === C.PWR_SHIELD))) {
+        const refTtd = rs.nextDecayTime != null ? rs.nextDecayTime - (tick + 1) : undefined;
+        push(rs._id, rs.type, "ticksToDecay", fs.ticksToDecay, refTtd);
+      }
+    }
     if (rs.type === "controller") {
+      push(rs._id, rs.type, "ownerId", fs.ownerId ?? null, fromRefUserId(rs.user) ?? null);
       push(rs._id, rs.type, "level", fs.level ?? 0, rs.level ?? 0);
       push(rs._id, rs.type, "progress", fs.progress ?? 0, rs.progress ?? 0);
+      const refDowngrade = rs.downgradeTime != null ? Math.max(0, rs.downgradeTime - (tick + 1)) : undefined;
+      if (fastWorld.config.enableDecay || (fs.ownerId && rs.user)) {
+        push(rs._id, rs.type, "ticksToDowngrade", fs.ticksToDowngrade, refDowngrade);
+      }
+      const refUb = rs.upgradeBlocked != null && rs.upgradeBlocked > tick + 1 ? rs.upgradeBlocked - (tick + 1) : 0;
+      push(rs._id, rs.type, "upgradeBlocked", fs.upgradeBlocked && fs.upgradeBlocked > 0 ? fs.upgradeBlocked : 0, refUb);
+      const refSm = rs.safeMode != null && rs.safeMode > tick + 1 ? rs.safeMode - (tick + 1) : 0;
+      push(rs._id, rs.type, "safeMode", fs.safeMode && fs.safeMode > 0 ? fs.safeMode : 0, refSm);
+      push(rs._id, rs.type, "safeModeAvailable", fs.safeModeAvailable ?? 0, rs.safeModeAvailable ?? 0);
+      const refSmc = rs.safeModeCooldown != null && rs.safeModeCooldown > tick + 1 ? rs.safeModeCooldown - (tick + 1) : 0;
+      push(rs._id, rs.type, "safeModeCooldown", fs.safeModeCooldown && fs.safeModeCooldown > 0 ? fs.safeModeCooldown : 0, refSmc);
+      const fResOwner = fs.reservation ? fs.reservation.ownerId : null;
+      const rResOwner = rs.reservation ? (fromRefUserId(rs.reservation.user) ?? null) : null;
+      push(rs._id, rs.type, "reservation.ownerId", fResOwner, rResOwner);
+      const fResEnd = fs.reservation ? fs.reservation.ticksToEnd : 0;
+      const rResEnd = rs.reservation ? Math.max(0, rs.reservation.endTime - (tick + 1)) : 0;
+      push(rs._id, rs.type, "reservation.ticksToEnd", fResEnd, rResEnd);
     }
     if (rs.type === "keeperLair" && fastWorld.config.enableKeepers) {
       const refTts = rs.nextSpawnTime != null ? rs.nextSpawnTime - (tick + 1) : undefined;
@@ -934,10 +972,46 @@ export function diffRoomStates(
     }
   }
 
+  // S4: Compare construction sites matching by ID or (x,y,structureType,ownerId)
+  const fastSites = Object.values(fastWorld.constructionSites).filter((cs) => cs.pos.roomName === roomName);
+  const refSites = Object.values(refObjects).filter((o: any) => o && o.type === "constructionSite");
+  const matchedFastSites = new Set<string>();
+  for (const rs of refSites) {
+    const rOwner = fromRefUserId(rs.user) ?? "";
+    let fs: ConstructionSiteState | undefined = fastWorld.constructionSites[rs._id];
+    if (!fs || fs.pos.roomName !== roomName) {
+      fs = fastSites.find(
+        (cs) =>
+          !matchedFastSites.has(cs.id) &&
+          cs.pos.x === rs.x &&
+          cs.pos.y === rs.y &&
+          cs.structureType === rs.structureType &&
+          cs.ownerId === rOwner,
+      );
+    }
+    if (!fs) {
+      diffs.push({
+        roomName, tick, objectId: rs._id, objectType: "constructionSite", field: "exists",
+        fastValue: false, refValue: true, intents: intentsFor(rs._id),
+      });
+      continue;
+    }
+    matchedFastSites.add(fs.id);
+    push(rs._id, "constructionSite", "progress", fs.progress, rs.progress ?? 0);
+    push(rs._id, "constructionSite", "progressTotal", fs.progressTotal, rs.progressTotal ?? 0);
+  }
+  for (const fs of fastSites) {
+    if (matchedFastSites.has(fs.id)) continue;
+    diffs.push({
+      roomName, tick, objectId: fs.id, objectType: "constructionSite", field: "exists",
+      fastValue: true, refValue: false, intents: intentsFor(fs.id),
+    });
+  }
+
   if (fastWorld.config.enableDecay) {
     for (const fs of Object.values(fastWorld.structures)) {
       if (fs.pos.roomName !== roomName) continue;
-      if (fs.structureType !== "road" && fs.structureType !== "container") continue;
+      if (fs.structureType !== "road" && fs.structureType !== "container" && fs.structureType !== "rampart") continue;
       if (!refObjects[fs.id]) {
         const refMatch = Object.values(refObjects).find(
           (o: any) => o && o.type === fs.structureType && o.x === fs.pos.x && o.y === fs.pos.y,

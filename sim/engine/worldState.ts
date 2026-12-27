@@ -681,25 +681,171 @@ export function getStructureStoreCapacity(structureType: string, rcl = 8): numbe
   }
 }
 
-export function getRoomEnergyStats(world: WorldState, roomName: string, ownerId?: string): {
+// S5: Exact port of @screeps/engine utils.js:456-507 checkStructureAgainstController.
+// Fast-path avoids sorting/allocating when count <= limit or only 1 ever allowed.
+export function isStructureActive(world: WorldState, s: StructureState, ctrl?: StructureState): boolean {
+  if (!s.ownerId) return true;
+  if (!(s.structureType in C.CONTROLLER_STRUCTURES)) return true;
+  let roomCtrl = ctrl;
+  if (!roomCtrl) {
+    for (const id in world.structures) {
+      const st = world.structures[id];
+      if (st.pos.roomName === s.pos.roomName && st.structureType === "controller") {
+        roomCtrl = st;
+        break;
+      }
+    }
+  }
+  if (!roomCtrl || (roomCtrl.level ?? 0) < 1 || roomCtrl.ownerId !== s.ownerId) return false;
+  let allowedRemaining = C.CONTROLLER_STRUCTURES[s.structureType]?.[roomCtrl.level ?? 0] ?? 0;
+  if (allowedRemaining === 0) return false;
+  if (C.CONTROLLER_STRUCTURES[s.structureType]?.[8] === 1) return true;
+
+  let foundSelf = false;
+  const objDist = Math.max(Math.abs(s.pos.x - roomCtrl.pos.x), Math.abs(s.pos.y - roomCtrl.pos.y));
+  for (const id in world.structures) {
+    const cmp = world.structures[id];
+    if (cmp.pos.roomName !== s.pos.roomName || cmp.structureType !== s.structureType || cmp.ownerId !== s.ownerId) {
+      continue;
+    }
+    const cmpDist = Math.max(Math.abs(cmp.pos.x - roomCtrl.pos.x), Math.abs(cmp.pos.y - roomCtrl.pos.y));
+    if (cmpDist < objDist) {
+      allowedRemaining--;
+      if (allowedRemaining === 0) return false;
+    } else if (!foundSelf && cmpDist === objDist) {
+      if (cmp === s || cmp.id === s.id) {
+        foundSelf = true;
+      } else {
+        allowedRemaining--;
+        if (allowedRemaining === 0) return false;
+      }
+    }
+  }
+  return true;
+}
+
+// S4: Exact port of @screeps/engine room/create-construction-site.js + utils.js:128-189,338-354.
+export function validateConstructionSitePlacement(
+  world: WorldState,
+  roomName: string,
+  x: number,
+  y: number,
+  structureType: string,
+  factionId: string,
+  skipAvailability = false,
+): { ok: true; progressTotal: number } | { ok: false; code: number } {
+  const baseCost = C.CONSTRUCTION_COST[structureType];
+  if (!baseCost) return { ok: false, code: C.ERR_INVALID_ARGS };
+  if (!Number.isInteger(x) || !Number.isInteger(y) || x <= 0 || x >= 49 || y <= 0 || y >= 49) {
+    return { ok: false, code: C.ERR_INVALID_TARGET };
+  }
+  const room = world.rooms[roomName];
+  if (!room) return { ok: false, code: C.ERR_INVALID_TARGET };
+
+  let ctrl: StructureState | undefined;
+  let sameTypeCount = 0;
+  let hasSameTypeAtTile = false;
+  let hasSiteAtTile = false;
+  let hasBlockingStructAtTile = false;
+  let hasExtractorAtTile = false;
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.pos.roomName !== roomName) continue;
+    if (s.structureType === "controller") ctrl = s;
+    if (s.structureType === structureType) sameTypeCount++;
+    if (s.pos.x === x && s.pos.y === y) {
+      if (s.structureType === structureType) hasSameTypeAtTile = true;
+      if (s.structureType === "extractor") hasExtractorAtTile = true;
+      if (s.structureType !== "rampart" && s.structureType !== "road" && C.CONSTRUCTION_COST[s.structureType]) {
+        hasBlockingStructAtTile = true;
+      }
+    }
+  }
+  for (const id in world.constructionSites) {
+    const cs = world.constructionSites[id];
+    if (cs.pos.roomName !== roomName) continue;
+    if (cs.structureType === structureType) sameTypeCount++;
+    if (cs.pos.x === x && cs.pos.y === y) hasSiteAtTile = true;
+  }
+
+  if (/^(W|E)/.test(roomName)) {
+    if (ctrl && ((ctrl.ownerId && ctrl.ownerId !== factionId) || (ctrl.reservation && ctrl.reservation.ownerId !== factionId))) {
+      return { ok: false, code: C.ERR_INVALID_TARGET };
+    }
+    if (!skipAvailability) {
+      const rcl = ctrl && ctrl.ownerId && (ctrl.level ?? 0) > 0 ? (ctrl.level ?? 0) : 0;
+      const limit = C.CONTROLLER_STRUCTURES[structureType]?.[rcl] ?? 0;
+      if (sameTypeCount >= limit) return { ok: false, code: C.ERR_RCL_NOT_ENOUGH };
+    }
+  }
+
+  if (structureType !== "road" && structureType !== "container" && (x === 1 || x === 48 || y === 1 || y === 48)) {
+    const borderTiles =
+      x === 1 ? [[0, y - 1], [0, y], [0, y + 1]] :
+      x === 48 ? [[49, y - 1], [49, y], [49, y + 1]] :
+      y === 1 ? [[x - 1, 0], [x, 0], [x + 1, 0]] :
+      [[x - 1, 49], [x, 49], [x + 1, 49]];
+    for (let i = 0; i < borderTiles.length; i++) {
+      const [bx, by] = borderTiles[i];
+      if ((room.terrain[by * 50 + bx] & 1) === 0) {
+        return { ok: false, code: C.ERR_INVALID_TARGET };
+      }
+    }
+  }
+
+  const tile = room.terrain[y * 50 + x];
+  if (structureType !== "extractor" && structureType !== "road" && (tile & 1) !== 0) {
+    return { ok: false, code: C.ERR_INVALID_TARGET };
+  }
+  if (hasSameTypeAtTile || hasSiteAtTile) return { ok: false, code: C.ERR_INVALID_TARGET };
+
+  if (structureType === "extractor") {
+    let hasMineral = false;
+    for (const id in world.minerals) {
+      const m = world.minerals[id];
+      if (m.pos.roomName === roomName && m.pos.x === x && m.pos.y === y) {
+        hasMineral = true;
+        break;
+      }
+    }
+    if (!hasMineral || hasExtractorAtTile) return { ok: false, code: C.ERR_INVALID_TARGET };
+  } else if (structureType !== "rampart" && structureType !== "road" && hasBlockingStructAtTile) {
+    return { ok: false, code: C.ERR_INVALID_TARGET };
+  }
+
+  let progressTotal = baseCost;
+  if (structureType === "road") {
+    if ((tile & 2) !== 0) progressTotal *= C.CONSTRUCTION_COST_ROAD_SWAMP_RATIO;
+    if ((tile & 1) !== 0) progressTotal *= C.CONSTRUCTION_COST_ROAD_WALL_RATIO;
+  }
+  return { ok: true, progressTotal };
+}
+
+export function getRoomEnergyStats(world: WorldState, roomName: string, ownerId?: string, skipActiveCheck = false): {
   energyAvailable: number;
   energyCapacityAvailable: number;
 } {
   let avail = 0;
   let cap = 0;
-  let rcl = 1;
-  for (const s of Object.values(world.structures)) {
-    if (s.pos.roomName === roomName && s.structureType === "controller" && s.level) {
-      rcl = s.level;
+  let ctrl: StructureState | undefined;
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.pos.roomName === roomName && s.structureType === "controller") {
+      ctrl = s;
+      break;
     }
   }
-  for (const s of Object.values(world.structures)) {
+  const rcl = ctrl?.level ?? 1;
+  for (const id in world.structures) {
+    const s = world.structures[id];
     if (s.pos.roomName !== roomName) continue;
     if (ownerId && s.ownerId !== ownerId) continue;
+    if (s.structureType !== "spawn" && s.structureType !== "extension") continue;
+    if (!skipActiveCheck && !isStructureActive(world, s, ctrl)) continue;
     if (s.structureType === "spawn") {
       avail += s.store.energy ?? 0;
       cap += C.SPAWN_ENERGY_CAPACITY;
-    } else if (s.structureType === "extension") {
+    } else {
       avail += s.store.energy ?? 0;
       cap += C.EXTENSION_ENERGY_CAPACITY[rcl] ?? 50;
     }

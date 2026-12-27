@@ -425,39 +425,148 @@ export function tickStructuresDecayAndTimers(
   idx: SpatialIndex,
   containerDecayNewResources?: Set<string>,
   dropFn?: DropResourceFn,
+  upgradedControllerIds?: Set<string>,
+  pendingUpgradeBlocked?: Map<string, number>,
+  testMutation?: string,
+  pendingSafeModeActivated?: Set<string>,
 ): void {
   const structures = world.structures;
   const decayEnabled = world.config.enableDecay;
   for (const id in structures) {
     const s = structures[id];
+    const st = s.structureType;
+
+    // S1: Match ramparts/tick.js:10-17 — PWR_SHIELD stays until endTime <= gameTime removes the rampart.
+    if (st === "rampart" && s.effects.length > 0) {
+      let shieldIdx = -1;
+      for (let ei = 0; ei < s.effects.length; ei++) {
+        if (s.effects[ei].effect === C.PWR_SHIELD) {
+          shieldIdx = ei;
+          break;
+        }
+      }
+      if (shieldIdx >= 0) {
+        const shield = s.effects[shieldIdx];
+        if (shield.ticksRemaining <= 0) {
+          idx.removeStructure(s);
+          delete structures[id];
+          continue;
+        }
+        if (s.cooldown && s.cooldown > 0) s.cooldown--;
+        for (let ei = s.effects.length - 1; ei >= 0; ei--) {
+          const eff = s.effects[ei];
+          eff.ticksRemaining--;
+          if (ei !== shieldIdx && eff.ticksRemaining <= 0) s.effects.splice(ei, 1);
+        }
+        if (decayEnabled && s.ticksToDecay !== undefined) s.ticksToDecay -= 1;
+        continue;
+      }
+    }
+
     if (s.cooldown && s.cooldown > 0) s.cooldown--;
     if (s.effects.length > 0) tickEffects(s.effects);
 
-    const st = s.structureType;
-    if (!decayEnabled && st !== "controller") continue;
-
     if (st === "controller") {
+      // L4: Exact port of @screeps/engine controllers/tick.js:10-83
+      if (s.reservation) {
+        if (s.ownerId || s.reservation.ticksToEnd <= 1) {
+          s.reservation = null;
+        } else {
+          s.reservation.ticksToEnd -= 1;
+        }
+      }
       if (s.upgradeBlocked && s.upgradeBlocked > 0) s.upgradeBlocked--;
       if (s.safeMode && s.safeMode > 0) s.safeMode--;
       if (s.safeModeCooldown && s.safeModeCooldown > 0) s.safeModeCooldown--;
-      if (s.reservation) {
-        s.reservation.ticksToEnd--;
-        if (s.reservation.ticksToEnd <= 0) s.reservation = null;
+
+      if (!s.ownerId || s.ownerId === "Invader") continue;
+
+      if (pendingUpgradeBlocked) {
+        const blk = pendingUpgradeBlocked.get(id);
+        if (blk !== undefined) {
+          s.upgradeBlocked = blk;
+        }
       }
-      if (decayEnabled && s.ownerId && s.level && s.level > 0) {
-        s.ticksToDowngrade = (s.ticksToDowngrade ?? C.CONTROLLER_DOWNGRADE[s.level]) - 1;
-        if (s.ticksToDowngrade <= 0) {
-          s.level -= 1;
-          if (s.level === 0) {
+      const blocked = (s.upgradeBlocked ?? 0) > 0;
+
+      if (pendingSafeModeActivated && pendingSafeModeActivated.has(id) && !blocked) {
+        s.safeModeAvailable = (s.safeModeAvailable ?? 1) - 1;
+        s.safeMode = C.SAFE_MODE_DURATION - 1;
+        s.safeModeCooldown = C.SAFE_MODE_COOLDOWN - 1;
+      }
+
+      if ((s.ticksToDowngrade === undefined || world.time + s.ticksToDowngrade === 0) && (s.level ?? 0) > 0) {
+        s.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[s.level ?? 1] ?? 20000;
+        continue;
+      }
+      if (upgradedControllerIds && upgradedControllerIds.has(id) && !blocked) {
+        const lvl = s.level ?? 1;
+        s.ticksToDowngrade = Math.min(
+          (s.ticksToDowngrade ?? 0) + C.CONTROLLER_DOWNGRADE_RESTORE,
+          C.CONTROLLER_DOWNGRADE[lvl] ?? 20000,
+        );
+        continue;
+      }
+      if ((s.level ?? 0) > 0) {
+        let downgradeTime = world.time + (s.ticksToDowngrade ?? C.CONTROLLER_DOWNGRADE[s.level ?? 1] ?? 20000);
+        let level = s.level ?? 1;
+        while (world.time >= downgradeTime - 1 && level > 0) {
+          level--;
+          if (level === 0) {
             s.ownerId = undefined;
+            s.level = 0;
             s.progress = 0;
+            s.progressTotal = 0;
+            s.ticksToDowngrade = undefined;
+            s.upgradeBlocked = undefined;
+            s.safeMode = undefined;
+            s.safeModeAvailable = 0;
+            s.safeModeCooldown = C.SAFE_MODE_COOLDOWN - 1;
+            s.isPowerEnabled = false;
+            downgradeTime = world.time + 1;
+            break;
           } else {
-            s.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[s.level] ?? 10000;
+            downgradeTime += Math.floor((C.CONTROLLER_DOWNGRADE[level] ?? 10000) / 2) + 1;
+            if (testMutation !== "l4_downgrade_progress") {
+              s.progress = (s.progress ?? 0) + Math.round((C.CONTROLLER_LEVELS[level] ?? 0) * 0.9);
+            }
+            s.progressTotal = C.CONTROLLER_LEVELS[level] ?? 0;
+            s.safeModeAvailable = 0;
+            s.safeModeCooldown = C.SAFE_MODE_COOLDOWN - 1;
           }
+        }
+        if (level > 0) {
+          s.level = level;
+          s.ticksToDowngrade = downgradeTime - (world.time + 1);
         }
       }
       continue;
     }
+
+    if (st === "rampart") {
+      // S1: Exact port of @screeps/engine ramparts/tick.js:10-40
+      const ctrl = idx.controllersByRoom.get(s.pos.roomName);
+      if (ctrl && s.ownerId !== "Invader") {
+        const targetMax = s.ownerId && s.ownerId === ctrl.ownerId ? (C.RAMPART_HITS_MAX[ctrl.level ?? 0] ?? 0) : 0;
+        if (targetMax !== s.hitsMax) s.hitsMax = targetMax;
+      }
+      if (!decayEnabled) continue;
+      if (s.ticksToDecay === undefined || s.ticksToDecay <= 1) {
+        const amt = testMutation === "s1_rampart_decay" ? C.RAMPART_DECAY_AMOUNT + 100 : C.RAMPART_DECAY_AMOUNT;
+        s.hits = (s.hits || 0) - amt;
+        if (s.hits <= 0) {
+          idx.removeStructure(s);
+          delete structures[id];
+        } else {
+          s.ticksToDecay = C.RAMPART_DECAY_TIME - 1;
+        }
+      } else {
+        s.ticksToDecay -= 1;
+      }
+      continue;
+    }
+
+    if (!decayEnabled) continue;
 
     if (st === "road") {
       // Match @screeps/engine roads/tick.js:10-32
@@ -499,21 +608,6 @@ export function tickStructuresDecayAndTimers(
         }
       } else {
         s.ticksToDecay -= 1;
-      }
-    } else if (st === "rampart") {
-      // Match @screeps/engine ramparts/tick.js:26-40
-      if (s.ticksToDecay !== undefined) {
-        if (s.ticksToDecay <= 1) {
-          s.hits = (s.hits || 0) - C.RAMPART_DECAY_AMOUNT;
-          if (s.hits <= 0) {
-            idx.removeStructure(s);
-            delete structures[id];
-          } else {
-            s.ticksToDecay = C.RAMPART_DECAY_TIME - 1;
-          }
-        } else {
-          s.ticksToDecay -= 1;
-        }
       }
     } else if (st === "powerBank" || st === "portal") {
       if (s.ticksToDecay !== undefined) {

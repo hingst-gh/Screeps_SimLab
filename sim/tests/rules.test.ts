@@ -82,6 +82,10 @@ describe("rules matrix — 3.1 Combat", () => {
 
   it("C2: any rampart (even enemy public rampart) shields creep from melee, ranged, and tower", () => {
     const { world, blueRealm, ctx } = setup();
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 3,
+      pos: { x: 2, y: 2, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
     world.structures["tw"] = {
       id: "tw", structureType: "tower", ownerId: "blue",
       pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 3000, hitsMax: 3000, store: { energy: 1000 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
@@ -100,6 +104,10 @@ describe("rules matrix — 3.1 Combat", () => {
 
   it("C3: tower falloff at range 5 (600) and range 20 (150)", () => {
     const { world, blueRealm, ctx } = setup();
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 3,
+      pos: { x: 2, y: 2, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
     world.structures["tw"] = {
       id: "tw", structureType: "tower", ownerId: "blue",
       pos: { x: 5, y: 20, roomName: "W1N1" }, hits: 3000, hitsMax: 3000, store: { energy: 1000 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
@@ -118,6 +126,10 @@ describe("rules matrix — 3.1 Combat", () => {
 
   it("C4: simultaneous damage and heal nets overkill against heal before clamping to 0", () => {
     const { world, blueRealm, redRealm, ctx } = setup();
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 3,
+      pos: { x: 2, y: 2, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
     world.structures["tw"] = {
       id: "tw", structureType: "tower", ownerId: "blue",
       pos: { x: 5, y: 20, roomName: "W1N1" }, hits: 3000, hitsMax: 3000, store: { energy: 1000 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
@@ -354,6 +366,10 @@ describe("rules matrix — 3.2 Movement and room borders", () => {
 
   it("M9: spawn waits when birth ring is completely blocked and retries next tick", () => {
     const { world, blueRealm, ctx } = setup(["W1N1"]);
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 1,
+      pos: { x: 2, y: 2, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
     world.structures["sp1"] = {
       id: "sp1", structureType: "spawn", ownerId: "blue", name: "Spawn1",
       pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 5000, hitsMax: 5000, store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
@@ -429,8 +445,83 @@ describe("rules matrix — 3.3 PathFinder", () => {
 });
 
 describe("rules matrix — 3.4 Structures, decay and limits", () => {
-  it("S1: rampart initial decay tick timing", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("S2: rampart.setPublic same-tick ordering vs engine processor.js", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("S1: rampart decay timing, hitsMax sync, PWR_SHIELD skip/expire, and newly built rampart timer", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    ensureRoom(world, "W1N1");
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 3,
+      pos: { x: 5, y: 5, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    world.structures["r_undef"] = {
+      id: "r_undef", structureType: "rampart", ownerId: "blue", isPublic: false,
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 1000, hitsMax: 300000, store: {}, storeCapacity: 0, ticksToDecay: undefined, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["r_shield"] = {
+      id: "r_shield", structureType: "rampart", ownerId: "blue", isPublic: false,
+      pos: { x: 11, y: 10, roomName: "W1N1" }, hits: 500, hitsMax: 10000, store: {}, storeCapacity: 0, ticksToDecay: 1,
+      effects: [{ effect: C.PWR_SHIELD, level: 1, ticksRemaining: 2 }], notifyWhenAttacked: true,
+    };
+    world.structures["r_exp"] = {
+      id: "r_exp", structureType: "rampart", ownerId: "blue", isPublic: false,
+      pos: { x: 12, y: 10, roomName: "W1N1" }, hits: 500, hitsMax: 10000, store: {}, storeCapacity: 0, ticksToDecay: 50,
+      effects: [{ effect: C.PWR_SHIELD, level: 1, ticksRemaining: 0 }], notifyWhenAttacked: true,
+    };
+    world.constructionSites["cs_r"] = {
+      id: "cs_r", ownerId: "blue", pos: { x: 13, y: 10, roomName: "W1N1" }, structureType: "rampart", progress: 0, progressTotal: 1,
+    };
+    const b = spawnCreepRecord(world, { name: "b", ownerId: "blue", pos: { x: 13, y: 11, roomName: "W1N1" }, body: ["work", "carry"] });
+    b.store.energy = 10;
+    world.intents.push({ factionId: "blue", kind: "build", actorId: b.id, args: { targetId: "cs_r" }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.structures["r_undef"].hits, 700);
+    assert.equal(world.structures["r_undef"].ticksToDecay, C.RAMPART_DECAY_TIME - 1);
+    assert.equal(world.structures["r_undef"].hitsMax, C.RAMPART_HITS_MAX[3]);
+    assert.equal(world.structures["r_shield"].hits, 500);
+    assert.equal(world.structures["r_shield"].hitsMax, 10000);
+    assert.equal(world.structures["r_exp"], undefined);
+    const built = Object.values(world.structures).find((s) => s.structureType === "rampart" && s.pos.x === 13 && s.pos.y === 10)!;
+    assert.ok(built);
+    assert.equal(built.ticksToDecay, C.RAMPART_DECAY_TIME - 1);
+    // Tick 2: r_shield ticksRemaining 1 -> 0 (still alive, skipped decay)
+    resolveTick(world);
+    assert.equal(world.structures["r_shield"]?.hits, 500);
+    assert.equal(world.structures["r_shield"]?.effects[0]?.ticksRemaining, 0);
+    // Tick 3: r_shield sees ticksRemaining <= 0 and removes the rampart
+    resolveTick(world);
+    assert.equal(world.structures["r_shield"], undefined);
+  });
+
+  it("S2: rampart.setPublic runs in Stage 1 intents.users order matching processor.js", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    world.factions["red"] = createFactionState("red", "red");
+    ensureRoom(world, "W1N1");
+    world.structures["r_pub"] = {
+      id: "r_pub", structureType: "rampart", ownerId: "blue", isPublic: false,
+      pos: { x: 11, y: 10, roomName: "W1N1" }, hits: 5000, hitsMax: 300000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    // Case A: red moves FIRST (while rampart is private), then blue calls setPublic(true) -> red blocked in Stage 1
+    const red = spawnCreepRecord(world, { name: "red", ownerId: "red", pos: { x: 10, y: 10, roomName: "W1N1" }, body: ["move"] });
+    world.intents.push({ factionId: "red", kind: "move", actorId: red.id, args: { direction: C.RIGHT }, seq: world.intentSeq++ });
+    world.intents.push({ factionId: "blue", kind: "rampart_set_public", actorId: "r_pub", args: { isPublic: true }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(red.pos.x, 10, "Red ordered before setPublic(true) must be blocked");
+    assert.equal(world.structures["r_pub"].isPublic, true);
+
+    // Case B: blue calls setPublic(false) AFTER red queues move -> Stage 2 movement.check still blocks red
+    world.intents.push({ factionId: "red", kind: "move", actorId: red.id, args: { direction: C.RIGHT }, seq: world.intentSeq++ });
+    world.intents.push({ factionId: "blue", kind: "rampart_set_public", actorId: "r_pub", args: { isPublic: false }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(red.pos.x, 10, "setPublic(false) same tick must still block red in Stage 2");
+    assert.equal(world.structures["r_pub"].isPublic, false);
+
+    // Case C: blue calls setPublic(true) BEFORE red moves -> red enters
+    world.intents.push({ factionId: "blue", kind: "rampart_set_public", actorId: "r_pub", args: { isPublic: true }, seq: world.intentSeq++ });
+    world.intents.push({ factionId: "red", kind: "move", actorId: red.id, args: { direction: C.RIGHT }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(red.pos.x, 11, "Blue ordered before red with setPublic(true) must let red enter");
+  });
   it("S3: road/container decay timers, swamp/wall scaling, wearout after decay, and container drop", () => {
     const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
     world.factions["blue"] = createFactionState("blue", "blue");
@@ -494,8 +585,78 @@ describe("rules matrix — 3.4 Structures, decay and limits", () => {
     resolveTick(world);
     assert.equal(world.structures["rd_plain"], undefined);
   });
-  it("S4: createConstructionSite placement limits/errors", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("S5: controller downgrade structure deactivation", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("S4: createConstructionSite enforces MAX_CONSTRUCTION_SITES, CONTROLLER_STRUCTURES, exits, walls, swamp/wall road cost, and overlap", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1"]);
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 2,
+      pos: { x: 5, y: 5, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    world.rooms["W1N1"].terrain[0 * 50 + 25] = 0; // open exit at (25,0)
+    world.rooms["W1N1"].terrain[10 * 50 + 10] = 2; // swamp
+    world.rooms["W1N1"].terrain[11 * 50 + 10] = 1; // wall
+    world.rooms["W1N1"].terrain[0 * 50 + 20] = 1; // wall border at (20,0)
+    const bc = ctx(blueRealm, "blue");
+    const room = bc.Game.rooms["W1N1"];
+    assert.equal(room.createConstructionSite(25, 1, "extension"), C.ERR_INVALID_TARGET, "exit-adjacent non-road rejected");
+    assert.equal(room.createConstructionSite(10, 11, "extension"), C.ERR_INVALID_TARGET, "extension on wall rejected");
+    assert.equal(room.createConstructionSite(10, 10, "road"), C.OK, "road on swamp allowed");
+    assert.equal(room.createConstructionSite(10, 11, "road"), C.OK, "road on wall allowed");
+    assert.equal(room.createConstructionSite(25, 1, "road"), C.OK, "road adjacent to exit allowed");
+    assert.equal(room.createConstructionSite(20, 1, "tower"), C.ERR_RCL_NOT_ENOUGH, "tower unavailable at RCL 2");
+    for (let i = 0; i < 5; i++) {
+      assert.equal(room.createConstructionSite(15 + i, 15, "extension"), C.OK);
+    }
+    // Engine rooms.js checks existing roomObjects only (not same-tick queued sites); Stage 1 rejects the 6th
+    assert.equal(room.createConstructionSite(21, 15, "extension"), C.OK);
+    resolveTick(world);
+    const extSites = Object.values(world.constructionSites).filter((s) => s.structureType === "extension");
+    assert.equal(extSites.length, 5, "Stage 1 must cap RCL 2 extensions at 5");
+    assert.equal(ctx(blueRealm, "blue").Game.rooms["W1N1"].createConstructionSite(21, 15, "extension"), C.ERR_RCL_NOT_ENOUGH, "RCL 2 extension limit is 5");
+    const swampRoad = Object.values(world.constructionSites).find((s) => s.pos.x === 10 && s.pos.y === 10)!;
+    const wallRoad = Object.values(world.constructionSites).find((s) => s.pos.x === 10 && s.pos.y === 11)!;
+    assert.equal(swampRoad.progressTotal, C.CONSTRUCTION_COST.road * C.CONSTRUCTION_COST_ROAD_SWAMP_RATIO);
+    assert.equal(wallRoad.progressTotal, C.CONSTRUCTION_COST.road * C.CONSTRUCTION_COST_ROAD_WALL_RATIO);
+    // Duplicate tile blocked
+    assert.equal(ctx(blueRealm, "blue").Game.rooms["W1N1"].createConstructionSite(15, 15, "road"), C.ERR_INVALID_TARGET);
+    // MAX_CONSTRUCTION_SITES = 100
+    for (let i = Object.keys(world.constructionSites).length; i < 100; i++) {
+      world.constructionSites[`fill_${i}`] = {
+        id: `fill_${i}`, ownerId: "blue", pos: { x: 2 + (i % 40), y: 30 + Math.floor(i / 40), roomName: "W1N1" },
+        structureType: "road", progress: 0, progressTotal: 300,
+      };
+    }
+    assert.equal(ctx(blueRealm, "blue").Game.rooms["W1N1"].createConstructionSite(40, 40, "road"), C.ERR_FULL);
+  });
+
+  it("S5: downgrade deactivates farthest structures by Chebyshev distance and excludes inactive spawns/extensions", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1"]);
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 1,
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    world.structures["sp_far"] = {
+      id: "sp_far", structureType: "spawn", ownerId: "blue", name: "FarSpawn",
+      pos: { x: 30, y: 30, roomName: "W1N1" }, hits: 5000, hitsMax: 5000, store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["sp_near"] = {
+      id: "sp_near", structureType: "spawn", ownerId: "blue", name: "NearSpawn",
+      pos: { x: 12, y: 11, roomName: "W1N1" }, hits: 5000, hitsMax: 5000, store: { energy: 250 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["ex1"] = {
+      id: "ex1", structureType: "extension", ownerId: "blue",
+      pos: { x: 11, y: 10, roomName: "W1N1" }, hits: 1000, hitsMax: 1000, store: { energy: 50 }, storeCapacity: 50, effects: [], notifyWhenAttacked: true,
+    };
+    const bc = ctx(blueRealm, "blue");
+    assert.equal(bc.Game.spawns.NearSpawn.isActive(), true);
+    assert.equal(bc.Game.spawns.FarSpawn.isActive(), false);
+    assert.equal(bc.Game.spawns.FarSpawn.spawnCreep(["move"], "bad"), C.ERR_RCL_NOT_ENOUGH);
+    assert.equal(bc.Game.rooms["W1N1"].energyAvailable, 250, "Only active spawn contributes to energyAvailable at RCL 1");
+    assert.equal(bc.Game.spawns.NearSpawn.spawnCreep(["move"], "ok"), C.OK);
+    resolveTick(world);
+    assert.equal(world.structures["sp_far"].store.energy, 300, "Inactive spawn must not be drained");
+    // 250 - 50 (move) + 1 passive regen because active energyAvailable (200) < 300 (sp_far excluded)
+    assert.equal(world.structures["sp_near"].store.energy, 201);
+  });
   it("S6: source/mineral regen edge cases", { todo: "Phase 2 (Should/Later)" }, () => {});
   it("S7: tombstone body energy refund, boost drop, container priority, and decay-after-energy-decay", () => {
     const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
@@ -822,8 +983,81 @@ describe("rules matrix — 3.5 Spawning, controllers, creeps' lives", () => {
     assert.equal(world.structures["ctrl"].progress, 0);
   });
 
-  it("L4: controller downgrade 90% progress retention & attackController", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("L5: hostile reservation reduction & GCL claim check", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("L4: downgrade retains 90% progress, upgrade gate checks downgrade timer, and attackController blocks safe mode & upgrading", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    world.factions["red"] = createFactionState("red", "red");
+    ensureRoom(world, "W1N1");
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 2,
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      progress: C.CONTROLLER_LEVELS[2] - 2, ticksToDowngrade: 500, safeModeAvailable: 2,
+    };
+    const upg = spawnCreepRecord(world, { name: "u", ownerId: "blue", pos: { x: 11, y: 10, roomName: "W1N1" }, body: ["work", "work", "carry"] });
+    upg.store.energy = 10;
+    // Upgrade exceeds progress needed for RCL 3, but downgradeTime too low -> must NOT level up
+    world.intents.push({ factionId: "blue", kind: "upgrade_controller", actorId: upg.id, args: { targetId: "ctrl" }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.structures["ctrl"].level, 2);
+    assert.equal(world.structures["ctrl"].progress, C.CONTROLLER_LEVELS[2]);
+    assert.equal(world.structures["ctrl"].ticksToDowngrade, 500 + C.CONTROLLER_DOWNGRADE_RESTORE);
+
+    // Same-tick attackController blocks activateSafeMode and applies upgradeBlocked=999
+    world.structures["ctrl"].ticksToDowngrade = 1;
+    const atk = spawnCreepRecord(world, { name: "a", ownerId: "red", pos: { x: 9, y: 10, roomName: "W1N1" }, body: ["claim"] });
+    world.intents.push({ factionId: "red", kind: "attack_controller", actorId: atk.id, args: { targetId: "ctrl" }, seq: world.intentSeq++ });
+    world.intents.push({ factionId: "blue", kind: "activate_safe_mode", actorId: "ctrl", args: {}, seq: world.intentSeq++ });
+    resolveTick(world);
+    const ctrl = world.structures["ctrl"];
+    assert.equal(ctrl.level, 1);
+    assert.equal(ctrl.safeMode ?? 0, 0, "Same-tick attackController must block safeMode activation");
+    assert.equal(ctrl.safeModeAvailable, 0);
+    assert.equal(ctrl.upgradeBlocked, C.CONTROLLER_ATTACK_BLOCKED_UPGRADE - 1);
+    assert.equal(ctrl.progress, C.CONTROLLER_LEVELS[2] + Math.round(C.CONTROLLER_LEVELS[1] * 0.9));
+    assert.equal(ctrl.ticksToDowngrade, Math.floor(C.CONTROLLER_DOWNGRADE[1] / 2) + 1 - C.CONTROLLER_CLAIM_DOWNGRADE);
+  });
+
+  it("L5: reserveController early-returns at 5000 without clamping and claimController enforces GCL", () => {
+    const world = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+    world.factions["blue"] = createFactionState("blue", "blue");
+    world.factions["red"] = createFactionState("red", "red");
+    ensureRoom(world, "W1N1");
+    ensureRoom(world, "W0N1");
+    world.structures["ctrl_own"] = {
+      id: "ctrl_own", structureType: "controller", ownerId: "blue", level: 1,
+      pos: { x: 10, y: 10, roomName: "W0N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", level: 0,
+      pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      reservation: { ownerId: "blue", username: "blue", ticksToEnd: 4999 },
+    };
+    const clm = spawnCreepRecord(world, { name: "clm", ownerId: "blue", pos: { x: 11, y: 10, roomName: "W1N1" }, body: ["claim", "claim"] });
+    // Adding 2 would reach 5001 > 5000 -> early return (no clamp to 5000), then Stage 3 decrements to 4998
+    world.intents.push({ factionId: "blue", kind: "reserve_controller", actorId: clm.id, args: { targetId: "ctrl" }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.structures["ctrl"].reservation!.ticksToEnd, 4998);
+
+    // Claiming 2nd room at GCL 1 must fail
+    world.intents.push({ factionId: "blue", kind: "claim_controller", actorId: clm.id, args: { targetId: "ctrl" }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.structures["ctrl"].ownerId, undefined);
+
+    // Hostile reservation blocks claim even at GCL 2
+    world.factions["blue"].gcl.level = 2;
+    world.structures["ctrl"].reservation = { ownerId: "red", username: "red", ticksToEnd: 100 };
+    world.intents.push({ factionId: "blue", kind: "claim_controller", actorId: clm.id, args: { targetId: "ctrl" }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.structures["ctrl"].ownerId, undefined);
+
+    // Clearing reservation lets GCL 2 claim succeed
+    world.structures["ctrl"].reservation = null;
+    world.intents.push({ factionId: "blue", kind: "claim_controller", actorId: clm.id, args: { targetId: "ctrl" }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.structures["ctrl"].ownerId, "blue");
+    assert.equal(world.structures["ctrl"].level, 1);
+    assert.equal(world.structures["ctrl"].ticksToDowngrade, C.CONTROLLER_DOWNGRADE[1]);
+  });
   it("L6: mutually exclusive action priority matrix matches creeps/intents.js", () => {
     const { world, blueRealm, ctx } = setup(["W1N1"]);
     const c = spawnCreepRecord(world, { name: "multi", ownerId: "blue", pos: { x: 10, y: 10, roomName: "W1N1" }, body: ["work", "attack", "ranged_attack", "heal", "carry"] });
@@ -1259,6 +1493,14 @@ describe("fuzzer self-test (mutation detection)", () => {
     "age_corpse_rate",
     "suicide_corpse_rate",
     "tombstone_decay_plus1",
+    "s1_rampart_decay",
+    "s2_setpublic_early",
+    "s4_site_limit",
+    "s5_downgrade_active",
+    "l4_downgrade_progress",
+    "l4_attack_controller",
+    "l5_reserve_cap",
+    "l5_gcl_claim",
   ] as const) {
     it(`detects mutation: ${mut}`, async () => {
       setTestMutation(mut);

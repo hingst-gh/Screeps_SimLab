@@ -59,7 +59,11 @@ describe("mechanics", () => {
     };
     const r2 = spawnCreepRecord(world, { name: "r2", ownerId: "red", pos: { x: 21, y: 20, roomName: "W1N1" }, body: ["attack", "move"] });
 
-    // Tower falloff tests at range 5 (600) and range 20 (150)
+    // Tower falloff tests at range 5 (600) and range 20 (150); requires RCL 3+ controller for tower.isActive()
+    world.structures["ctrl1"] = {
+      id: "ctrl1", structureType: "controller", ownerId: "blue", level: 3,
+      pos: { x: 1, y: 1, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+    };
     world.structures["tw1"] = {
       id: "tw1", structureType: "tower", ownerId: "blue",
       pos: { x: 5, y: 30, roomName: "W1N1" }, hits: 3000, hitsMax: 3000, store: { energy: 1000 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,

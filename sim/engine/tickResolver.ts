@@ -14,9 +14,11 @@ import {
   getStructureMaxHits,
   getStructureStoreCapacity,
   isFriendly,
+  isStructureActive,
   removeStore,
   spawnCreepRecord,
   sumStore,
+  validateConstructionSitePlacement,
   type WorldState,
   type IntentRecord,
   type CreepState,
@@ -48,7 +50,15 @@ export type TestMutation =
   | "no_pull"
   | "age_corpse_rate"
   | "suicide_corpse_rate"
-  | "tombstone_decay_plus1";
+  | "tombstone_decay_plus1"
+  | "s1_rampart_decay"
+  | "s2_setpublic_early"
+  | "s4_site_limit"
+  | "s5_downgrade_active"
+  | "l4_downgrade_progress"
+  | "l4_attack_controller"
+  | "l5_reserve_cap"
+  | "l5_gcl_claim";
 let activeTestMutation: TestMutation = "none";
 
 export function setTestMutation(m: TestMutation): void {
@@ -309,6 +319,8 @@ const STRUCT_AND_ROOM_INTENT_KINDS = new Set([
   "pc_use_power",
   "launch_nuke",
   "remove_site",
+  "rampart_set_public",
+  "create_site",
 ]);
 
 export function resolveTick(world: WorldState, skipNpcAi = false): void {
@@ -358,10 +370,10 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     if (pc.pos) startPos.set(id, { x: pc.pos.x, y: pc.pos.y, roomName: pc.pos.roomName });
   }
 
-  // ── Pre-movement room/meta intents (S2 keeps setPublic before movement) ──
+  // ── Pre-movement room/meta intents ──
   for (let i = 0; i < intents.length; i++) {
     const it = intents[i];
-    if (it.kind === "rampart_set_public") {
+    if (it.kind === "rampart_set_public" && activeTestMutation === "s2_setpublic_early") {
       const s = world.structures[it.actorId];
       if (s && s.ownerId === it.factionId && s.structureType === "rampart") {
         s.isPublic = Boolean(it.args.isPublic);
@@ -369,22 +381,6 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     } else if (it.kind === "pc_say") {
       const pc = world.powerCreeps[it.actorId];
       if (pc && pc.ownerId === it.factionId) pc.saying = it.args.message;
-    } else if (it.kind === "create_site") {
-      const room = world.rooms[it.actorId];
-      if (!room) continue;
-      const { x, y, structureType, name } = it.args;
-      const cost = C.CONSTRUCTION_COST[structureType];
-      if (!cost) continue;
-      const id = world.ids.nextId();
-      world.constructionSites[id] = {
-        id,
-        ownerId: it.factionId,
-        pos: { x, y, roomName: room.name },
-        structureType,
-        progress: 0,
-        progressTotal: cost,
-        name,
-      };
     } else if (it.kind === "create_flag") {
       const key = `${it.factionId}:${it.args.name}`;
       if (!world.flags[key]) {
@@ -457,6 +453,9 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
 
   const pendingCombat = { creepDamage: new Map<string, number>(), creepHeal: new Map<string, number>() };
   const upgradedPerController = new Map<string, number>();
+  const upgradedControllerIds = new Set<string>();
+  const pendingUpgradeBlocked = new Map<string, number>();
+  const pendingSafeModeActivated = new Set<string>();
   const newlySpawnedBySpawnIds = new Set<string>();
 
   const isStage1Kind = (k: string): boolean =>
@@ -466,6 +465,80 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     COMBAT_KINDS.has(k) ||
     WORK_KINDS.has(k) ||
     STRUCT_AND_ROOM_INTENT_KINDS.has(k);
+
+  // Match processor.js:234 (_calc_spawns): snapshot `off` before Stage 1 intents (e.g. claim_controller).
+  // Single O(N) pass per room with spawns; fast-path allocates nothing when within RCL limits.
+  let preStage1OffIds: Set<string> | null = null;
+  let newlyCreatedSiteIds: Set<string> | null = null;
+  if (idx.spawns.length > 0) {
+    let checkedRooms: Set<string> | null = null;
+    let firstCheckedRoom = "";
+    for (let si = 0; si < idx.spawns.length; si++) {
+      const rn = idx.spawns[si].pos.roomName;
+      if (si === 0) {
+        firstCheckedRoom = rn;
+      } else if (rn === firstCheckedRoom || (checkedRooms && checkedRooms.has(rn))) {
+        continue;
+      } else {
+        if (!checkedRooms) { checkedRooms = new Set<string>(); checkedRooms.add(firstCheckedRoom); }
+        checkedRooms.add(rn);
+      }
+      const rStructs = idx.structuresByRoom.get(rn);
+      if (!rStructs) continue;
+      const ctrl = idx.controllersByRoom.get(rn);
+      const ctrlLvl = ctrl && ctrl.ownerId && (ctrl.level ?? 0) >= 1 ? (ctrl.level ?? 0) : 0;
+      const ctrlOwner = ctrlLvl >= 1 ? ctrl!.ownerId : undefined;
+      const maxSp = C.CONTROLLER_STRUCTURES.spawn[ctrlLvl] ?? 0;
+      const maxEx = C.CONTROLLER_STRUCTURES.extension[ctrlLvl] ?? 0;
+      let spCount = 0;
+      let exCount = 0;
+      let hasForeignOwner = false;
+      for (let j = 0; j < rStructs.length; j++) {
+        const rs = rStructs[j];
+        if (!world.structures[rs.id]) continue;
+        if (rs.structureType === "spawn") {
+          if (rs.ownerId !== ctrlOwner) hasForeignOwner = true;
+          else spCount++;
+        } else if (rs.structureType === "extension") {
+          if (rs.ownerId !== ctrlOwner) hasForeignOwner = true;
+          else exCount++;
+        }
+      }
+      if (!hasForeignOwner && spCount <= maxSp && exCount <= maxEx) continue;
+      if (!preStage1OffIds) preStage1OffIds = new Set<string>();
+      const ownSpawns: StructureState[] = [];
+      const ownExts: StructureState[] = [];
+      for (let j = 0; j < rStructs.length; j++) {
+        const rs = rStructs[j];
+        if (!world.structures[rs.id]) continue;
+        if (rs.structureType === "spawn") {
+          if (rs.ownerId !== ctrlOwner) preStage1OffIds.add(rs.id);
+          else ownSpawns.push(rs);
+        } else if (rs.structureType === "extension") {
+          if (rs.ownerId !== ctrlOwner) preStage1OffIds.add(rs.id);
+          else ownExts.push(rs);
+        }
+      }
+      if (ctrl && ownSpawns.length > maxSp) {
+        const cx = ctrl.pos.x;
+        const cy = ctrl.pos.y;
+        ownSpawns.sort((a, b) =>
+          Math.max(Math.abs(a.pos.x - cx), Math.abs(a.pos.y - cy)) -
+          Math.max(Math.abs(b.pos.x - cx), Math.abs(b.pos.y - cy)),
+        );
+        for (let k = maxSp; k < ownSpawns.length; k++) preStage1OffIds.add(ownSpawns[k].id);
+      }
+      if (ctrl && ownExts.length > maxEx) {
+        const cx = ctrl.pos.x;
+        const cy = ctrl.pos.y;
+        ownExts.sort((a, b) =>
+          Math.max(Math.abs(a.pos.x - cx), Math.abs(a.pos.y - cy)) -
+          Math.max(Math.abs(b.pos.x - cx), Math.abs(b.pos.y - cy)),
+        );
+        for (let k = maxEx; k < ownExts.length; k++) preStage1OffIds.add(ownExts[k].id);
+      }
+    }
+  }
 
   const getIntentRoomName = (it: IntentRecord): string => {
     const c = world.creeps[it.actorId];
@@ -526,7 +599,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
           } else if (COMBAT_KINDS.has(it.kind)) {
             resolveCombatIntent(world, idx, it, pendingCombat);
           } else if (WORK_KINDS.has(it.kind)) {
-            resolveWorkIntent(world, idx, it, upgradedPerController);
+            resolveWorkIntent(world, idx, it, upgradedPerController, upgradedControllerIds, pendingUpgradeBlocked);
           } else if (it.kind === "move" || it.kind === "move_follow" || it.kind === "pc_move") {
             const isPc = it.kind === "pc_move";
             const actor = isPc ? world.powerCreeps[it.actorId] : world.creeps[it.actorId];
@@ -591,7 +664,8 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
               pulledBy.set(target.id, puller.id);
             }
           } else if (STRUCT_AND_ROOM_INTENT_KINDS.has(it.kind)) {
-            resolveStructureOrPowerIntent(world, idx, it, newlySpawnedBySpawnIds, startTtlByCreep);
+            if (it.kind === "create_site" && !newlyCreatedSiteIds) newlyCreatedSiteIds = new Set<string>();
+            resolveStructureOrPowerIntent(world, idx, it, newlySpawnedBySpawnIds, startTtlByCreep, pendingSafeModeActivated, preStage1OffIds, newlyCreatedSiteIds);
           }
         }
       }
@@ -602,9 +676,9 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   const { winnersByActor, busyDestKeys } = checkMovement(world, idx, destBuckets, affectedCnt, pulling, pulledBy);
 
   // ── STAGE 3: Tick phases matching processor.js:354-422 ───────────────────
-  // 3.1 Structures tick (spawns + _born-creep, keeperLairs, roads/containers/ramparts decay, invaders, nukes)
-  if (idx.spawns.length > 0) {
-    const roomEnergyAvailable = new Map<string, number>();
+  // Snapshot roomEnergyAvailable before Stage 3 object ticks (processor.js:338).
+  const roomEnergyAvailable = idx.spawns.length > 0 ? new Map<string, number>() : null;
+  if (roomEnergyAvailable) {
     for (let si = 0; si < idx.spawns.length; si++) {
       const rn = idx.spawns[si].pos.roomName;
       if (roomEnergyAvailable.has(rn)) continue;
@@ -614,12 +688,38 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
         for (let j = 0; j < rStructs.length; j++) {
           const rs = rStructs[j];
           if ((rs.structureType === "spawn" || rs.structureType === "extension") && world.structures[rs.id]) {
-            avail += rs.store.energy ?? 0;
+            if (activeTestMutation === "s5_downgrade_active" || !preStage1OffIds || !preStage1OffIds.has(rs.id)) {
+              avail += rs.store.energy ?? 0;
+            }
           }
         }
       }
       roomEnergyAvailable.set(rn, avail);
     }
+  }
+
+  let newlySpawnedKeeperIds: Set<string> | null = null;
+  let replacedKeeperIds: Set<string> | null = null;
+  if (world.config.enableKeepers) {
+    newlySpawnedKeeperIds = new Set<string>();
+    replacedKeeperIds = new Set<string>();
+    tickKeeperLairs(world, newlySpawnedKeeperIds, activeTestMutation, replacedKeeperIds);
+  }
+
+  const containerDecayNewResources = world.config.enableDecay ? new Set<string>() : undefined;
+  tickStructuresDecayAndTimers(
+    world,
+    idx,
+    containerDecayNewResources,
+    dropResource,
+    upgradedControllerIds,
+    pendingUpgradeBlocked,
+    activeTestMutation,
+    pendingSafeModeActivated,
+  );
+
+  // spawns/tick runs after controllers/tick so same-tick downgrade to level 0 suppresses +1 regen.
+  if (roomEnergyAvailable) {
     for (let si = 0; si < idx.spawns.length; si++) {
       const sp = idx.spawns[si];
       if (!world.structures[sp.id]) continue;
@@ -641,9 +741,10 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
           }
         }
       }
-      // Match spawns/tick.js:32-47: passive regen only in owned room with RCL >= 1
+      // Match spawns/tick.js:32-47: passive regen only on active spawns in owned room with RCL >= 1
       const ctrl = idx.controllersByRoom.get(sp.pos.roomName);
       if (sp.ownerId && ctrl && (ctrl.level ?? 0) >= 1 && ctrl.ownerId === sp.ownerId) {
+        if (activeTestMutation !== "s5_downgrade_active" && !isStructureActive(world, sp, ctrl)) continue;
         const roomAvail = roomEnergyAvailable.get(sp.pos.roomName) ?? 0;
         if (roomAvail < C.SPAWN_ENERGY_CAPACITY && (sp.store.energy ?? 0) < C.SPAWN_ENERGY_CAPACITY) {
           addStore(sp.store, "energy", 1);
@@ -651,17 +752,6 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       }
     }
   }
-
-  let newlySpawnedKeeperIds: Set<string> | null = null;
-  let replacedKeeperIds: Set<string> | null = null;
-  if (world.config.enableKeepers) {
-    newlySpawnedKeeperIds = new Set<string>();
-    replacedKeeperIds = new Set<string>();
-    tickKeeperLairs(world, newlySpawnedKeeperIds, activeTestMutation, replacedKeeperIds);
-  }
-
-  const containerDecayNewResources = world.config.enableDecay ? new Set<string>() : undefined;
-  tickStructuresDecayAndTimers(world, idx, containerDecayNewResources, dropResource);
   if (world.config.enableInvaders) tickInvaderTriggersAndCores(world);
 
   // Nuke countdowns
@@ -762,7 +852,9 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       const safeOwner = getRoomSafeModeOwner(idx, cand.roomName);
       if (!safeOwner || safeOwner === c.ownerId) {
         const sitesAtNew = idx.getSitesAt(cand.roomName, cand.toX, cand.toY);
-        const hostileSite = sitesAtNew.find((cs) => cs.ownerId !== c.ownerId && world.constructionSites[cs.id]);
+        const hostileSite = sitesAtNew.find(
+          (cs) => cs.ownerId !== c.ownerId && world.constructionSites[cs.id] && (!newlyCreatedSiteIds || !newlyCreatedSiteIds.has(cs.id)),
+        );
         if (hostileSite) {
           if (hostileSite.progress > 1) {
             dropResource(world, idx, hostileSite.pos, "energy", Math.floor(hostileSite.progress / 2));
@@ -922,7 +1014,9 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       const safeOwner = getRoomSafeModeOwner(idx, cand.roomName);
       if (!safeOwner || safeOwner === pc.ownerId) {
         const sitesAtNew = idx.getSitesAt(cand.roomName, cand.toX, cand.toY);
-        const hostileSite = sitesAtNew.find((cs) => cs.ownerId !== pc.ownerId && world.constructionSites[cs.id]);
+        const hostileSite = sitesAtNew.find(
+          (cs) => cs.ownerId !== pc.ownerId && world.constructionSites[cs.id] && (!newlyCreatedSiteIds || !newlyCreatedSiteIds.has(cs.id)),
+        );
         if (hostileSite) {
           if (hostileSite.progress > 1) {
             dropResource(world, idx, hostileSite.pos, "energy", Math.floor(hostileSite.progress / 2));
@@ -1440,6 +1534,8 @@ function resolveWorkIntent(
   idx: SpatialIndex,
   it: IntentRecord,
   upgradedPerController: Map<string, number>,
+  upgradedControllerIds: Set<string>,
+  pendingUpgradeBlocked: Map<string, number>,
 ): void {
   const c = world.creeps[it.actorId];
   if (!c || c.spawning || c.ownerId !== it.factionId) return;
@@ -1477,6 +1573,7 @@ function resolveWorkIntent(
     if (min && min.pos.roomName === c.pos.roomName && posRange(c.pos.x, c.pos.y, min.pos.x, min.pos.y) <= 1 && min.mineralAmount > 0) {
       const ext = idx.getStructuresAt(min.pos.roomName, min.pos.x, min.pos.y).find((s) => s.structureType === "extractor");
       if (!ext || (ext.cooldown ?? 0) > 0) return;
+      if (activeTestMutation !== "s5_downgrade_active" && !isStructureActive(world, ext, idx.controllersByRoom.get(min.pos.roomName))) return;
       const amt = Math.min(min.mineralAmount, Math.round(C.HARVEST_MINERAL_POWER * workPower));
       min.mineralAmount -= amt;
       ext.cooldown = C.EXTRACTOR_COOLDOWN;
@@ -1636,7 +1733,7 @@ function resolveWorkIntent(
     }
   } else if (it.kind === "upgrade_controller") {
     const ctrl = world.structures[it.args.targetId];
-    if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== c.ownerId) return;
+    if (!ctrl || ctrl.structureType !== "controller" || (ctrl.level ?? 0) === 0 || ctrl.ownerId !== c.ownerId) return;
     if (ctrl.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, ctrl.pos.x, ctrl.pos.y) > 3) return;
     if (ctrl.upgradeBlocked && ctrl.upgradeBlocked > 0) return;
     const workParts = calcActiveBodyparts(c, C.WORK);
@@ -1659,15 +1756,26 @@ function resolveWorkIntent(
     for (let bi = 0; bi < Math.min(energySpend, boostedBonuses.length); bi++) bonusSum += boostedBonuses[bi];
     const progressGain = Math.floor(energySpend + bonusSum);
     upgradedPerController.set(ctrl.id, (upgradedPerController.get(ctrl.id) ?? 0) + energySpend);
+    upgradedControllerIds.add(ctrl.id);
     removeStore(c.store, "energy", energySpend);
-    if ((ctrl.level ?? 0) < 8) {
-      ctrl.progress = (ctrl.progress ?? 0) + progressGain;
-    }
     const lvl = ctrl.level ?? 1;
-    ctrl.ticksToDowngrade = Math.min(
-      C.CONTROLLER_DOWNGRADE[lvl] ?? 20000,
-      (ctrl.ticksToDowngrade ?? 0) + C.CONTROLLER_DOWNGRADE_RESTORE,
-    );
+    if (lvl < 8) {
+      const nextLevelProgress = C.CONTROLLER_LEVELS[lvl] ?? Infinity;
+      const currentProgress = (ctrl.progress ?? 0) + progressGain;
+      const canLevelUp =
+        currentProgress >= nextLevelProgress &&
+        (ctrl.ticksToDowngrade ?? 0) + C.CONTROLLER_DOWNGRADE_RESTORE >= (C.CONTROLLER_DOWNGRADE[lvl] ?? 0);
+      if (canLevelUp) {
+        ctrl.progress = currentProgress - nextLevelProgress;
+        ctrl.level = lvl + 1;
+        ctrl.progressTotal = C.CONTROLLER_LEVELS[ctrl.level] ?? 0;
+        if (ctrl.level === 8) ctrl.progress = 0;
+        ctrl.ticksToDowngrade = Math.floor((C.CONTROLLER_DOWNGRADE[ctrl.level] ?? 20000) / 2);
+        ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 0) + 1;
+      } else {
+        ctrl.progress = currentProgress;
+      }
+    }
     const faction = world.factions[c.ownerId];
     faction.ledger.upgradeEnergySpent += energySpend;
     faction.gcl.progress += progressGain;
@@ -1675,55 +1783,81 @@ function resolveWorkIntent(
       faction.gcl.level += 1;
       faction.gcl.progressTotal = Math.round(C.GCL_MULTIPLY * Math.pow(faction.gcl.level, C.GCL_POW));
     }
-    ctrl.progress = ctrl.progress ?? 0;
-    if (lvl < 8 && ctrl.progress >= (C.CONTROLLER_LEVELS[lvl] ?? Infinity)) {
-      ctrl.progress -= C.CONTROLLER_LEVELS[lvl];
-      ctrl.level = lvl + 1;
-      ctrl.progressTotal = C.CONTROLLER_LEVELS[ctrl.level] ?? 0;
-      ctrl.ticksToDowngrade = Math.floor((C.CONTROLLER_DOWNGRADE[ctrl.level] ?? 20000) / 2);
-      ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 0) + 1;
-    }
     logEvent(world, c.pos.roomName, C.EVENT_UPGRADE_CONTROLLER, c.id, { amount: progressGain, energySpent: energySpend });
   } else if (it.kind === "claim_controller") {
+    // L5: Exact port of @screeps/engine creeps/claimController.js:6-55
     const ctrl = world.structures[it.args.targetId];
-    if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId) return;
-    const safeOwner = getRoomSafeModeOwner(idx, ctrl.pos.roomName);
-    if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) return;
+    if (!ctrl || ctrl.structureType !== "controller") return;
+    if (ctrl.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, ctrl.pos.x, ctrl.pos.y) > 1) return;
+    if ((ctrl.level ?? 0) > 0) return;
+    if (calcActiveBodyparts(c, C.CLAIM) === 0) return;
+    if (ctrl.reservation && ctrl.reservation.ownerId !== c.ownerId) return;
     const faction = world.factions[c.ownerId];
-    const ownedCount = Object.values(world.structures).filter(
-      (s) => s.structureType === "controller" && s.ownerId === c.ownerId,
-    ).length;
-    if (ownedCount >= faction.gcl.level) return;
+    let ownedCount = 0;
+    for (const id in world.structures) {
+      const s = world.structures[id];
+      if (s.structureType === "controller" && s.ownerId === c.ownerId) ownedCount++;
+    }
+    const userGclTotal =
+      C.GCL_MULTIPLY * Math.pow(Math.max(0, faction.gcl.level - 1), C.GCL_POW) + faction.gcl.progress;
+    const neededGcl = C.GCL_MULTIPLY * Math.pow(ownedCount, C.GCL_POW);
+    if (activeTestMutation !== "l5_gcl_claim" && userGclTotal < neededGcl) return;
     ctrl.ownerId = c.ownerId;
     ctrl.level = 1;
     ctrl.progress = 0;
     ctrl.progressTotal = C.CONTROLLER_LEVELS[1];
-    ctrl.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[1];
-    ctrl.safeModeAvailable = 1;
+    ctrl.ticksToDowngrade = undefined; // controllers/tick.js:33 initializes to CONTROLLER_DOWNGRADE[1]
     ctrl.reservation = null;
   } else if (it.kind === "reserve_controller") {
+    // L5: Exact port of @screeps/engine creeps/reserveController.js:6-53 (early return without clamp at 5000)
     const ctrl = world.structures[it.args.targetId];
-    if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId) return;
-    const safeOwner = getRoomSafeModeOwner(idx, ctrl.pos.roomName);
-    if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) return;
+    if (!ctrl || ctrl.structureType !== "controller") return;
+    if (ctrl.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, ctrl.pos.x, ctrl.pos.y) > 1) return;
+    if (ctrl.ownerId || (ctrl.reservation && ctrl.reservation.ownerId !== c.ownerId)) return;
     const power = calcActiveBodyparts(c, C.CLAIM) * C.CONTROLLER_RESERVE;
+    if (!power) return;
+    const baseTicks = ctrl.reservation ? ctrl.reservation.ticksToEnd : 1;
+    if (baseTicks + power > C.CONTROLLER_RESERVE_MAX) {
+      if (activeTestMutation === "l5_reserve_cap") {
+        ctrl.reservation = {
+          username: world.factions[c.ownerId].username,
+          ownerId: c.ownerId,
+          ticksToEnd: C.CONTROLLER_RESERVE_MAX,
+        };
+      }
+      return;
+    }
     ctrl.reservation = {
       username: world.factions[c.ownerId].username,
       ownerId: c.ownerId,
-      ticksToEnd: Math.min(C.CONTROLLER_RESERVE_MAX, (ctrl.reservation?.ticksToEnd ?? 0) + power),
+      ticksToEnd: baseTicks + power,
     };
     logEvent(world, c.pos.roomName, C.EVENT_RESERVE_CONTROLLER, c.id, { amount: power });
   } else if (it.kind === "attack_controller") {
+    // L4: Exact port of @screeps/engine creeps/attackController.js:6-53
     const ctrl = world.structures[it.args.targetId];
     if (!ctrl || ctrl.structureType !== "controller") return;
-    if (ctrl.safeMode && ctrl.safeMode > 0) return;
-    const power = calcActiveBodyparts(c, C.CLAIM) * C.CONTROLLER_CLAIM_DOWNGRADE;
+    if (ctrl.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, ctrl.pos.x, ctrl.pos.y) > 1) return;
+    if (!ctrl.ownerId && !ctrl.reservation) return;
+    if ((ctrl.ownerId && ctrl.ownerId !== c.ownerId && (ctrl.safeMode ?? 0) > 0) || (ctrl.upgradeBlocked ?? 0) > 0) {
+      return;
+    }
+    if (getEffectLevel(ctrl.effects, C.EFFECT_INVULNERABILITY) > 0) return;
+    const claimParts = calcActiveBodyparts(c, C.CLAIM);
+    if (!claimParts) return;
+    if (ctrl.reservation) {
+      const resDmg = Math.floor(claimParts * C.CONTROLLER_RESERVE);
+      if (!resDmg) return;
+      ctrl.reservation.ticksToEnd -= resDmg;
+    }
     if (ctrl.ownerId) {
-      ctrl.ticksToDowngrade = Math.max(0, (ctrl.ticksToDowngrade ?? 0) - power);
-      ctrl.upgradeBlocked = C.CONTROLLER_ATTACK_BLOCKED_UPGRADE;
-    } else if (ctrl.reservation) {
-      ctrl.reservation.ticksToEnd -= calcActiveBodyparts(c, C.CLAIM);
-      if (ctrl.reservation.ticksToEnd <= 0) ctrl.reservation = null;
+      const dmg =
+        activeTestMutation === "l4_attack_controller"
+          ? 0
+          : Math.floor(claimParts * C.CONTROLLER_CLAIM_DOWNGRADE);
+      if (!dmg && activeTestMutation !== "l4_attack_controller") return;
+      ctrl.ticksToDowngrade = (ctrl.ticksToDowngrade ?? 0) - dmg;
+      pendingUpgradeBlocked.set(ctrl.id, C.CONTROLLER_ATTACK_BLOCKED_UPGRADE - 1);
     }
     logEvent(world, c.pos.roomName, C.EVENT_ATTACK_CONTROLLER, c.id, {});
   } else if (it.kind === "generate_safe_mode") {
@@ -1887,7 +2021,47 @@ function resolveStructureOrPowerIntent(
   it: IntentRecord,
   newlySpawnedBySpawnIds: Set<string>,
   startTtlByCreep: Map<string, number>,
+  pendingSafeModeActivated: Set<string>,
+  preStage1OffIds: Set<string> | null,
+  newlyCreatedSiteIds: Set<string> | null,
 ): void {
+  if (it.kind === "rampart_set_public") {
+    if (activeTestMutation === "s2_setpublic_early") return;
+    const s = world.structures[it.actorId];
+    if (s && s.ownerId === it.factionId && s.structureType === "rampart") {
+      s.isPublic = Boolean(it.args.isPublic);
+    }
+    return;
+  }
+  if (it.kind === "create_site") {
+    const room = world.rooms[it.actorId];
+    if (!room) return;
+    const { x, y, structureType, name } = it.args;
+    const check = validateConstructionSitePlacement(
+      world,
+      room.name,
+      x,
+      y,
+      structureType,
+      it.factionId,
+      activeTestMutation === "s4_site_limit",
+    );
+    if (!check.ok) return;
+    const id = world.ids.nextId();
+    const cs = {
+      id,
+      ownerId: it.factionId,
+      pos: { x, y, roomName: room.name },
+      structureType,
+      progress: 0,
+      progressTotal: check.progressTotal,
+      name: structureType === "spawn" ? name : undefined,
+    };
+    world.constructionSites[id] = cs;
+    idx.addSite(cs);
+    if (newlyCreatedSiteIds) newlyCreatedSiteIds.add(id);
+    return;
+  }
   if (it.kind === "remove_site") {
     const cs = world.constructionSites[it.actorId];
     if (!cs) return;
@@ -1902,11 +2076,18 @@ function resolveStructureOrPowerIntent(
   if (it.kind === "spawn_creep") {
     const sp = world.structures[it.actorId];
     if (!sp || sp.structureType !== "spawn" || sp.ownerId !== it.factionId || sp.spawning) return;
+    const ctrl = idx.controllersByRoom.get(sp.pos.roomName);
+    const skipS5 = activeTestMutation === "s5_downgrade_active";
+    if (!skipS5 && !isStructureActive(world, sp, ctrl)) return;
     const body: string[] = it.args.body;
     const cost = calcBodyCost(body);
     const roomStructs = idx.structuresByRoom.get(sp.pos.roomName) ?? [];
     const pool = roomStructs.filter(
-      (s) => world.structures[s.id] && s.ownerId === it.factionId && (s.structureType === "spawn" || s.structureType === "extension"),
+      (s) =>
+        world.structures[s.id] &&
+        s.ownerId === it.factionId &&
+        (s.structureType === "spawn" || s.structureType === "extension") &&
+        (skipS5 || !preStage1OffIds || !preStage1OffIds.has(s.id)),
     );
     let avail = 0;
     for (const s of pool) avail += s.store.energy ?? 0;
@@ -1962,12 +2143,13 @@ function resolveStructureOrPowerIntent(
     const threshold = (C.CONTROLLER_DOWNGRADE[lvl] ?? 0) / 2 - C.CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD;
     if (ctrl.ticksToDowngrade !== undefined && ctrl.ticksToDowngrade < threshold) return;
     const factionHasActiveSafeMode = Object.values(world.structures).some(
-      (s) => s.structureType === "controller" && s.ownerId === it.factionId && (s.safeMode ?? 0) > 0,
+      (s) =>
+        s.structureType === "controller" &&
+        s.ownerId === it.factionId &&
+        ((s.safeMode ?? 0) > 0 || pendingSafeModeActivated.has(s.id)),
     );
     if (factionHasActiveSafeMode) return;
-    ctrl.safeModeAvailable = (ctrl.safeModeAvailable ?? 1) - 1;
-    ctrl.safeMode = C.SAFE_MODE_DURATION;
-    ctrl.safeModeCooldown = C.SAFE_MODE_COOLDOWN;
+    pendingSafeModeActivated.add(ctrl.id);
   } else if (it.kind === "unclaim_controller") {
     const ctrl = world.structures[it.actorId];
     if (ctrl && ctrl.structureType === "controller" && ctrl.ownerId === it.factionId) {
@@ -1977,6 +2159,7 @@ function resolveStructureOrPowerIntent(
     const src = world.structures[it.actorId];
     const dst = world.structures[it.args.targetId];
     if (!src || !dst || src.structureType !== "link" || dst.structureType !== "link" || src.ownerId !== it.factionId) return;
+    if (activeTestMutation !== "s5_downgrade_active" && !isStructureActive(world, src, idx.controllersByRoom.get(src.pos.roomName))) return;
     if ((src.cooldown ?? 0) > 0) return;
     const free = Math.max(0, C.LINK_CAPACITY - (dst.store.energy ?? 0));
     const sendAmt = Math.min(src.store.energy ?? 0, it.args.amount ?? 0, free);
@@ -2021,6 +2204,7 @@ function resolveStructureOrPowerIntent(
   } else if (it.kind === "factory_produce") {
     const fac = world.structures[it.actorId];
     if (!fac || fac.structureType !== "factory" || fac.ownerId !== it.factionId || (fac.cooldown ?? 0) > 0) return;
+    if (activeTestMutation !== "s5_downgrade_active" && !isStructureActive(world, fac, idx.controllersByRoom.get(fac.pos.roomName))) return;
     const recipe = C.COMMODITIES[it.args.resourceType];
     if (!recipe) return;
     if (recipe.level && recipe.level > 0 && (fac.level ?? 0) !== recipe.level) return;
@@ -2050,6 +2234,7 @@ function resolveStructureOrPowerIntent(
   } else if (it.kind === "process_power") {
     const ps = world.structures[it.actorId];
     if (!ps || ps.structureType !== "powerSpawn" || ps.ownerId !== it.factionId) return;
+    if (activeTestMutation !== "s5_downgrade_active" && !isStructureActive(world, ps, idx.controllersByRoom.get(ps.pos.roomName))) return;
     if ((ps.store.power ?? 0) >= 1 && (ps.store.energy ?? 0) >= C.POWER_SPAWN_ENERGY_RATIO) {
       removeStore(ps.store, "power", 1);
       removeStore(ps.store, "energy", C.POWER_SPAWN_ENERGY_RATIO);
@@ -2125,6 +2310,7 @@ function resolveStructureOrPowerIntent(
   } else if (it.kind === "launch_nuke") {
     const nuker = world.structures[it.actorId];
     if (!nuker || nuker.structureType !== "nuker" || nuker.ownerId !== it.factionId || (nuker.cooldown ?? 0) > 0) return;
+    if (activeTestMutation !== "s5_downgrade_active" && !isStructureActive(world, nuker, idx.controllersByRoom.get(nuker.pos.roomName))) return;
     if ((nuker.store.energy ?? 0) < C.NUKER_ENERGY_CAPACITY || (nuker.store.G ?? 0) < C.NUKER_GHODIUM_CAPACITY) return;
     removeStore(nuker.store, "energy", C.NUKER_ENERGY_CAPACITY);
     removeStore(nuker.store, "G", C.NUKER_GHODIUM_CAPACITY);

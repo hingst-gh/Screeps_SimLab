@@ -225,6 +225,17 @@ export class SpatialIndex {
     }
   }
 
+  addSite(cs: ConstructionSiteState): void {
+    const rn = cs.pos.roomName;
+    let rl = this.sitesByRoom.get(rn);
+    if (!rl) { rl = []; this.sitesByRoom.set(rn, rl); }
+    rl.push(cs);
+    const tk = tileKey(rn, cs.pos.x, cs.pos.y);
+    let tl = this.sitesByTile.get(tk);
+    if (!tl) { tl = []; this.sitesByTile.set(tk, tl); }
+    tl.push(cs);
+  }
+
   addCreep(c: CreepState): void {
     let rl = this.creepsByRoom.get(c.pos.roomName);
     if (!rl) { rl = []; this.creepsByRoom.set(c.pos.roomName, rl); }

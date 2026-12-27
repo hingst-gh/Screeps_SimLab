@@ -17,7 +17,9 @@ import {
   calcBodyCost,
   getRoomEnergyStats,
   isFriendly,
+  isStructureActive,
   sumStore,
+  validateConstructionSitePlacement,
   type WorldState,
   type IntentRecord,
   type CreepState,
@@ -484,7 +486,7 @@ export function createScreepsRealm(params: {
     constructor(pos: RoomPosition, room: any, effects: any[] = []) {
       this.pos = pos;
       this.room = room;
-      this.effects = effects.map((e) => ({ ...e }));
+      this.effects = effects.filter((e) => e.ticksRemaining > 0).map((e) => ({ ...e }));
     }
   }
 
@@ -508,19 +510,8 @@ export function createScreepsRealm(params: {
     isActive(): boolean {
       const world = getWorld();
       const s = world.structures[this.id];
-      if (!s || !s.ownerId) return true;
-      const ctrl = Object.values(world.structures).find(
-        (st) => st.pos.roomName === s.pos.roomName && st.structureType === "controller",
-      );
-      if (!ctrl || ctrl.ownerId !== s.ownerId) return false;
-      const limit = STRUCTURE_LIMIT_BY_RCL[s.structureType]?.[ctrl.level ?? 0];
-      if (limit === undefined) return true;
-      if (limit === 0) return false;
-      const sameType = Object.values(world.structures).filter(
-        (st) => st.pos.roomName === s.pos.roomName && st.structureType === s.structureType && st.ownerId === s.ownerId,
-      );
-      const idx = sameType.findIndex((st) => st.id === s.id);
-      return idx >= 0 && idx < limit;
+      if (!s) return false;
+      return isStructureActive(world, s);
     }
     notifyWhenAttacked(enabled: boolean): number {
       emit("notify_when_attacked", this.id, { enabled: Boolean(enabled) });
@@ -597,6 +588,7 @@ export function createScreepsRealm(params: {
     }
     spawnCreep(body: string[], name: string, opts: any = {}): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.spawning) return C.ERR_BUSY;
       if (!Array.isArray(body) || body.length === 0 || body.length > C.MAX_CREEP_SIZE) return C.ERR_INVALID_ARGS;
       if (!name || typeof name !== "string") return C.ERR_INVALID_ARGS;
@@ -625,6 +617,7 @@ export function createScreepsRealm(params: {
     }
     renewCreep(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (!target || !this.pos.isNearTo(target)) return C.ERR_NOT_IN_RANGE;
       if (this.spawning) return C.ERR_BUSY;
       emit("renew_creep", this.id, { targetId: target.id });
@@ -632,6 +625,7 @@ export function createScreepsRealm(params: {
     }
     recycleCreep(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (!target || !this.pos.isNearTo(target)) return C.ERR_NOT_IN_RANGE;
       emit("recycle_creep", this.id, { targetId: target.id });
       return C.OK;
@@ -749,6 +743,7 @@ export function createScreepsRealm(params: {
     get energyCapacity() { return C.LINK_CAPACITY; }
     transferEnergy(target: any, amount?: number): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
       if (!target || target.structureType !== "link") return C.ERR_INVALID_TARGET;
       const amt = amount ?? this.store.energy;
@@ -788,6 +783,7 @@ export function createScreepsRealm(params: {
     get energyCapacity() { return C.TOWER_CAPACITY; }
     attack(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (!target?.id) return C.ERR_INVALID_TARGET;
       if (this.store.energy < C.TOWER_ENERGY_COST) return C.ERR_NOT_ENOUGH_ENERGY;
       emit("tower_attack", this.id, { targetId: target.id });
@@ -795,6 +791,7 @@ export function createScreepsRealm(params: {
     }
     heal(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (!target?.id) return C.ERR_INVALID_TARGET;
       if (this.store.energy < C.TOWER_ENERGY_COST) return C.ERR_NOT_ENOUGH_ENERGY;
       emit("tower_heal", this.id, { targetId: target.id });
@@ -802,6 +799,7 @@ export function createScreepsRealm(params: {
     }
     repair(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (!target?.id) return C.ERR_INVALID_TARGET;
       if (this.store.energy < C.TOWER_ENERGY_COST) return C.ERR_NOT_ENOUGH_ENERGY;
       emit("tower_repair", this.id, { targetId: target.id });
@@ -812,6 +810,7 @@ export function createScreepsRealm(params: {
   class StructureObserver extends OwnedStructure {
     observeRoom(roomName: string): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (getRoomLinearDistance(this.pos.roomName, roomName) > C.OBSERVER_RANGE) {
         return C.ERR_NOT_IN_RANGE;
       }
@@ -841,6 +840,7 @@ export function createScreepsRealm(params: {
     }
     processPower(): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.store.energy < C.POWER_SPAWN_ENERGY_RATIO || (this.store.power ?? 0) < 1) {
         return C.ERR_NOT_ENOUGH_RESOURCES;
       }
@@ -874,6 +874,7 @@ export function createScreepsRealm(params: {
     get mineralAmount() { return this.mineralType ? this.store[this.mineralType] ?? 0 : 0; }
     runReaction(lab1: any, lab2: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
       if (!lab1?.mineralType || !lab2?.mineralType) return C.ERR_NOT_ENOUGH_RESOURCES;
       const prod = C.REACTIONS[lab1.mineralType]?.[lab2.mineralType];
@@ -884,6 +885,7 @@ export function createScreepsRealm(params: {
     }
     reverseReaction(lab1: any, lab2: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
       if (!this.mineralType) return C.ERR_NOT_ENOUGH_RESOURCES;
       if (this.pos.getRangeTo(lab1) > 2 || this.pos.getRangeTo(lab2) > 2) return C.ERR_NOT_IN_RANGE;
@@ -892,6 +894,7 @@ export function createScreepsRealm(params: {
     }
     boostCreep(creep: any, bodyPartsCount?: number): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (!creep?.id || !this.pos.isNearTo(creep)) return C.ERR_NOT_IN_RANGE;
       if (!this.mineralType) return C.ERR_NOT_ENOUGH_RESOURCES;
       emit("lab_boost", this.id, { creepId: creep.id, bodyPartsCount });
@@ -899,6 +902,7 @@ export function createScreepsRealm(params: {
     }
     unboostCreep(creep: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
       if (!creep?.id || !this.pos.isNearTo(creep)) return C.ERR_NOT_IN_RANGE;
       emit("lab_unboost", this.id, { creepId: creep.id });
@@ -916,6 +920,7 @@ export function createScreepsRealm(params: {
     }
     send(resourceType: string, amount: number, destination: string, description?: string): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
       if (amount <= 0) return C.ERR_INVALID_ARGS;
       if ((this.store[resourceType] ?? 0) < amount) return C.ERR_NOT_ENOUGH_RESOURCES;
@@ -940,6 +945,7 @@ export function createScreepsRealm(params: {
     }
     launchNuke(pos: RoomPosition): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
       if (this.store.energy < C.NUKER_ENERGY_CAPACITY || (this.store.G ?? 0) < C.NUKER_GHODIUM_CAPACITY) {
         return C.ERR_NOT_ENOUGH_RESOURCES;
@@ -964,6 +970,7 @@ export function createScreepsRealm(params: {
     }
     produce(resourceType: string): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
       const recipe = C.COMMODITIES[resourceType];
       if (!recipe) return C.ERR_INVALID_ARGS;
@@ -2010,10 +2017,13 @@ export function createScreepsRealm(params: {
         nm = structureType;
       }
       if (!st || !C.CONSTRUCTION_COST[st]) return C.ERR_INVALID_ARGS;
-      if (tx < 0 || tx >= 50 || ty < 0 || ty >= 50) return C.ERR_INVALID_ARGS;
-      if ((getRoomTerrainValue(world, this.name, tx, ty) & 1) !== 0 && st !== "extractor") {
-        return C.ERR_INVALID_TARGET;
+      let mySites = 0;
+      for (const id in world.constructionSites) {
+        if (world.constructionSites[id].ownerId === factionId) mySites++;
       }
+      if (mySites >= (C.MAX_CONSTRUCTION_SITES ?? 100)) return C.ERR_FULL;
+      const check = validateConstructionSitePlacement(world, this.name, tx, ty, st, factionId);
+      if (!check.ok) return check.code;
       emit("create_site", this.name, { x: tx, y: ty, structureType: st, name: nm });
       return C.OK;
     }
