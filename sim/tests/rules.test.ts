@@ -8,6 +8,7 @@ import { writeFileSync, mkdtempSync, rmSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  calcTotalReactionsTime,
   createFactionState,
   createWorldState,
   ensureRoom,
@@ -17,7 +18,7 @@ import { createScreepsRealm } from "../engine/apiFactory.ts";
 import { computeFactionVision, resolveTick, setTestMutation } from "../engine/tickResolver.ts";
 import { createPathFinder } from "../engine/pathfinder.ts";
 import { runFuzzSuite } from "../referee/fuzzer.ts";
-import { diffRoomStates, runRefereeTickForRoom } from "../referee/converter.ts";
+import { diffRoomStates, runRefereeMarketTick, runRefereeTickForRoom } from "../referee/converter.ts";
 import { SimDatabase } from "../db/database.ts";
 import { generateStandardRoom, loadRoomBlueprint } from "../maps/mapGenerator.ts";
 import { emitNpcIntents, INVADER_BODIES, spawnInvaderWave } from "../engine/npcAi.ts";
@@ -1763,6 +1764,375 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     }
+
+    // 7) Same-tick built road stepped on by a creep matches build.js:287-289 (no wearout on insert tick)
+    {
+      const build = () => {
+        const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+        w.factions["blue"] = createFactionState("blue", "blue");
+        ensureRoom(w, "W1N1");
+        w.constructionSites["cs_rd"] = {
+          id: "cs_rd", ownerId: "blue", pos: { x: 16, y: 15, roomName: "W1N1" },
+          structureType: "road", progress: 295, progressTotal: 300,
+        };
+        const builder = spawnCreepRecord(w, { name: "rb", ownerId: "blue", pos: { x: 17, y: 15, roomName: "W1N1" }, body: ["work", "carry", "move"] });
+        builder.store.energy = 10;
+        const walker = spawnCreepRecord(w, { name: "rw", ownerId: "blue", pos: { x: 15, y: 15, roomName: "W1N1" }, body: ["work", "work", "carry", "move"] });
+        return { w, builder, walker };
+      };
+      const fast = build();
+      const ref = build();
+      const intents = [
+        { factionId: "blue", kind: "build", actorId: fast.builder.id, args: { targetId: "cs_rd" }, seq: 0 },
+        { factionId: "blue", kind: "move", actorId: fast.walker.id, args: { direction: C.RIGHT }, seq: 1 },
+      ];
+      fast.w.intents.push(...intents);
+      const refObjs = await runRefereeTickForRoom(ref.w, "W1N1", intents);
+      resolveTick(fast.w);
+      const fastRoad = Object.values(fast.w.structures).find((s) => s.structureType === "road")!;
+      assert.ok(fastRoad);
+      assert.equal(fastRoad.ticksToDecay, 999);
+      assert.deepEqual(diffRoomStates(fast.w, refObjs, "W1N1", ref.w.time, undefined, intents), []);
+    }
+  });
+
+  it("Review 4 §2.1: diffRoomStates catches tombstone ticksToDecay +1 shift even when enableDecay is false", async () => {
+    const build = () => {
+      const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      w.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(w, "W1N1");
+      const cr = spawnCreepRecord(w, {
+        name: "die_now", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" },
+        body: ["work", "carry", "move"],
+      });
+      return { w, cr };
+    };
+    const fast = build();
+    const ref = build();
+    const intents = [{ factionId: "blue", kind: "suicide", actorId: fast.cr.id, args: {}, seq: 0 }];
+    fast.w.intents.push(...intents);
+    const refObjs = await runRefereeTickForRoom(ref.w, "W1N1", intents);
+    resolveTick(fast.w);
+    assert.deepEqual(diffRoomStates(fast.w, refObjs, "W1N1", ref.w.time, undefined, intents), []);
+
+    // Shift tombstone ticksToDecay by +1 and verify diffRoomStates flags it
+    const tb = Object.values(fast.w.tombstones)[0];
+    assert.ok(tb);
+    tb.ticksToDecay += 1;
+    const diffs = diffRoomStates(fast.w, refObjs, "W1N1", ref.w.time, undefined, intents);
+    assert.ok(diffs.some((d) => d.objectType === "tombstone" && d.field === "ticksToDecay"));
+  });
+
+  it("Step 6: labs boostCreep (reverse order, costs, depletion) & unboostCreep (return, cooldown)", async () => {
+    // 1) Non-TOUGH boostCreep runs back-to-front, costs 30 mineral + 20 energy, clears mineralType when empty
+    const buildBoost = (body: string[], mineralAmt: number, bodyPartsCount?: number) => {
+      const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+      w.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(w, "W1N1");
+      w.structures["ctrl1"] = {
+        id: "ctrl1", structureType: "controller", ownerId: "blue", level: 8,
+        pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+        progress: 0, ticksToDowngrade: 20000, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["lab1"] = {
+        id: "lab1", structureType: "lab", ownerId: "blue",
+        pos: { x: 20, y: 20, roomName: "W1N1" }, hits: 500, hitsMax: 500,
+        store: { energy: 100, XUH2O: mineralAmt },
+        storeCapacity: C.LAB_ENERGY_CAPACITY + C.LAB_MINERAL_CAPACITY,
+        mineralType: "XUH2O", cooldown: 0, effects: [], notifyWhenAttacked: true,
+      };
+      const cr = spawnCreepRecord(w, {
+        name: "b_cr", ownerId: "blue", pos: { x: 21, y: 20, roomName: "W1N1" }, body,
+      });
+      return { w, cr, bodyPartsCount };
+    };
+    const f1 = buildBoost(["attack", "move", "attack"], 60, 1);
+    const r1 = buildBoost(["attack", "move", "attack"], 60, 1);
+    const i1 = [{ factionId: "blue", kind: "lab_boost", actorId: "lab1", args: { creepId: f1.cr.id, bodyPartsCount: 1 }, seq: 0 }];
+    f1.w.intents.push(...i1);
+    const ref1 = await runRefereeTickForRoom(r1.w, "W1N1", i1);
+    resolveTick(f1.w);
+    // Reversed because first nonBoosted part is ATTACK, not TOUGH
+    assert.equal(f1.cr.body[0].boost, undefined);
+    assert.equal(f1.cr.body[2].boost, "XUH2O");
+    assert.equal(f1.w.structures["lab1"].store.XUH2O, 30);
+    assert.equal(f1.w.structures["lab1"].store.energy, 80);
+    assert.deepEqual(diffRoomStates(f1.w, ref1, "W1N1", r1.w.time, undefined, i1), []);
+
+    // Depletion clears mineralType
+    const f2 = buildBoost(["attack"], 30);
+    const r2 = buildBoost(["attack"], 30);
+    const i2 = [{ factionId: "blue", kind: "lab_boost", actorId: "lab1", args: { creepId: f2.cr.id }, seq: 0 }];
+    f2.w.intents.push(...i2);
+    const ref2 = await runRefereeTickForRoom(r2.w, "W1N1", i2);
+    resolveTick(f2.w);
+    assert.equal(f2.w.structures["lab1"].store.XUH2O ?? 0, 0);
+    assert.equal(f2.w.structures["lab1"].mineralType, null);
+    assert.deepEqual(diffRoomStates(f2.w, ref2, "W1N1", r2.w.time, undefined, i2), []);
+
+    // 2) unboostCreep drops 15 mineral/part, 0 energy, sets cooldown from calcTotalReactionsTime
+    const buildUnboost = () => {
+      const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+      w.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(w, "W1N1");
+      w.structures["ctrl1"] = {
+        id: "ctrl1", structureType: "controller", ownerId: "blue", level: 8,
+        pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+        progress: 0, ticksToDowngrade: 20000, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["lab1"] = {
+        id: "lab1", structureType: "lab", ownerId: "blue",
+        pos: { x: 20, y: 20, roomName: "W1N1" }, hits: 500, hitsMax: 500,
+        store: { energy: 0 }, storeCapacity: C.LAB_ENERGY_CAPACITY + C.LAB_MINERAL_CAPACITY,
+        mineralType: null, cooldown: 0, effects: [], notifyWhenAttacked: true,
+      };
+      const cr = spawnCreepRecord(w, {
+        name: "u_cr", ownerId: "blue", pos: { x: 21, y: 20, roomName: "W1N1" },
+        body: ["attack", "attack", "move"], boosts: { attack: "XUH2O" },
+      });
+      return { w, cr };
+    };
+    const fu = buildUnboost();
+    const ru = buildUnboost();
+    const iu = [{ factionId: "blue", kind: "lab_unboost", actorId: "lab1", args: { creepId: fu.cr.id }, seq: 0 }];
+    fu.w.intents.push(...iu);
+    const refU = await runRefereeTickForRoom(ru.w, "W1N1", iu);
+    resolveTick(fu.w);
+    assert.equal(fu.cr.body.some((p) => Boolean(p.boost)), false);
+    const droppedMin = Object.values(fu.w.resources).find((r) => r.resourceType === "XUH2O");
+    assert.equal(droppedMin?.amount, 29); // 30 dropped in Stage 1, -ceil(30/1000)=1 decay in Stage 3
+    // Stage 3 decrements cooldown by 1 after unboost sets it in Stage 1
+    const expectedCd = (2 * calcTotalReactionsTime("XUH2O") * C.LAB_UNBOOST_MINERAL) / C.LAB_REACTION_AMOUNT - 1;
+    assert.equal(fu.w.structures["lab1"].cooldown, expectedCd);
+    assert.deepEqual(diffRoomStates(fu.w, refU, "W1N1", ru.w.time, undefined, iu), []);
+  });
+
+  it("Step 6: links transferEnergy (3% ceil loss, distance cooldown) and terminal send (deferred market tick, cost, cap)", async () => {
+    // 1) Link transfer
+    const buildLink = () => {
+      const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      w.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(w, "W1N1");
+      w.structures["ctrl1"] = {
+        id: "ctrl1", structureType: "controller", ownerId: "blue", level: 8,
+        pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+        progress: 0, ticksToDowngrade: 20000, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["la"] = {
+        id: "la", structureType: "link", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" },
+        hits: 1000, hitsMax: 1000, store: { energy: 500 }, storeCapacity: C.LINK_CAPACITY, cooldown: 0, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["lb"] = {
+        id: "lb", structureType: "link", ownerId: "blue", pos: { x: 30, y: 20, roomName: "W1N1" },
+        hits: 1000, hitsMax: 1000, store: { energy: 600 }, storeCapacity: C.LINK_CAPACITY, cooldown: 0, effects: [], notifyWhenAttacked: true,
+      };
+      return w;
+    };
+    const fl = buildLink();
+    const rl = buildLink();
+    const il = [{ factionId: "blue", kind: "link_transfer", actorId: "la", args: { targetId: "lb", amount: 500 }, seq: 0 }];
+    fl.intents.push(...il);
+    const refL = await runRefereeTickForRoom(rl, "W1N1", il);
+    resolveTick(fl);
+    // Clamped to 200 free space; loss = ceil(200 * 0.03) = 6; dst = 600 + 194 = 794; cooldown = 10 - 1 = 9
+    assert.equal(fl.structures["la"].store.energy, 300);
+    assert.equal(fl.structures["lb"].store.energy, 794);
+    assert.equal(fl.structures["la"].cooldown, 9);
+    assert.deepEqual(diffRoomStates(fl, refL, "W1N1", rl.time, undefined, il), []);
+
+    // 2) Terminal send (distance 1, destination near capacity clamp, PWR_OPERATE_TERMINAL)
+    const buildTerm = () => {
+      const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: false, skipNpcMarket: true });
+      w.factions["blue"] = createFactionState("blue", "blue");
+      ensureRoom(w, "W1N1");
+      ensureRoom(w, "W0N1");
+      w.structures["ctrl1"] = {
+        id: "ctrl1", structureType: "controller", ownerId: "blue", level: 8,
+        pos: { x: 10, y: 10, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+        progress: 0, ticksToDowngrade: 20000, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["ctrl2"] = {
+        id: "ctrl2", structureType: "controller", ownerId: "blue", level: 8,
+        pos: { x: 10, y: 10, roomName: "W0N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+        progress: 0, ticksToDowngrade: 20000, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["t1"] = {
+        id: "t1", structureType: "terminal", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" },
+        hits: 3000, hitsMax: 3000, store: { energy: 10000, H: 1000 }, storeCapacity: C.TERMINAL_CAPACITY,
+        cooldown: 0, effects: [{ effect: C.PWR_OPERATE_TERMINAL, level: 1, ticksRemaining: 5 }], notifyWhenAttacked: true,
+      };
+      w.structures["t2"] = {
+        id: "t2", structureType: "terminal", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W0N1" },
+        hits: 3000, hitsMax: 3000, store: { energy: C.TERMINAL_CAPACITY - 400 }, storeCapacity: C.TERMINAL_CAPACITY,
+        cooldown: 0, effects: [], notifyWhenAttacked: true,
+      };
+      return w;
+    };
+    const ft = buildTerm();
+    const rt = buildTerm();
+    const it = [{ factionId: "blue", kind: "terminal_send", actorId: "t1", args: { resourceType: "H", amount: 1000, destination: "W0N1" }, seq: 0 }];
+    ft.intents.push(...it);
+    const rW1 = await runRefereeTickForRoom(rt, "W1N1", it);
+    const rW0 = await runRefereeTickForRoom(rt, "W0N1", it);
+    assert.equal(runRefereeMarketTick([rW1, rW0], rt.time, ["W1N1", "W0N1"]), true);
+    resolveTick(ft);
+    const expectedFee = Math.ceil(Math.ceil(400 * (1 - Math.exp(-1 / 30))) * C.POWER_INFO[C.PWR_OPERATE_TERMINAL].effect[0]);
+    assert.equal(ft.structures["t1"].store.H, 600);
+    assert.equal(ft.structures["t2"].store.H, 400);
+    assert.equal(ft.structures["t1"].store.energy, 10000 - expectedFee);
+    assert.equal(ft.structures["t1"].cooldown, Math.round(C.TERMINAL_COOLDOWN * C.POWER_INFO[C.PWR_OPERATE_TERMINAL].effect[0]) - 1);
+    assert.deepEqual(diffRoomStates(ft, rW1, "W1N1", rt.time, undefined, it), []);
+    assert.deepEqual(diffRoomStates(ft, rW0, "W0N1", rt.time, undefined, it), []);
+  });
+
+  it("Step 6: PowerCreep enableRoom and all 6 siege powers match @screeps/engine", async () => {
+    const build = (isPowerEnabled: boolean) => {
+      const w = createWorldState(1, { enableInvaders: false, enableKeepers: false, enableDecay: true });
+      w.factions["blue"] = createFactionState("blue", "blue");
+      w.factions["red"] = createFactionState("red", "red");
+      ensureRoom(w, "W1N1");
+      w.structures["ctrl1"] = {
+        id: "ctrl1", structureType: "controller", ownerId: "blue", level: 8, isPowerEnabled,
+        pos: { x: 19, y: 20, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+        progress: 0, ticksToDowngrade: 20000, effects: [], notifyWhenAttacked: true,
+      };
+      w.powerCreeps["pc1"] = {
+        id: "pc1", name: "Op", ownerId: "blue", className: "operator", level: 25,
+        pos: { x: 20, y: 20, roomName: "W1N1" }, hits: 5000, hitsMax: 5000,
+        store: { ops: 300 }, storeCapacity: 500, ticksToLive: 1000,
+        spawnCooldownTime: 0, notifyWhenAttacked: true,
+        powers: {
+          [C.PWR_OPERATE_TOWER]: { level: 2, cooldown: 0 },
+          [C.PWR_DISRUPT_TOWER]: { level: 2, cooldown: 0 },
+          [C.PWR_FORTIFY]: { level: 2, cooldown: 0 },
+          [C.PWR_SHIELD]: { level: 2, cooldown: 0 },
+          [C.PWR_OPERATE_SPAWN]: { level: 1, cooldown: 0 },
+          [C.PWR_DISRUPT_SPAWN]: { level: 2, cooldown: 0 },
+        },
+        effects: [],
+      };
+      w.structures["tw1"] = {
+        id: "tw1", structureType: "tower", ownerId: "blue", pos: { x: 21, y: 19, roomName: "W1N1" },
+        hits: 3000, hitsMax: 3000, store: { energy: 1000 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["sp1"] = {
+        id: "sp1", structureType: "spawn", ownerId: "blue", name: "Spawn1", pos: { x: 20, y: 19, roomName: "W1N1" },
+        hits: 5000, hitsMax: 5000, store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["wall1"] = {
+        id: "wall1", structureType: "constructedWall", pos: { x: 21, y: 21, roomName: "W1N1" },
+        hits: 5000, hitsMax: C.WALL_HITS_MAX, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      };
+      w.constructionSites["cs_pc"] = {
+        id: "cs_pc", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" },
+        structureType: "road", progress: 0, progressTotal: 300,
+      };
+      spawnCreepRecord(w, {
+        name: "dis_foe", ownerId: "red", pos: { x: 22, y: 21, roomName: "W1N1" },
+        body: ["work", "work", "move"],
+      });
+      return w;
+    };
+
+    // enableRoom fails to allow usePower while disabled, then enables
+    {
+      const f = build(false);
+      const r = build(false);
+      const i = [{ factionId: "blue", kind: "pc_use_power", actorId: "pc1", args: { power: C.PWR_SHIELD }, seq: 0 }];
+      f.intents.push(...i);
+      const ref = await runRefereeTickForRoom(r, "W1N1", i);
+      resolveTick(f);
+      assert.equal(Object.values(f.structures).filter((s) => s.structureType === "rampart").length, 0);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, i), []);
+
+      const iEn = [{ factionId: "blue", kind: "pc_enable_room", actorId: "pc1", args: { targetId: "ctrl1" }, seq: 1 }];
+      const f2 = build(false);
+      const r2 = build(false);
+      f2.intents.push(...iEn);
+      const ref2 = await runRefereeTickForRoom(r2, "W1N1", iEn);
+      resolveTick(f2);
+      assert.equal(f2.structures["ctrl1"].isPowerEnabled, true);
+      assert.deepEqual(diffRoomStates(f2, ref2, "W1N1", r2.time, undefined, iEn), []);
+    }
+
+    // PWR_SHIELD removes site on tile, creates hitsMax: 0 rampart with exact level 2 hits
+    {
+      const f = build(true);
+      const r = build(true);
+      const i = [{ factionId: "blue", kind: "pc_use_power", actorId: "pc1", args: { power: C.PWR_SHIELD }, seq: 0 }];
+      f.intents.push(...i);
+      const ref = await runRefereeTickForRoom(r, "W1N1", i);
+      resolveTick(f);
+      const sh = Object.values(f.structures).find((s) => s.structureType === "rampart")!;
+      assert.ok(sh);
+      assert.equal(sh.hitsMax, 0);
+      assert.equal(sh.hits, C.POWER_INFO[C.PWR_SHIELD].effect[1]);
+      assert.equal(f.constructionSites["cs_pc"], undefined);
+      assert.equal(f.powerCreeps["pc1"].store.ops, 300 - (C.POWER_INFO[C.PWR_SHIELD].ops ?? 0));
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, i), []);
+    }
+
+    // PWR_FORTIFY blocks dismantle damage and yields 0 energy gain
+    {
+      const f = build(true);
+      const r = build(true);
+      const foe = Object.values(f.creeps)[0];
+      const i = [
+        { factionId: "blue", kind: "pc_use_power", actorId: "pc1", args: { power: C.PWR_FORTIFY, targetId: "wall1" }, seq: 0 },
+        { factionId: "red", kind: "dismantle", actorId: foe.id, args: { targetId: "wall1" }, seq: 1 },
+      ];
+      f.intents.push(...i);
+      const ref = await runRefereeTickForRoom(r, "W1N1", i);
+      resolveTick(f);
+      assert.equal(f.structures["wall1"].hits, 5000);
+      assert.equal(foe.store.energy ?? 0, 0);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, i), []);
+    }
+
+    // PWR_OPERATE_TOWER & PWR_DISRUPT_TOWER modify tower damage
+    for (const power of [C.PWR_OPERATE_TOWER, C.PWR_DISRUPT_TOWER] as const) {
+      const f = build(true);
+      const r = build(true);
+      const foe = Object.values(f.creeps)[0];
+      const i = [
+        { factionId: "blue", kind: "pc_use_power", actorId: "pc1", args: { power, targetId: "tw1" }, seq: 0 },
+        { factionId: "blue", kind: "tower_attack", actorId: "tw1", args: { targetId: foe.id }, seq: 1 },
+      ];
+      f.intents.push(...i);
+      const ref = await runRefereeTickForRoom(r, "W1N1", i);
+      resolveTick(f);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, i), []);
+    }
+
+    // PWR_OPERATE_SPAWN uses Math.ceil (level 1 * 3-part body = 9 * 0.9 = 8.1 -> 9, not 8)
+    {
+      const f = build(true);
+      const r = build(true);
+      f.structures["sp1"].effects = [{ effect: C.PWR_OPERATE_SPAWN, level: 1, ticksRemaining: 10 }];
+      r.structures["sp1"].effects = [{ effect: C.PWR_OPERATE_SPAWN, level: 1, ticksRemaining: 10 }];
+      const i = [{ factionId: "blue", kind: "spawn_creep", actorId: "sp1", args: { name: "op_c", body: ["move", "carry", "work"] }, seq: 0 }];
+      f.intents.push(...i);
+      const ref = await runRefereeTickForRoom(r, "W1N1", i);
+      resolveTick(f);
+      assert.equal(f.structures["sp1"].spawning?.needTime, 9);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, i), []);
+    }
+
+    // PWR_DISRUPT_SPAWN pauses spawning.remainingTime
+    {
+      const f = build(true);
+      const r = build(true);
+      f.structures["sp1"].spawning = { name: "d_c", needTime: 9, remainingTime: 5, body: ["move", "carry", "work"], ownerId: "blue", cost: 200 };
+      r.structures["sp1"].spawning = { name: "d_c", needTime: 9, remainingTime: 5, body: ["move", "carry", "work"], ownerId: "blue", cost: 200 };
+      spawnCreepRecord(f, { name: "d_c", ownerId: "blue", pos: { x: 20, y: 19, roomName: "W1N1" }, body: ["move", "carry", "work"], spawning: true });
+      spawnCreepRecord(r, { name: "d_c", ownerId: "blue", pos: { x: 20, y: 19, roomName: "W1N1" }, body: ["move", "carry", "work"], spawning: true });
+      const i = [{ factionId: "blue", kind: "pc_use_power", actorId: "pc1", args: { power: C.PWR_DISRUPT_SPAWN, targetId: "sp1" }, seq: 0 }];
+      f.intents.push(...i);
+      const ref = await runRefereeTickForRoom(r, "W1N1", i);
+      resolveTick(f);
+      assert.equal(f.structures["sp1"].spawning?.remainingTime, 5);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, i), []);
+    }
   });
 });
 
@@ -1792,11 +2162,26 @@ describe("fuzzer self-test (mutation detection)", () => {
     "l4_leveldown_downgrade",
     "l4_safemode_threshold",
     "s7_tombstone_expire",
+    "lab_boost_order",
+    "lab_boost_cost",
+    "lab_unboost_return",
+    "lab_unboost_cooldown",
+    "link_loss_zero",
+    "link_cooldown_fixed",
+    "terminal_cost_wrong",
+    "terminal_cooldown_short",
+    "pc_ignore_power_enabled",
+    "pc_no_ops_cost",
+    "pc_tower_power_noop",
+    "pc_fortify_allows_damage",
+    "pc_shield_hits",
+    "pc_operate_spawn_round",
+    "pc_disrupt_spawn_noop",
   ] as const) {
     it(`detects mutation: ${mut}`, async () => {
       setTestMutation(mut);
       try {
-        const res = await runFuzzSuite({ cases: 400, seed: 1, quiet: true });
+        const res = await runFuzzSuite({ cases: 600, seed: 1, quiet: true });
         assert.equal(res.passed, false, `Expected fuzzer to catch mutation "${mut}"`);
         assert.ok(res.failure && res.failure.diffs.length > 0);
       } finally {

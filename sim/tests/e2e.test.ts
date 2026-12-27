@@ -308,23 +308,25 @@ describe("end-to-end Sim Lab", () => {
           const dbPath = join(dir, "test.sqlite");
           writeFileSync(scenPath, JSON.stringify(spec), "utf8");
           const script = `
-            import wt from "node:worker_threads";
+            import cp from "node:child_process";
             import { syncBuiltinESMExports } from "node:module";
             import { EventEmitter } from "node:events";
             import { setTestMutation } from ${JSON.stringify(resolve("sim/engine/tickResolver.ts"))};
             import { runMatch } from ${JSON.stringify(resolve("sim/runner/matchRunner.ts"))};
             setTestMutation("tombstone_decay_plus1");
-            class InProcWorker extends EventEmitter {
-              postMessage(msg) {
+            class InProcChild extends EventEmitter {
+              constructor() { super(); this.connected = true; }
+              send(msg) {
                 if (msg.type === "run") {
                   runMatch(msg.spec, { workerId: 1, runIndex: msg.runIndex, totalRuns: msg.totalRuns, snapshotEvery: msg.snapshotEvery, snapshotsDir: msg.snapshotsDir })
                     .then((result) => this.emit("message", { type: "done", workerId: 1, jobId: msg.jobId, result }))
                     .catch((err) => this.emit("message", { type: "error", workerId: 1, jobId: msg.jobId, error: String(err) }));
                 }
+                return true;
               }
-              terminate() { return Promise.resolve(0); }
+              kill() { this.connected = false; return true; }
             }
-            wt.Worker = InProcWorker;
+            cp.fork = () => new InProcChild();
             syncBuiltinESMExports();
             process.argv = [process.argv[0], ${JSON.stringify(resolve("sim/cli.ts"))}, "run", ${JSON.stringify(scenPath)}, "--workers", "1", "--shadow", "10", "--fail-on-diff", "--db", ${JSON.stringify(dbPath)}, "--json"];
             await import(${JSON.stringify(resolve("sim/cli.ts"))});

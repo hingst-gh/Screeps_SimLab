@@ -336,6 +336,7 @@ export interface WorldConfig {
   enableKeepers: boolean;
   enableDecay: boolean;
   nukeLandTime?: number;
+  skipNpcMarket?: boolean;
 }
 
 export interface WorldState {
@@ -450,6 +451,7 @@ export function createWorldState(
       enableKeepers: configOverrides.enableKeepers ?? true,
       enableDecay: configOverrides.enableDecay ?? true,
       nukeLandTime: configOverrides.nukeLandTime,
+      skipNpcMarket: configOverrides.skipNpcMarket,
     },
     factions: {},
     rooms: {},
@@ -474,7 +476,7 @@ export function createWorldState(
   // Always ensure standard NPC factions exist
   world.factions["Invader"] = createFactionState("Invader", "Invader", { isNpc: true });
   world.factions["Source Keeper"] = createFactionState("Source Keeper", "Source Keeper", { isNpc: true });
-  seedNpcMarketOrders(world);
+  if (!world.config.skipNpcMarket) seedNpcMarketOrders(world);
   return world;
 }
 
@@ -910,4 +912,32 @@ export function spawnCreepRecord(
   };
   world.creeps[id] = creep;
   return creep;
+}
+
+// Match @screeps/engine src/utils.js:690-694 (used by labs/unboost-creep.js:47)
+let reactionReagentsMap: Record<string, [string, string]> | null = null;
+const totalReactionTimeCache = new Map<string, number>();
+
+export function calcTotalReactionsTime(mineral: string): number {
+  const hit = totalReactionTimeCache.get(mineral);
+  if (hit !== undefined) return hit;
+  if (!reactionReagentsMap) {
+    reactionReagentsMap = {};
+    for (const r1 of Object.keys(C.REACTIONS)) {
+      const row = C.REACTIONS[r1];
+      for (const r2 of Object.keys(row)) {
+        reactionReagentsMap[row[r2]] = [r1, r2];
+      }
+    }
+  }
+  const calc = (m: string): number => {
+    const rt = C.REACTION_TIME[m];
+    if (!rt) return 0;
+    const pair = reactionReagentsMap![m];
+    if (!pair) return rt;
+    return rt + calc(pair[0]) + calc(pair[1]);
+  };
+  const val = calc(mineral);
+  totalReactionTimeCache.set(mineral, val);
+  return val;
 }

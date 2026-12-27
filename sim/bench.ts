@@ -3,7 +3,7 @@
 
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { Worker } from "node:worker_threads";
+import { spawn } from "node:child_process";
 import { createFactionState, createWorldState, ensureRoom, spawnCreepRecord } from "./engine/worldState.ts";
 import { resolveTick } from "./engine/tickResolver.ts";
 import { runRefereeTickForRoom, applyRefereeObjectsToWorld } from "./referee/converter.ts";
@@ -96,31 +96,45 @@ async function benchReferenceRulesOnly(ticks: number): Promise<number> {
 
 async function benchBot4Workers(botPath: string, ticksEach: number): Promise<{ totalTps: number; perWorldTps: number }> {
   const workerCode = `
-    import { parentPort, workerData } from "node:worker_threads";
     import { runMatch } from "./sim/runner/matchRunner.ts";
     import { buildSuite } from "./sim/scenarios/suites.ts";
     const spec = buildSuite("economy", {
-      botPath: workerData.botPath,
+      botPath: process.env.SIM_BENCH_BOT,
       limit: 1,
-      maxTicks: workerData.ticks,
-      seed: 700 + workerData.idx,
+      maxTicks: Number(process.env.SIM_BENCH_TICKS),
+      seed: 700 + Number(process.env.SIM_BENCH_IDX),
       mode: "fast",
     })[0];
     const res = await runMatch(spec);
-    parentPort.postMessage({ ticksRun: res.ticksRun, durationMs: res.durationMs });
+    process.send?.({ ticksRun: res.ticksRun, durationMs: res.durationMs });
   `;
   const t0 = performance.now();
   const out = await Promise.all(
     [0, 1, 2, 3].map(
       (idx) =>
         new Promise<{ ticksRun: number; durationMs: number }>((res, rej) => {
-          const w = new Worker(workerCode, {
-            eval: true,
-            execArgv: ["--no-warnings"],
-            workerData: { botPath, ticks: ticksEach, idx },
+          const child = spawn(
+            process.execPath,
+            ["--no-warnings", "--input-type=module", "-e", workerCode],
+            {
+              stdio: ["ignore", "inherit", "inherit", "ipc"],
+              env: {
+                ...process.env,
+                SIM_BENCH_IDX: String(idx),
+                SIM_BENCH_BOT: botPath,
+                SIM_BENCH_TICKS: String(ticksEach),
+              },
+            },
+          );
+          let resolved = false;
+          child.on("message", (m: any) => {
+            resolved = true;
+            res(m);
           });
-          w.on("message", (m) => res(m));
-          w.on("error", rej);
+          child.on("error", rej);
+          child.on("exit", (code) => {
+            if (!resolved && code !== 0) rej(new Error(`bench child exited ${code}`));
+          });
         }),
     ),
   );

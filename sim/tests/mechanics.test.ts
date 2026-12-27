@@ -137,7 +137,7 @@ describe("mechanics", () => {
   it("supports labs, factory, link 3% loss, terminal/market, nuker, PowerCreep, Source Keepers, and PowerBank hit-back", () => {
     const { world, blueRealm, getCtx } = setupBase();
     world.structures["ctrl1"] = {
-      id: "ctrl1", structureType: "controller", ownerId: "blue",
+      id: "ctrl1", structureType: "controller", ownerId: "blue", isPowerEnabled: true,
       pos: { x: 5, y: 5, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, level: 8,
     };
     world.structures["sp1"] = {

@@ -10,7 +10,7 @@ export interface ExcludedRule {
 
 export const EXCLUDED_RULES: readonly ExcludedRule[] = [
   { id: "S6", phase: "Should", reason: "source/mineral regen edge cases deferred to Phase 2" },
-  { id: "S8", phase: "Later", reason: "market, factory, links, labs, observer, power spawn full parity deferred" },
+  { id: "S8", phase: "Later", reason: "market, factory, observer, power spawn full parity deferred" },
   { id: "L1", phase: "Should", reason: "spawn energyStructures ordering & renew/recycle boost removal deferred" },
   { id: "L2", phase: "Should", reason: "claimer 600t TTL & non-renewable check deferred to Phase 2" },
   { id: "N5", phase: "Later", reason: "Strongholds levels 1-5 deferred to Phase 2+" },

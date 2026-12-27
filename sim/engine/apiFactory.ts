@@ -748,12 +748,17 @@ export function createScreepsRealm(params: {
     get energy() { return this.store.energy; }
     get energyCapacity() { return C.LINK_CAPACITY; }
     transferEnergy(target: any, amount?: number): number {
-      if (!this.my) return C.ERR_NOT_OWNER;
-      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
+      if (amount !== undefined && amount < 0) return C.ERR_INVALID_ARGS;
+      if (!target?.id || target === this || target.structureType !== "link") return C.ERR_INVALID_TARGET;
+      if (!this.my || !target.my) return C.ERR_NOT_OWNER;
       if (this.cooldown > 0) return C.ERR_TIRED;
-      if (!target || target.structureType !== "link") return C.ERR_INVALID_TARGET;
-      const amt = amount ?? this.store.energy;
-      if (amt <= 0 || this.store.energy < amt) return C.ERR_NOT_ENOUGH_ENERGY;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
+      if (!this.store.energy) return C.ERR_NOT_ENOUGH_ENERGY;
+      const targetFree = Math.max(0, C.LINK_CAPACITY - (target.store?.energy ?? 0));
+      const amt = amount !== undefined && amount !== 0 ? amount : Math.min(this.store.energy, targetFree);
+      if (this.store.energy < amt) return C.ERR_NOT_ENOUGH_ENERGY;
+      if ((target.store?.energy ?? 0) + amt > C.LINK_CAPACITY) return C.ERR_FULL;
+      if (target.pos.roomName !== this.pos.roomName) return C.ERR_NOT_IN_RANGE;
       emit("link_transfer", this.id, { targetId: target.id, amount: amt });
       return C.OK;
     }
@@ -901,16 +906,26 @@ export function createScreepsRealm(params: {
     boostCreep(creep: any, bodyPartsCount?: number): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
-      if (!creep?.id || !this.pos.isNearTo(creep)) return C.ERR_NOT_IN_RANGE;
-      if (!this.mineralType) return C.ERR_NOT_ENOUGH_RESOURCES;
-      emit("lab_boost", this.id, { creepId: creep.id, bodyPartsCount });
+      if (!creep?.id || !Array.isArray(creep.body) || creep.spawning) return C.ERR_INVALID_TARGET;
+      if (!this.pos.isNearTo(creep)) return C.ERR_NOT_IN_RANGE;
+      if (this.store.energy < C.LAB_BOOST_ENERGY || this.mineralAmount < C.LAB_BOOST_MINERAL) {
+        return C.ERR_NOT_ENOUGH_RESOURCES;
+      }
+      const reqParts = bodyPartsCount || 0;
+      const nonBoosted = this.mineralType
+        ? creep.body.filter((p: any) => !p.boost && C.BOOSTS[p.type]?.[this.mineralType!]).length
+        : 0;
+      if (!nonBoosted || (reqParts && reqParts > nonBoosted)) return C.ERR_NOT_FOUND;
+      emit("lab_boost", this.id, { creepId: creep.id, bodyPartsCount: reqParts });
       return C.OK;
     }
     unboostCreep(creep: any): number {
-      if (!this.my) return C.ERR_NOT_OWNER;
+      if (!creep?.id || !Array.isArray(creep.body)) return C.ERR_INVALID_TARGET;
+      if (!this.my || !creep.my) return C.ERR_NOT_OWNER;
       if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
-      if (!creep?.id || !this.pos.isNearTo(creep)) return C.ERR_NOT_IN_RANGE;
+      if (!creep.body.some((p: any) => Boolean(p.boost))) return C.ERR_NOT_FOUND;
+      if (!this.pos.isNearTo(creep)) return C.ERR_NOT_IN_RANGE;
       emit("lab_unboost", this.id, { creepId: creep.id });
       return C.OK;
     }
@@ -927,12 +942,14 @@ export function createScreepsRealm(params: {
     send(resourceType: string, amount: number, destination: string, description?: string): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
+      if (!/^(W|E)\d+(N|S)\d+$/.test(destination)) return C.ERR_INVALID_ARGS;
+      if (!C.RESOURCES_ALL.includes(resourceType)) return C.ERR_INVALID_ARGS;
+      if (!amount || amount <= 0 || (this.store[resourceType] ?? 0) < amount) return C.ERR_NOT_ENOUGH_RESOURCES;
       if (this.cooldown > 0) return C.ERR_TIRED;
-      if (amount <= 0) return C.ERR_INVALID_ARGS;
-      if ((this.store[resourceType] ?? 0) < amount) return C.ERR_NOT_ENOUGH_RESOURCES;
       const fee = calcTransactionCost(amount, this.pos.roomName, destination);
       const neededEnergy = resourceType === "energy" ? amount + fee : fee;
-      if (this.store.energy < neededEnergy) return C.ERR_NOT_ENOUGH_ENERGY;
+      if (this.store.energy < neededEnergy) return C.ERR_NOT_ENOUGH_RESOURCES;
+      if (description && (typeof description !== "string" || description.length > 100)) return C.ERR_INVALID_ARGS;
       emit("terminal_send", this.id, { resourceType, amount, destination, description });
       return C.OK;
     }
@@ -1646,25 +1663,34 @@ export function createScreepsRealm(params: {
 
     enableRoom(controller: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.room) return C.ERR_BUSY;
       if (!controller?.id || controller.structureType !== "controller") return C.ERR_INVALID_TARGET;
       if (!this.pos.isNearTo(controller)) return C.ERR_NOT_IN_RANGE;
+      if (controller.safeMode && !controller.my) return C.ERR_INVALID_TARGET;
       emit("pc_enable_room", this.id, { targetId: controller.id });
       return C.OK;
     }
 
     usePower(power: number, target?: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (!this.room) return C.ERR_BUSY;
+      if (this.room.controller) {
+        if (!this.room.controller.isPowerEnabled) return C.ERR_INVALID_ARGS;
+        if (!this.room.controller.my && this.room.controller.safeMode) return C.ERR_INVALID_ARGS;
+      }
       const pState = this.powers[power];
-      if (!pState) return C.ERR_NO_BODYPART;
-      if (pState.cooldown > 0) return C.ERR_TIRED;
       const info = C.POWER_INFO[power];
-      if (!info) return C.ERR_INVALID_ARGS;
+      if (!pState || !pState.level || !info) return C.ERR_NO_BODYPART;
+      if (pState.cooldown > 0) return C.ERR_TIRED;
       if (info.ops) {
-        const opsNeed = Array.isArray(info.ops) ? info.ops[pState.level - 1] ?? info.ops[0] : info.ops;
+        const opsNeed = Array.isArray(info.ops) ? info.ops[pState.level - 1] ?? 0 : info.ops;
         if ((this.store.ops ?? 0) < opsNeed) return C.ERR_NOT_ENOUGH_RESOURCES;
       }
-      if (info.range !== undefined && target) {
+      if (info.range) {
+        if (!target) return C.ERR_INVALID_TARGET;
         if (!this.pos.inRangeTo(target, info.range)) return C.ERR_NOT_IN_RANGE;
+        const curEff = target.effects?.find((e: any) => e.effect === power);
+        if (curEff && curEff.level > pState.level && curEff.ticksRemaining > 0) return C.ERR_FULL;
       }
       emit("pc_use_power", this.id, { power, targetId: target?.id });
       return C.OK;

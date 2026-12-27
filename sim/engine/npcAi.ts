@@ -567,6 +567,18 @@ export function tickStructuresDecayAndTimers(
       continue;
     }
 
+    if (st === "terminal") {
+      // Match @screeps/engine processor/intents/terminal/tick.js:8-13
+      const ctrl = idx.controllersByRoom.get(s.pos.roomName);
+      if (ctrl) {
+        s.storeCapacity =
+          (ctrl.level ?? 0) > 0 && ctrl.ownerId === s.ownerId && C.CONTROLLER_STRUCTURES.terminal[ctrl.level ?? 0]
+            ? C.TERMINAL_CAPACITY
+            : 0;
+      }
+      continue;
+    }
+
     if (!decayEnabled) continue;
 
     if (st === "road") {
@@ -680,66 +692,6 @@ export function tickTombstonesAndRuins(
       delete ruins[id];
     } else {
       ru.ticksToDecay -= 1;
-    }
-  }
-}
-
-export function tickEnvironmentAndNpcs(world: WorldState, skipResourceDecayIds?: Set<string>): void {
-  const idx = new SpatialIndex();
-  idx.rebuild(world);
-  tickKeeperLairs(world);
-  tickInvaderTriggersAndCores(world);
-  tickSourcesMineralsDeposits(world, idx);
-  tickStructuresDecayAndTimers(world, idx);
-  tickEnergyDecay(world, idx, skipResourceDecayIds);
-  tickTombstonesAndRuins(world, idx);
-
-  // Creep & PowerCreep TTL & effects (fallback path when called standalone)
-  for (const [id, c] of Object.entries(world.creeps)) {
-    tickEffects(c.effects);
-    if (c.spawning) continue;
-    c.ticksToLive--;
-    if (c.ticksToLive <= 0) {
-      const tombId = world.ids.nextId();
-      world.tombstones[tombId] = {
-        id: tombId,
-        pos: { ...c.pos },
-        creepName: c.name,
-        creepId: c.id,
-        ownerId: c.ownerId,
-        deathTime: world.time,
-        ticksToDecay: Math.max(0, c.body.length * C.TOMBSTONE_DECAY_PER_PART - 1),
-        store: { ...c.store },
-      };
-      const f = world.factions[c.ownerId];
-      if (f) f.ledger.creepsLost++;
-      delete world.creeps[id];
-    }
-  }
-
-  for (const pc of Object.values(world.powerCreeps)) {
-    tickEffects(pc.effects);
-    for (const ps of Object.values(pc.powers)) {
-      if (ps.cooldown > 0) ps.cooldown--;
-    }
-    if (pc.pos) {
-      pc.ticksToLive--;
-      if (pc.ticksToLive <= 0) {
-        const tombId = world.ids.nextId();
-        world.tombstones[tombId] = {
-          id: tombId,
-          pos: { ...pc.pos },
-          creepName: pc.name,
-          creepId: pc.id,
-          ownerId: pc.ownerId,
-          deathTime: world.time,
-          ticksToDecay: Math.max(0, C.TOMBSTONE_DECAY_POWER_CREEP - 1),
-          store: { ...pc.store },
-        };
-        pc.pos = null;
-        pc.ticksToLive = 0;
-        pc.spawnCooldownTime = world.time + 1000;
-      }
     }
   }
 }

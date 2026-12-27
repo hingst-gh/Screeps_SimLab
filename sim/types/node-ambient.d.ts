@@ -10,14 +10,21 @@ declare var process: {
   version: string;
   platform: string;
   arch: string;
+  execPath: string;
   exitCode?: number;
   cwd(): string;
   env: Record<string, string | undefined>;
   exit(code?: number): never;
+  stdin: {
+    setEncoding?(enc: string): void;
+    on(event: string, listener: (...args: any[]) => void): any;
+  };
   stdout: { write(chunk: string): boolean; isTTY?: boolean };
   stderr: { write(chunk: string): boolean };
   features?: { typescript?: string };
   memoryUsage(): { rss: number; heapTotal: number; heapUsed: number; external: number };
+  on(event: string, listener: (...args: any[]) => void): any;
+  send?(message: any): boolean;
 };
 
 declare var performance: {
@@ -137,8 +144,31 @@ declare module "node:child_process" {
     stderr: string;
     error?: Error;
   }
+  export interface ChildProcess {
+    connected?: boolean;
+    pid?: number;
+    stdin: { write(chunk: string): boolean; end(): void } | null;
+    stdout: { setEncoding?(enc: string): void; on(event: string, listener: (...args: any[]) => void): any } | null;
+    stderr: { setEncoding?(enc: string): void; on(event: string, listener: (...args: any[]) => void): any } | null;
+    send(message: any): boolean;
+    kill(signal?: string): boolean;
+    on(event: string, listener: (...args: any[]) => void): any;
+  }
+  export interface ForkOptions {
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+    execArgv?: string[];
+    stdio?: any;
+  }
+  export interface SpawnOptions {
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+    stdio?: any;
+  }
   export function execFileSync(file: string, args?: string[], options?: ExecSyncOptions): string;
   export function spawnSync(file: string, args?: string[], options?: ExecSyncOptions): SpawnSyncResult;
+  export function fork(modulePath: string, args?: string[], options?: ForkOptions): ChildProcess;
+  export function spawn(command: string, args?: string[], options?: SpawnOptions): ChildProcess;
 }
 
 declare module "node:vm" {

@@ -14,6 +14,13 @@ export interface ReferenceEngineHandle {
   driver: {
     world: { objects: Record<string, any>; nextId: number };
     resetWorld: (objects?: Record<string, any>) => void;
+    bulkObjectsWrite: () => any;
+    bulkUsersWrite: () => any;
+    bulkTransactionsWrite: () => any;
+    bulkUsersMoney: () => any;
+    bulkUsersResources: () => any;
+    bulkMarketOrders: () => any;
+    bulkMarketIntershardOrders: () => any;
   };
   processRoom: (
     roomId: string,
@@ -27,9 +34,15 @@ export interface ReferenceEngineHandle {
       flags: any[];
     },
   ) => Promise<any>;
+  marketProcessor: (scope: any) => void;
+  terminalNetwork: {
+    buildGrid: (activeNodeRooms: string[], bounds: { x: number; y: number; width: number; height: number }) => any;
+    isConnected: (grid: any, roomName1: string, roomName2: string) => boolean;
+  };
 }
 
 let cachedHandle: ReferenceEngineHandle | null = null;
+let resolvePatched = false;
 
 export function loadReferenceEngine(): ReferenceEngineHandle {
   if (cachedHandle) return cachedHandle;
@@ -47,12 +60,31 @@ export function loadReferenceEngine(): ReferenceEngineHandle {
 
   const driver = require(driverPath);
   const processorPath = require.resolve("@screeps/engine/src/processor.js");
+  const engineSrcDir = dirname(processorPath);
+
+  if (!resolvePatched) {
+    resolvePatched = true;
+    const resolveCache = new Map<string, string>();
+    const origResolveFilename = (Module as any)._resolveFilename;
+    (Module as any)._resolveFilename = function (request: string, parent: any, isMain: boolean, options: any) {
+      if (parent && typeof parent.filename === "string" && parent.filename.startsWith(engineSrcDir) && !options) {
+        const key = `${parent.filename}\0${request}`;
+        const hit = resolveCache.get(key);
+        if (hit !== undefined) return hit;
+        const resolved = origResolveFilename.call(this, request, parent, isMain, options);
+        resolveCache.set(key, resolved);
+        return resolved;
+      }
+      return origResolveFilename.call(this, request, parent, isMain, options);
+    };
+  }
+
   const source = readFileSync(processorPath, "utf8");
   const patched = `${source}\nmodule.exports.processRoom = processRoom;\n`;
 
   const mod = new Module(processorPath);
   mod.filename = processorPath;
-  mod.paths = Module._nodeModulePaths(dirname(processorPath));
+  mod.paths = Module._nodeModulePaths(engineSrcDir);
 
   // @screeps/engine/src/processor.js:615 installs a setInterval(..., 1000) to flush
   // unhandled q rejections. Unref it so Node exits cleanly when tests/CLI finish.
@@ -74,10 +106,15 @@ export function loadReferenceEngine(): ReferenceEngineHandle {
     );
   }
 
+  const marketProcessor = require("@screeps/engine/src/processor/global-intents/market.js");
+  const terminalNetwork = require("@screeps/engine/src/terminal-network.js");
+
   cachedHandle = {
     version: enginePkg.version,
     driver,
     processRoom: mod.exports.processRoom,
+    marketProcessor,
+    terminalNetwork,
   };
   return cachedHandle;
 }

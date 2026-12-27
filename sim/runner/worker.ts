@@ -1,11 +1,11 @@
-// sim/runner/worker.ts — Worker thread entry running ScenarioSpec jobs via runMatch().
+// sim/runner/worker.ts — Child process worker entry running ScenarioSpec jobs via runMatch().
+// Runs in a separate OS process so @xxscreeps/pathfinder's process-global terrain cache is isolated per worker.
 
-import { parentPort, workerData } from "node:worker_threads";
 import { runMatch } from "./matchRunner.ts";
 
-const workerId: number = workerData?.workerId ?? 1;
+const workerId: number = Number(process.env.SIM_WORKER_ID ?? 1);
 
-parentPort?.on("message", async (msg: any) => {
+process.on("message", async (msg: any) => {
   if (msg?.type === "run") {
     try {
       const result = await runMatch(msg.spec, {
@@ -17,13 +17,13 @@ parentPort?.on("message", async (msg: any) => {
         liveFrameInterval: msg.live ? (msg.liveFrameInterval ?? 3) : undefined,
         onCameraFrame: msg.live
           ? (frame) => {
-              parentPort?.postMessage({ type: "frame", workerId, frame });
+              process.send?.({ type: "frame", workerId, frame });
             }
           : undefined,
       });
-      parentPort?.postMessage({ type: "done", workerId, jobId: msg.jobId, result });
+      process.send?.({ type: "done", workerId, jobId: msg.jobId, result });
     } catch (err: any) {
-      parentPort?.postMessage({
+      process.send?.({
         type: "error",
         workerId,
         jobId: msg.jobId,

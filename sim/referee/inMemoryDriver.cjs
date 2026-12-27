@@ -136,6 +136,10 @@ module.exports = {
   bulkFlagsWrite: bulk,
   bulkUsersPowerCreeps: bulk,
   bulkTransactionsWrite: bulk,
+  bulkUsersMoney: bulk,
+  bulkUsersResources: bulk,
+  bulkMarketOrders: bulk,
+  bulkMarketIntershardOrders: bulk,
   getRoomStatsUpdater() {
     return { inc() {}, save() {} };
   },

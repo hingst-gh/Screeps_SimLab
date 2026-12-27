@@ -1,7 +1,9 @@
-// sim/runner/pool.ts — Parallel node:worker_threads batch runner with live terminal
+// sim/runner/pool.ts — Parallel child_process.fork batch runner with live terminal
 // progress, SQLite persistence on the main thread, and optional live camera callbacks.
+// Uses separate OS processes so @xxscreeps/pathfinder's process-global terrain cache never races.
 
-import { Worker } from "node:worker_threads";
+import { fork, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { availableParallelism } from "node:os";
 import type { ScenarioSpec } from "../scenarios/types.ts";
 import type { MatchResult } from "./matchRunner.ts";
@@ -46,7 +48,7 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
   const total = opts.scenarios.length;
   const workerCount = Math.max(1, Math.min(opts.workers ?? defaultWorkerCount(), total || 1));
   const startMs = performance.now();
-  const workerUrl = new URL("./worker.ts", import.meta.url);
+  const workerPath = fileURLToPath(new URL("./worker.ts", import.meta.url));
 
   let nextIdx = 0;
   let completed = 0;
@@ -127,24 +129,28 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
   };
 
   await new Promise<void>((resolveAll, rejectAll) => {
-    const workers: Worker[] = [];
+    const workers: ChildProcess[] = [];
     let failed = false;
 
     const cleanup = () => {
       for (const w of workers) {
-        w.postMessage({ type: "exit" });
-        w.terminate().catch(() => {});
+        if (w.connected) {
+          try { w.send({ type: "exit" }); } catch {}
+        }
+        w.kill();
       }
     };
 
-    const assignNext = (w: Worker) => {
+    const assignNext = (w: ChildProcess) => {
       if (failed) return;
       if (nextIdx >= total) {
-        w.postMessage({ type: "exit" });
+        if (w.connected) {
+          try { w.send({ type: "exit" }); } catch {}
+        }
         return;
       }
       const idx = nextIdx++;
-      w.postMessage({
+      w.send({
         type: "run",
         jobId: idx,
         runIndex: idx + 1,
@@ -158,9 +164,9 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
     };
 
     for (let i = 0; i < workerCount; i++) {
-      const w = new Worker(workerUrl, {
-        workerData: { workerId: i + 1 },
+      const w = fork(workerPath, [], {
         execArgv: ["--no-warnings"],
+        env: { ...process.env, SIM_WORKER_ID: String(i + 1) },
       });
       workers.push(w);
 

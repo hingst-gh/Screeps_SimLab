@@ -20,6 +20,7 @@ import {
   applyInterRoomMoves,
   applyRefereeObjectsToWorld,
   diffRoomStates,
+  runRefereeMarketTick,
   runRefereeTickForRoom,
   type InterRoomMove,
   type RuleDiff,
@@ -752,12 +753,18 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           for (const mn of Object.values(world.minerals)) {
             if (mn.mineralAmount <= 0) activeRooms.add(mn.pos.roomName);
           }
-          for (const it of intentsCopy) if (world.rooms[it.actorId]) activeRooms.add(it.actorId);
+          for (const it of intentsCopy) {
+            if (world.rooms[it.actorId]) activeRooms.add(it.actorId);
+            if (it.kind === "terminal_send" && it.args?.destination && world.rooms[it.args.destination]) {
+              activeRooms.add(it.args.destination);
+            }
+          }
           const refResults: Array<{ rn: string; refObjects: Record<string, any> }> = [];
           for (const rn of activeRooms) {
             const refObjects = await runRefereeTickForRoom(world, rn, intentsCopy);
             refResults.push({ rn, refObjects });
           }
+          runRefereeMarketTick(refResults.map((r) => r.refObjects), world.time, Object.keys(world.rooms));
           // Advance world.time BEFORE converting referee absolute timestamps (spawnTime,
           // ageTime, downgradeTime, cooldownTime, decayTime) back to relative ticks!
           world.time += 1;
@@ -783,13 +790,23 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
             }
             for (const tb of Object.values(world.tombstones)) activeRooms.add(tb.pos.roomName);
             for (const r of Object.values(world.resources)) activeRooms.add(r.pos.roomName);
+            for (const it of world.intents) {
+              if (it.kind === "terminal_send" && it.args?.destination && world.rooms[it.args.destination]) {
+                activeRooms.add(it.args.destination);
+              }
+            }
             shadowData = cloneActiveRoomsForShadow(world, activeRooms);
             intentsCopy = world.intents.slice();
           }
           resolveTick(world);
           if (shadowData) {
+            const refResults: Array<{ rn: string; refObjects: Record<string, any> }> = [];
             for (const rn of Object.keys(shadowData.clone.rooms)) {
               const refObjects = await runRefereeTickForRoom(shadowData.clone, rn, intentsCopy);
+              refResults.push({ rn, refObjects });
+            }
+            runRefereeMarketTick(refResults.map((r) => r.refObjects), shadowData.clone.time, Object.keys(world.rooms));
+            for (const { rn, refObjects } of refResults) {
               const diffs = diffRoomStates(
                 world,
                 refObjects,
