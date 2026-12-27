@@ -1047,7 +1047,7 @@ describe("rules matrix — 3.4 Structures, decay and limits", () => {
       assert.equal(missingDiffs[0].refValue, true);
     }
   });
-  it("S8: market, factory, links, labs, observer, power spawn full parity", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("S8 (remaining): market, factory, observer, power spawn full parity", { todo: "Phase 2 (Should/Later)" }, () => {});
 });
 
 describe("rules matrix — 3.5 Spawning, controllers, creeps' lives", () => {

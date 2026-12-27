@@ -824,3 +824,34 @@ export function generate3x3FromCenterBlueprint(
   }
   return result;
 }
+
+export function mirrorRoomBlueprint(
+  bp: RoomBlueprint,
+  axis: "x" | "y" | "both" = "x",
+): RoomBlueprint {
+  const mx = (x: number) => (axis === "x" || axis === "both" ? 49 - x : x);
+  const my = (y: number) => (axis === "y" || axis === "both" ? 49 - y : y);
+  const srcTerrain = decodeTerrain(bp.terrainEncoded);
+  const dstTerrain = new Uint8Array(2500);
+  for (let y = 0; y < 50; y++) {
+    for (let x = 0; x < 50; x++) {
+      dstTerrain[my(y) * 50 + mx(x)] = srcTerrain[y * 50 + x];
+    }
+  }
+  return {
+    ...bp,
+    terrainEncoded: encodeTerrain(dstTerrain),
+    sources: bp.sources.map((s) => ({ ...s, x: mx(s.x), y: my(s.y) })),
+    minerals: bp.minerals.map((m) => ({ ...m, x: mx(m.x), y: my(m.y) })),
+    ...(bp.deposits ? { deposits: bp.deposits.map((d) => ({ ...d, x: mx(d.x), y: my(d.y) })) } : {}),
+    structures: bp.structures.map((s) => ({
+      ...s,
+      x: mx(s.x),
+      y: my(s.y),
+      ...(s.store ? { store: { ...s.store } } : {}),
+      ...(s.destination
+        ? { destination: { ...s.destination, x: mx(s.destination.x), y: my(s.destination.y) } }
+        : {}),
+    })),
+  };
+}

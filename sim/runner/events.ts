@@ -433,8 +433,14 @@ export class EventScheduler {
       this.incomeRules = opts.incomeRules.map((r) => ({ ...r }));
     }
     for (const ev of opts.events ?? []) {
-      if (ev.kind === "spawn_wave" && ev.tick > this.maxWaveTick) {
+      if (
+        (ev.kind === "spawn_wave" || ev.kind === "spawn_power_creep" || ev.kind === "spawn_nuke") &&
+        ev.tick > this.maxWaveTick
+      ) {
         this.maxWaveTick = ev.tick;
+      }
+      if (ev.kind === "spawn_nuke" && ev.tick + Math.max(0, ev.timeToLand) > this.maxWaveTick) {
+        this.maxWaveTick = ev.tick + Math.max(0, ev.timeToLand);
       }
       const list = this.eventsByTick.get(ev.tick);
       if (list) list.push(ev);
@@ -624,6 +630,69 @@ export class EventScheduler {
         continue;
       }
 
+      if (ev.kind === "spawn_power_creep") {
+        const ownerId = ev.ownerId ?? ev.seat ?? "red";
+        const roomName = ev.roomName ?? this.defaultRoomName;
+        if (!world.rooms[roomName]) {
+          errors.push(`t=${world.time} spawn_power_creep: unknown room '${roomName}'`);
+          continue;
+        }
+        const edgeCandidates = getEdgeCandidates(world, roomName, ev.edge ?? "left");
+        const pos =
+          ev.x !== undefined && ev.y !== undefined
+            ? { x: ev.x, y: ev.y }
+            : (edgeCandidates[0] ?? { x: 1, y: 25 });
+        const level = ev.level ?? 22;
+        const hitsMax = 1000 * (level + 1);
+        const storeCapacity = 100 * (level + 1);
+        const powers: Record<number, { level: number; cooldown: number }> = {};
+        if (ev.powers) {
+          for (const [pw, lvl] of Object.entries(ev.powers)) {
+            powers[Number(pw)] = { level: Number(lvl), cooldown: 0 };
+          }
+        }
+        const id = world.ids.nextId();
+        world.powerCreeps[id] = {
+          id,
+          name: ev.name,
+          ownerId,
+          className: ev.className ?? "operator",
+          level,
+          pos: { x: pos.x, y: pos.y, roomName },
+          hits: hitsMax,
+          hitsMax,
+          store: ev.ops ? { ops: Math.min(storeCapacity, ev.ops) } : {},
+          storeCapacity,
+          ticksToLive: C.POWER_CREEP_LIFE_TIME,
+          spawnCooldownTime: 0,
+          powers,
+          notifyWhenAttacked: true,
+          effects: [],
+        };
+        continue;
+      }
+
+      if (ev.kind === "spawn_nuke") {
+        const ownerId = ev.ownerId ?? ev.seat ?? "red";
+        const roomName = ev.roomName ?? this.defaultRoomName;
+        if (!world.rooms[roomName]) {
+          errors.push(`t=${world.time} spawn_nuke: unknown room '${roomName}'`);
+          continue;
+        }
+        const id = world.ids.nextId();
+        world.nukes[id] = {
+          id,
+          pos: { x: ev.x, y: ev.y, roomName },
+          launchRoomName: ev.launchRoomName ?? roomName,
+          ownerId,
+          timeToLand: Math.max(1, Math.floor(ev.timeToLand)),
+        };
+        this.attackerSupplyCost.energy += C.NUKER_ENERGY_CAPACITY;
+        this.attackerSupplyCost.compounds[C.RESOURCE_GHODIUM] =
+          (this.attackerSupplyCost.compounds[C.RESOURCE_GHODIUM] ?? 0) + C.NUKER_GHODIUM_CAPACITY;
+        continue;
+      }
+
       if (ev.kind === "flag" || "flag" in ev) {
         const fl = ev.flag;
         if (!Number.isInteger(fl.x) || !Number.isInteger(fl.y) || fl.x < 0 || fl.x > 49 || fl.y < 0 || fl.y > 49) {
@@ -659,21 +728,56 @@ export class EventScheduler {
           continue;
         }
         const res = drv.evalConsole(ev.console, world);
+        if (res && typeof (res as any).then === "function") {
+          errors.push(`t=${world.time} console [${ev.seat}]: async seat requires processTickAsync`);
+          continue;
+        }
+        const syncRes = res as { ok: boolean; value?: any; error?: string };
         this.consoleResults.push({
           tick: world.time,
           seat: ev.seat,
           code: ev.console,
-          ok: res.ok,
-          value: res.value,
-          error: res.error,
+          ok: syncRes.ok,
+          value: syncRes.value,
+          error: syncRes.error,
         });
-        if (!res.ok) {
-          errors.push(`t=${world.time} console [${ev.seat}]: ${res.error ?? "unknown error"}`);
+        if (!syncRes.ok) {
+          errors.push(`t=${world.time} console [${ev.seat}]: ${syncRes.error ?? "unknown error"}`);
         }
         continue;
       }
     }
 
+    return errors;
+  }
+
+  async processTickAsync(world: WorldState, driversByFaction: Map<string, BotDriver>): Promise<string[]> {
+    const due = this.eventsByTick.get(world.time);
+    const asyncConsoles = due ? due.filter((e): e is { tick: number; kind?: "console"; seat: string; console: string } => {
+      if (e.kind !== "console" && !("console" in e)) return false;
+      const drv = driversByFaction.get(e.seat);
+      return Boolean(drv?.isAsync);
+    }) : [];
+    if (asyncConsoles.length === 0) {
+      return this.processTick(world, driversByFaction);
+    }
+    const nonAsync = due!.filter((e) => !asyncConsoles.includes(e as any));
+    this.eventsByTick.set(world.time, nonAsync);
+    const errors = this.processTick(world, driversByFaction);
+    this.eventsByTick.set(world.time, due!);
+    for (const ev of asyncConsoles) {
+      const drv = driversByFaction.get(ev.seat)!;
+      const res = await drv.evalConsole!(ev.console, world);
+      this.consoleResults.push({
+        tick: world.time,
+        seat: ev.seat,
+        code: ev.console,
+        ok: res.ok,
+        value: res.value,
+        error: res.error,
+      });
+      if (!res.ok) errors.push(`t=${world.time} console [${ev.seat}]: ${res.error ?? "unknown error"}`);
+    }
     return errors;
   }
 }

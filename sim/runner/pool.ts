@@ -110,6 +110,19 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
       bot_errors_json: JSON.stringify(r.botErrors),
       notify_json: JSON.stringify(r.notifyCalls),
       final_stats_json: r.finalStatsJson,
+      breach_tick: r.breachTick ?? null,
+      core_lost_tick: r.coreLostTick ?? null,
+      lowest_rampart_hits: r.lowestRampartHits ?? null,
+      spawn_energy_spent: r.spawnEnergySpent ?? 0,
+      safe_modes_used: r.safeModesUsed ?? 0,
+      attacker_losses: r.attackerLosses ?? 0,
+      attacker_cost_json: JSON.stringify(r.attackerSupplyCost ?? {}),
+      defender_cpu_avg: r.defenderCpu?.avgModel ?? r.avgModelCpu,
+      defender_cpu_max: r.defenderCpu?.maxModel ?? 0,
+      match_key: r.matchKey ?? null,
+      map_id: r.mapId ?? r.loadedStamp?.mapId ?? null,
+      shape_tags_json: JSON.stringify(r.shapeTags ?? []),
+      is_holdout: r.isHoldout ? 1 : 0,
     });
     opts.db.insertTimeseriesBatch(runId, r.timeseries);
     if (r.ruleDiffs.length > 0) {

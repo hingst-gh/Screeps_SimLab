@@ -18,6 +18,11 @@ import { formatExclusionsNotice } from "./referee/exclusions.ts";
 import { runApiReport } from "./tools/apiReport.ts";
 import { ensureOpponentCached, fetchAllOpponents, listOpponents } from "./tools/opponents.ts";
 import { mergeDefenderSupply, parseIncomeFlag, parseStockFlag } from "./runner/events.ts";
+import { runSiegeMatrix, runSiegeMerge } from "./runner/siegeMatrix.ts";
+import { addToOpponentPool, loadPoolManifest } from "./runner/opponentPool.ts";
+import { runPlanBase } from "./maps/planBase.ts";
+import { assertOpponentContainment } from "./runtime/containment.ts";
+import type { BoostTier } from "./scenarios/attackPlans.ts";
 import type { CpuMode } from "./engine/apiFactory.ts";
 import type { ExecutionMode } from "./runtime/botDrivers.ts";
 import type { EngineMode, FactionControllerSpec, ScenarioSpec, SweepConfigFile } from "./scenarios/types.ts";
@@ -78,13 +83,24 @@ Usage:
   npm run sim -- list-scenarios [--json]
   npm run sim -- run <suite-or-file> --bot <path> [--opponent <path> ...]
                      [--seat name=path ...] [--base FILE] [--ramparts A,B,...]
-                     [--maps POOL_JSON] [--terrain-dir DIR] [--offline]
+                     [--maps POOL_JSON] [--terrain-dir DIR] [--offline] [--unsafe-opponents]
                      [--stock SPEC] [--income closed|"remote: N every M ticks"]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N]
                      [--live] [--port 4321] [--snapshot-every N] [--snapshots-dir PATH]
                      [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
+  npm run siege -- [--profile routine|full] [--base FILE] [--ramparts A,B,...] [--attacks A,B,...]
+                   [--pool DIR] [--maps POOL_JSON] [--terrain-dir DIR] [--map-ids A,B] [--holdout]
+                   [--bot PATH | --candidate PATH --prev PATH] [--boost-tier 0..3] [--size N]
+                   [--seeds N] [--ticks N] [--workers N] [--date YYYY-MM-DD]
+                   [--mirror] [--swap-seats] [--resume DB] [--out DIR] [--db PATH]
+                   [--offline] [--unsafe-opponents] [--no-calibrate] [--shadow N]
+                   [--fail-on-error] [--fail-on-diff] [--json]
+  npm run siege -- merge <a.sqlite> <b.sqlite> [--out merged.sqlite] [--json]
+  npm run sim -- pool add --name <name> --bundle <path> [--pool DIR] [--role attacker|defender|both] [--holdout] [--json]
+  npm run sim -- pool list [--pool DIR] [--json]
+  npm run sim -- plan-base --map <id> --seat <bundle> --rcl N --out <file.json> [--maps POOL] [--terrain-dir DIR] [--hook EXPR] [--ticks N] [--json]
   npm run sim -- api-report --bot <path> [--ticks N] [--seed 42] [--room W2N2] [--rcl 4] [--mode vm|fast] [--json]
   npm run sim -- opponents list [--manifest PATH] [--json]
   npm run sim -- opponents fetch [<name> | --all] [--manifest PATH] [--cache-dir PATH] [--offline] [--json]
@@ -246,6 +262,137 @@ async function main(): Promise<void> {
     throw new Error("Usage: npm run sim -- opponents <list|fetch> [...]");
   }
 
+  if (cmd === "siege-matrix") {
+    if (positional[1] === "merge") {
+      const aPath = positional[2];
+      const bPath = positional[3];
+      if (!aPath || !bPath) {
+        throw new Error("Usage: npm run siege -- merge <a.sqlite> <b.sqlite> [--out merged.sqlite] [--json]");
+      }
+      const res = runSiegeMerge(aPath, bPath, strFlag(flags, "out"));
+      outputJsonOrTable(
+        asJson,
+        res,
+        `Merged ${res.runsCopied} run(s) (${res.duplicatesSkipped} duplicate(s) skipped) -> ${res.outPath}`,
+      );
+      return;
+    }
+    const splitCsv = (key: string): string[] | undefined => {
+      const vals = (multiFlags[key] ?? []).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
+      return vals.length > 0 ? vals : undefined;
+    };
+    const stockFlags = multiFlags.stock ?? [];
+    const incomeFlag = strFlag(flags, "income");
+    let supply = undefined;
+    for (const rawStock of stockFlags) supply = parseStockFlag(rawStock, supply);
+    if (incomeFlag !== undefined) supply = { ...(supply ?? {}), income: parseIncomeFlag(incomeFlag) };
+    const summary = await runSiegeMatrix({
+      profile: strFlag(flags, "profile"),
+      profilesFile: strFlag(flags, "profiles-file"),
+      basePath: strFlag(flags, "base"),
+      rampartPaths: splitCsv("ramparts"),
+      attacks: splitCsv("attacks"),
+      boostTier: numFlag(flags, "boost-tier") as BoostTier | undefined,
+      size: numFlag(flags, "size"),
+      poolPath: strFlag(flags, "pool"),
+      mapPoolPath: strFlag(flags, "maps"),
+      terrainDir: strFlag(flags, "terrain-dir"),
+      mapIds: splitCsv("map-ids"),
+      holdout: flags.holdout ? true : undefined,
+      resumeDb: strFlag(flags, "resume"),
+      outDir: strFlag(flags, "out"),
+      dbPath: strFlag(flags, "db"),
+      snapshotsDir: strFlag(flags, "snapshots-dir"),
+      workers: numFlag(flags, "workers"),
+      candidatePath: strFlag(flags, "candidate"),
+      prevPath: strFlag(flags, "prev"),
+      botPath: strFlag(flags, "bot"),
+      date: strFlag(flags, "date"),
+      ticks: numFlag(flags, "ticks"),
+      seeds: numFlag(flags, "seeds"),
+      supply,
+      mirror: Boolean(flags.mirror),
+      swapSeats: Boolean(flags["swap-seats"]),
+      shadowEvery: numFlag(flags, "shadow"),
+      failOnError: Boolean(flags["fail-on-error"]),
+      failOnDiff: Boolean(flags["fail-on-diff"]),
+      offline: Boolean(flags.offline),
+      unsafeOpponents: Boolean(flags["unsafe-opponents"]),
+      noCalibrate: Boolean(flags["no-calibrate"]),
+      quiet: asJson,
+    });
+    outputJsonOrTable(asJson, summary, summary.tableText);
+    if ((flags["fail-on-error"] && summary.totalBotErrors > 0) || (flags["fail-on-diff"] && summary.totalRuleDiffs > 0)) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (cmd === "pool") {
+    const sub = positional[1];
+    const poolDir = strFlag(flags, "pool");
+    if (sub === "add") {
+      const name = strFlag(flags, "name");
+      const bundlePath = strFlag(flags, "bundle");
+      if (!name || !bundlePath) {
+        throw new Error("Usage: npm run sim -- pool add --name <name> --bundle <path> [--pool DIR] [--role attacker|defender|both] [--holdout]");
+      }
+      const roleRaw = strFlag(flags, "role") ?? "both";
+      if (roleRaw !== "attacker" && roleRaw !== "defender" && roleRaw !== "both") {
+        throw new Error(`Invalid --role '${roleRaw}'`);
+      }
+      const res = addToOpponentPool({
+        name,
+        bundlePath,
+        poolDir,
+        role: roleRaw,
+        holdout: flags.holdout ? true : undefined,
+        notes: strFlag(flags, "notes"),
+      });
+      outputJsonOrTable(asJson, res, `Added '${res.member.name}' (sha256=${res.member.sha256?.slice(0, 12)}) to ${res.manifestPath}`);
+      return;
+    }
+    if (sub === "list") {
+      const loaded = loadPoolManifest(poolDir ?? "sim/pool");
+      outputJsonOrTable(
+        asJson,
+        loaded.manifest,
+        loaded.manifest.members.length === 0
+          ? "Pool manifest is empty."
+          : loaded.manifest.members.map((m) => `  ${m.name.padEnd(20)} [${m.kind}/${m.role}]${m.holdout ? " (holdout)" : ""} ${m.target}`).join("\n"),
+      );
+      return;
+    }
+    throw new Error("Usage: npm run sim -- pool <add|list> [...]");
+  }
+
+  if (cmd === "plan-base") {
+    const mapId = strFlag(flags, "map");
+    const botPath = strFlag(flags, "seat") ?? strFlag(flags, "bot");
+    const rcl = numFlag(flags, "rcl");
+    const outPath = strFlag(flags, "out");
+    if (!mapId || !botPath || rcl === undefined || !outPath) {
+      throw new Error("Usage: npm run sim -- plan-base --map <id> --seat <bundle> --rcl N --out <file.json> [--maps POOL] [--terrain-dir DIR] [--hook EXPR] [--ticks N]");
+    }
+    const res = await runPlanBase({
+      mapId,
+      botPath,
+      rcl,
+      outPath,
+      mapPoolPath: strFlag(flags, "maps"),
+      terrainDir: strFlag(flags, "terrain-dir"),
+      hook: strFlag(flags, "hook"),
+      ticks: numFlag(flags, "ticks"),
+      seed: numFlag(flags, "seed"),
+    });
+    outputJsonOrTable(
+      asJson,
+      res,
+      `Planned base for map '${res.mapId}' (RCL ${res.rcl}, ${res.structuresCount} structures after ${res.ticksRun}t) -> ${res.outPath}`,
+    );
+    return;
+  }
+
   if (cmd === "run") {
     const target = positional[1];
     if (!target) throw new Error("Missing suite or scenario file. Try: npm run sim -- list-scenarios");
@@ -278,6 +425,7 @@ async function main(): Promise<void> {
     const mapsFlag = strFlag(flags, "maps");
     const terrainDirFlag = strFlag(flags, "terrain-dir");
     const offlineFlag = Boolean(flags.offline);
+    const unsafeOpponents = Boolean(flags["unsafe-opponents"]);
     const stockFlags = multiFlags.stock ?? [];
     const incomeFlag = strFlag(flags, "income");
     let cliSupply = undefined;
@@ -297,9 +445,11 @@ async function main(): Promise<void> {
       const seatId = s.slice(0, eq).trim();
       const seatTarget = s.slice(eq + 1).trim();
       if (seatTarget.startsWith("opponent:")) {
-        if (mode === "fast") {
-          throw new Error("Opponent seats are refused in fast in-process mode; use --mode vm or --mode auto.");
-        }
+        assertOpponentContainment({
+          mode,
+          unsafeOpponents,
+          onLog: asJson ? undefined : (m) => process.stdout.write(`${m}\n`),
+        });
         const oppName = seatTarget.slice("opponent:".length).trim();
         const cached = ensureOpponentCached(oppName, {
           offline: offlineFlag,
@@ -338,6 +488,7 @@ async function main(): Promise<void> {
         ...(mapsFlag ? { mapPoolPath: mapsFlag } : {}),
         ...(terrainDirFlag ? { terrainDir: terrainDirFlag } : {}),
         ...(offlineFlag ? { offline: offlineFlag } : {}),
+        ...(unsafeOpponents ? { unsafeOpponents: true } : {}),
         ...(mergedSupply ? { supply: mergedSupply } : {}),
       };
       if (parsedSeats.length > 0) {

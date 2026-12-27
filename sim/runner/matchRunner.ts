@@ -43,7 +43,10 @@ import {
   runTicksWithWatchdog,
   type BotDriver,
   type ResolvedExecutionMode,
+  type TickRunResult,
 } from "../runtime/botDrivers.ts";
+import { assertOpponentContainment } from "../runtime/containment.ts";
+import { IsolatedSeatDriver } from "../runtime/isolatedSeatDriver.ts";
 import {
   extractCameraFrame,
   renderRoomPng,
@@ -69,6 +72,13 @@ export interface StampedLoadInfo {
   overlayNames: string[];
   overlayFiles: string[];
   structureCounts: Record<string, number>;
+}
+
+export interface DefenderCpuSummary {
+  avgModel: number;
+  maxModel: number;
+  avgWall: number;
+  maxWall: number;
 }
 
 export interface MatchResult {
@@ -129,6 +139,19 @@ export interface MatchResult {
   remoteEnergyDelivered?: number;
   consoleResults?: ConsoleEventResult[];
   loadedStamp?: StampedLoadInfo;
+  breachTick?: number | null;
+  coreLostTick?: number | null;
+  structuresLostByType?: Record<string, number>;
+  lowestRampartHits?: number | null;
+  spawnEnergySpent?: number;
+  safeModesUsed?: number;
+  attackerLosses?: number;
+  defenderCpu?: DefenderCpuSummary;
+  matchKey?: string | null;
+  mapId?: string | null;
+  shapeTags?: string[];
+  isHoldout?: boolean;
+  containmentLevel?: string;
 }
 
 export interface RunMatchOptions {
@@ -156,6 +179,70 @@ function calcBoostCountCost(body: string[], boosts?: Record<string, string>): nu
   return total;
 }
 
+function computeInteriorMask(world: WorldState, roomName: string, defenderId: string): Uint8Array {
+  const mask = new Uint8Array(2500);
+  const room = world.rooms[roomName];
+  if (!room) return mask;
+  const blocked = new Uint8Array(2500);
+  for (let i = 0; i < 2500; i++) {
+    if ((room.terrain[i] & 1) !== 0) blocked[i] = 1;
+  }
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.pos.roomName !== roomName) continue;
+    if (
+      s.structureType === "constructedWall" ||
+      (s.structureType === "rampart" && s.ownerId === defenderId && !s.isPublic)
+    ) {
+      blocked[s.pos.y * 50 + s.pos.x] = 1;
+    }
+  }
+  const visited = new Uint8Array(2500);
+  const queue = new Int32Array(2500);
+  let head = 0;
+  let tail = 0;
+  const push = (x: number, y: number) => {
+    const idx = y * 50 + x;
+    if (blocked[idx] || visited[idx]) return;
+    visited[idx] = 1;
+    queue[tail++] = idx;
+  };
+  for (let i = 0; i < 50; i++) {
+    push(i, 0);
+    push(i, 49);
+    push(0, i);
+    push(49, i);
+  }
+  while (head < tail) {
+    const idx = queue[head++];
+    const x = idx % 50;
+    const y = (idx - x) / 50;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= 50) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = x + dx;
+        if (nx < 0 || nx >= 50) continue;
+        const nIdx = ny * 50 + nx;
+        if (!blocked[nIdx] && !visited[nIdx]) {
+          visited[nIdx] = 1;
+          queue[tail++] = nIdx;
+        }
+      }
+    }
+  }
+  let hasInterior = false;
+  for (let i = 0; i < 2500; i++) {
+    if (!blocked[i] && !visited[i]) {
+      mask[i] = 1;
+      hasInterior = true;
+    }
+  }
+  if (!hasInterior) mask.fill(0);
+  return mask;
+}
+
 function cloneActiveRoomsForShadow(
   w: WorldState,
   roomNames: Set<string>,
@@ -175,6 +262,22 @@ function cloneActiveRoomsForShadow(
     if (roomNames.has(cr.pos.roomName)) {
       c.creeps[id] = { ...cr, pos: { ...cr.pos }, body: cr.body.map((p) => ({ ...p })), store: { ...cr.store }, effects: cr.effects.map((e) => ({ ...e })) };
       preCreepsByRoom.get(cr.pos.roomName)!.add(id);
+    }
+  }
+  for (const [id, pc] of Object.entries(w.powerCreeps)) {
+    if (pc.pos && roomNames.has(pc.pos.roomName)) {
+      const powersCopy: Record<number, { level: number; cooldown: number }> = {};
+      for (const pw of Object.keys(pc.powers)) {
+        const k = Number(pw);
+        powersCopy[k] = { ...pc.powers[k] };
+      }
+      c.powerCreeps[id] = {
+        ...pc,
+        pos: { ...pc.pos },
+        store: { ...pc.store },
+        powers: powersCopy,
+        effects: pc.effects.map((e) => ({ ...e })),
+      };
     }
   }
   for (const [id, s] of Object.entries(w.structures)) {
@@ -206,6 +309,9 @@ function cloneActiveRoomsForShadow(
   }
   for (const [id, ru] of Object.entries(w.ruins)) {
     if (roomNames.has(ru.pos.roomName)) c.ruins[id] = { ...ru, pos: { ...ru.pos }, store: { ...ru.store } };
+  }
+  for (const [id, nk] of Object.entries(w.nukes)) {
+    if (roomNames.has(nk.pos.roomName)) c.nukes[id] = { ...nk, pos: { ...nk.pos } };
   }
   return { clone: c, preCreepsByRoom };
 }
@@ -439,12 +545,30 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
   const drivers: BotDriver[] = [];
   const driversByFaction = new Map<string, BotDriver>();
+  let containmentLevel: string | undefined;
   for (const f of spec.factions) {
     const initMem = seededMemoryByFaction.get(f.id);
     let drv: BotDriver;
     if (f.kind === "cjs") {
       if (!f.botPath) throw new Error(`Faction ${f.id} kind=cjs missing botPath`);
-      if (execMode === "fast") {
+      if (f.isOpponent) {
+        const probe = assertOpponentContainment({
+          mode: spec.executionMode,
+          unsafeOpponents: spec.unsafeOpponents,
+        });
+        containmentLevel = probe.level;
+        drv = new IsolatedSeatDriver({
+          factionId: f.id,
+          botPath: f.botPath,
+          world,
+          containment: probe,
+          weights: f.weights,
+          initialMemory: initMem,
+          timeoutMs: watchdogMs,
+          cpuMode,
+          globalResetAtTicks: f.globalResetAtTicks,
+        });
+      } else if (execMode === "fast") {
         drv = new FastRealmDriver({
           factionId: f.id,
           botPath: f.botPath,
@@ -486,18 +610,42 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const ruleDiffs: RuleDiff[] = [];
   let ruleDiffsTotalCount = 0;
   const lastShadowDiffVal = new Map<string, string>();
-  const initialBlueSpawns = Object.values(world.structures).filter(
-    (s) => s.ownerId === "blue" && s.structureType === "spawn",
-  ).length;
-  const initialRedSpawns = Object.values(world.structures).filter(
-    (s) => s.ownerId === "red" && s.structureType === "spawn",
-  ).length;
-  const initialBlueRamparts = Object.values(world.structures).filter(
-    (s) => s.ownerId === "blue" && s.structureType === "rampart",
-  ).length;
+  const interiorMask = computeInteriorMask(world, effectiveRoomName, defenderId);
+  const initialDefenderStructTypes = new Map<string, string>();
+  let initialBlueSpawns = 0;
+  let initialRedSpawns = 0;
+  let initialBlueRamparts = 0;
+  let initialCoreIds = new Set<string>();
+  let initialSafeModeAvail = 0;
+  let prevSafeModeActive = false;
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.ownerId === "blue") {
+      initialDefenderStructTypes.set(id, s.structureType);
+      if (s.structureType === "spawn") {
+        initialBlueSpawns++;
+        initialCoreIds.add(id);
+      } else if (s.structureType === "storage" || s.structureType === "terminal") {
+        initialCoreIds.add(id);
+      } else if (s.structureType === "rampart") {
+        initialBlueRamparts++;
+      } else if (s.structureType === "controller" && s.pos.roomName === effectiveRoomName) {
+        initialSafeModeAvail = s.safeModeAvailable ?? 0;
+        prevSafeModeActive = (s.safeMode ?? 0) > 0;
+      }
+    } else if (s.ownerId === "red" && s.structureType === "spawn") {
+      initialRedSpawns++;
+    }
+  }
+  const initialBlueBodyCost = world.factions["blue"]?.ledger.bodyEnergyCost ?? 0;
 
   let firstBreachTick: number | null = null;
+  let coreLostTick: number | null = null;
   let towerDepletedTick: number | null = null;
+  let safeModesUsed = 0;
+  let lastLowestRampartHits: number | null = initialBlueRamparts > 0 ? 0 : null;
+  let maxDefenderModelCpu = 0;
+  let maxDefenderWallMs = 0;
   let winner = "draw";
   let outcome = "timeout";
   let terminationReason = `max_ticks_${spec.maxTicks}`;
@@ -519,7 +667,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       maxTicks: spec.maxTicks,
       hasAlly: spec.hasAlly,
     });
-    const safeName = `${spec.suite}_${roomName}_s${spec.seed}_t${world.time}_${snapLabel}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const prefix = spec.suite === "siege" ? spec.name : spec.suite;
+    const safeName = `${prefix}_${roomName}_s${spec.seed}_t${world.time}_${snapLabel}`.replace(/[^a-zA-Z0-9_-]/g, "_");
     const pngPath = resolve(join(opts.snapshotsDir, `${safeName}.png`));
     const svgPath = resolve(join(opts.snapshotsDir, `${safeName}.svg`));
     writeFileSync(pngPath, renderRoomPng(frame, 10));
@@ -532,7 +681,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     renderAndSaveRoom(effectiveRoomName, label);
     const attackedNeighbors = new Set<string>();
     const isAdj = (rn: string) => rn !== effectiveRoomName && Boolean(world.rooms[rn]) && getRoomLinearDistance(effectiveRoomName, rn) === 1;
-    for (const c of Object.values(world.creeps)) {
+    for (const id in world.creeps) {
+      const c = world.creeps[id];
       if (isAdj(c.pos.roomName) && !isFriendly(world, defenderId, c.ownerId)) {
         attackedNeighbors.add(c.pos.roomName);
       }
@@ -542,7 +692,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         attackedNeighbors.add(b.roomName);
       }
     }
-    for (const n of Object.values(world.nukes)) {
+    for (const id in world.nukes) {
+      const n = world.nukes[id];
       if (isAdj(n.pos.roomName)) attackedNeighbors.add(n.pos.roomName);
     }
     for (const rn of Array.from(attackedNeighbors).sort()) {
@@ -550,31 +701,107 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
   };
 
-  const afterTickBookkeeping = (t: number): boolean => {
-    const blueAlive = Object.values(world.creeps).filter((c) => c.ownerId === "blue").length;
-    const greenAlive = Object.values(world.creeps).filter((c) => c.ownerId === "green").length;
-    const redAlive = Object.values(world.creeps).filter((c) => c.ownerId === "red").length;
-    const blueSpawns = Object.values(world.structures).filter(
-      (s) => s.ownerId === "blue" && s.structureType === "spawn",
-    ).length;
-    const redSpawns = Object.values(world.structures).filter(
-      (s) => s.ownerId === "red" && s.structureType === "spawn",
-    ).length;
-    const blueRamparts = Object.values(world.structures).filter(
-      (s) => s.ownerId === "blue" && s.structureType === "rampart",
-    ).length;
-    const towerEnergyTotal = Object.values(world.structures)
-      .filter((s) => s.ownerId === "blue" && s.structureType === "tower")
-      .reduce((acc, s) => acc + (s.store.energy ?? 0), 0);
+  const trackDefenderCpuSample = (factionId: string, res: TickRunResult) => {
+    if (factionId !== defenderId) return;
+    if (res.modelCpu > maxDefenderModelCpu) maxDefenderModelCpu = res.modelCpu;
+    if (res.jsCpuMs > maxDefenderWallMs) maxDefenderWallMs = res.jsCpuMs;
+  };
 
-    if (initialBlueRamparts > 0 && blueRamparts < initialBlueRamparts && firstBreachTick === null) {
+  const afterTickBookkeeping = (t: number): boolean => {
+    let blueAlive = 0;
+    let greenAlive = 0;
+    let redAlive = 0;
+    let hostileBreachedInterior = false;
+    for (const id in world.creeps) {
+      const c = world.creeps[id];
+      if (c.ownerId === "blue") blueAlive++;
+      else if (c.ownerId === "green") greenAlive++;
+      else if (c.ownerId === "red") redAlive++;
+      if (
+        !hostileBreachedInterior &&
+        firstBreachTick === null &&
+        c.pos.roomName === effectiveRoomName &&
+        !isFriendly(world, defenderId, c.ownerId) &&
+        interiorMask[c.pos.y * 50 + c.pos.x] === 1
+      ) {
+        hostileBreachedInterior = true;
+      }
+    }
+    let redPowerAlive = 0;
+    for (const id in world.powerCreeps) {
+      const pc = world.powerCreeps[id];
+      if (!pc.pos || pc.ticksToLive <= 0) continue;
+      if (pc.ownerId === "red") redPowerAlive++;
+      if (
+        !hostileBreachedInterior &&
+        firstBreachTick === null &&
+        pc.pos.roomName === effectiveRoomName &&
+        !isFriendly(world, defenderId, pc.ownerId) &&
+        interiorMask[pc.pos.y * 50 + pc.pos.x] === 1
+      ) {
+        hostileBreachedInterior = true;
+      }
+    }
+
+    let blueSpawns = 0;
+    let redSpawns = 0;
+    let blueRamparts = 0;
+    let lowestRampart = Infinity;
+    let towerEnergyTotal = 0;
+    let coreAliveCount = 0;
+    let rcl = 0;
+    let rclProg = 0;
+    for (const id in world.structures) {
+      const s = world.structures[id];
+      if (s.ownerId === "blue") {
+        const st = s.structureType;
+        if (st === "spawn") {
+          blueSpawns++;
+          if (initialCoreIds.has(id)) coreAliveCount++;
+        } else if (st === "storage" || st === "terminal") {
+          if (initialCoreIds.has(id)) coreAliveCount++;
+        } else if (st === "rampart") {
+          blueRamparts++;
+          if (s.hits < lowestRampart) lowestRampart = s.hits;
+        } else if (st === "tower") {
+          towerEnergyTotal += s.store.energy ?? 0;
+        } else if (st === "controller") {
+          if ((s.level ?? 0) >= rcl) {
+            rcl = s.level ?? 0;
+            rclProg = s.progress ?? 0;
+          }
+          if (s.pos.roomName === effectiveRoomName) {
+            const activeSm = (s.safeMode ?? 0) > 0;
+            if (activeSm && !prevSafeModeActive) safeModesUsed++;
+            prevSafeModeActive = activeSm;
+            const availDelta = Math.max(0, initialSafeModeAvail - (s.safeModeAvailable ?? 0));
+            if (availDelta > safeModesUsed) safeModesUsed = availDelta;
+          }
+        }
+      } else if (s.ownerId === "red" && s.structureType === "spawn") {
+        redSpawns++;
+      }
+    }
+
+    if (initialBlueRamparts > 0) {
+      lastLowestRampartHits = blueRamparts < initialBlueRamparts ? 0 : (lowestRampart === Infinity ? 0 : lowestRampart);
+    }
+
+    let justBreached = false;
+    if (firstBreachTick === null && (hostileBreachedInterior || (initialBlueRamparts > 0 && blueRamparts < initialBlueRamparts))) {
       firstBreachTick = world.time;
+      justBreached = true;
+    }
+    if (coreLostTick === null && initialCoreIds.size > 0 && coreAliveCount < initialCoreIds.size) {
+      coreLostTick = world.time;
     }
     if (towerDepletedTick === null && spec.goal === "defense" && towerEnergyTotal < 10) {
       towerDepletedTick = world.time;
     }
 
-    if (opts.snapshotEvery && opts.snapshotEvery > 0 && world.time % opts.snapshotEvery === 0) {
+    if (justBreached && opts.snapshotsDir) {
+      saveSnap("breach");
+    } else if (opts.snapshotEvery && opts.snapshotEvery > 0 && world.time % opts.snapshotEvery === 0) {
       saveSnap(`tick${world.time}`);
     }
 
@@ -594,14 +821,6 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
     if (world.time % 25 === 0) {
       const bL = world.factions["blue"]?.ledger;
-      let rcl = 0;
-      let rclProg = 0;
-      for (const s of Object.values(world.structures)) {
-        if (s.ownerId === "blue" && s.structureType === "controller" && (s.level ?? 0) >= rcl) {
-          rcl = s.level ?? 0;
-          rclProg = s.progress ?? 0;
-        }
-      }
       timeseries.push({
         tick: world.time,
         metrics: {
@@ -610,6 +829,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           greenAlive,
           blueSpawns,
           towerEnergyTotal,
+          lowestRampartHits: lastLowestRampartHits,
           rcl,
           rclProgress: rclProg,
           energyHarvested: bL?.energyHarvested ?? 0,
@@ -624,8 +844,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       });
     }
 
-    if (spec.goal === "defense") {
-      if (redAlive === 0 && !scheduler.hasPendingWaves(world.time)) {
+    if (spec.goal === "defense" && !spec.disableEarlyStop) {
+      if (redAlive === 0 && redPowerAlive === 0 && redSpawns === 0 && !scheduler.hasPendingWaves(world.time)) {
         winner = "blue";
         outcome = "held";
         terminationReason = "raiders_eliminated";
@@ -661,8 +881,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     return false;
   };
 
+  const hasAsyncDriver = drivers.some((d) => Boolean(d.isAsync));
+
   try {
-    if (engineMode === "fast" && shadowEvery === 0) {
+    if (engineMode === "fast" && shadowEvery === 0 && !hasAsyncDriver) {
       // High-speed synchronous path with ~100-tick batched watchdog (U2)
       const watch = runTicksWithWatchdog({
         world,
@@ -687,14 +909,17 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         if (errors.length < 20) errors.push(e);
       }
     } else {
-      // Async path for --engine reference or --shadow N differential verification
+      // Async path for isolated seats, --engine reference, or --shadow N differential verification
       for (let t = 0; t < spec.maxTicks; t++) {
-        const evErrors = scheduler.processTick(world, driversByFaction);
+        const evErrors = hasAsyncDriver
+          ? await scheduler.processTickAsync(world, driversByFaction)
+          : scheduler.processTick(world, driversByFaction);
         for (const e of evErrors) {
           if (errors.length < 20) errors.push(e);
         }
         for (const drv of drivers) {
-          const res = drv.runTick(world);
+          const res = await drv.runTick(world);
+          trackDefenderCpuSample(drv.factionId, res);
           if (res.error && errors.length < 20) errors.push(`t=${world.time} [${drv.factionId}]: ${res.error}`);
         }
         const eStart = performance.now();
@@ -729,6 +954,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           }
           const activeRooms = new Set<string>();
           for (const c of Object.values(world.creeps)) activeRooms.add(c.pos.roomName);
+          for (const pc of Object.values(world.powerCreeps)) {
+            if (pc.pos) activeRooms.add(pc.pos.roomName);
+          }
           for (const s of Object.values(world.structures)) {
             if (
               s.ownerId ||
@@ -765,8 +993,6 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
             refResults.push({ rn, refObjects });
           }
           runRefereeMarketTick(refResults.map((r) => r.refObjects), world.time, Object.keys(world.rooms));
-          // Advance world.time BEFORE converting referee absolute timestamps (spawnTime,
-          // ageTime, downgradeTime, cooldownTime, decayTime) back to relative ticks!
           world.time += 1;
           const allInterRoom: InterRoomMove[] = [];
           for (const { rn, refObjects } of refResults) {
@@ -783,6 +1009,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           if (doShadow) {
             const activeRooms = new Set<string>();
             for (const c of Object.values(world.creeps)) activeRooms.add(c.pos.roomName);
+            for (const pc of Object.values(world.powerCreeps)) {
+              if (pc.pos) activeRooms.add(pc.pos.roomName);
+            }
+            for (const nk of Object.values(world.nukes)) activeRooms.add(nk.pos.roomName);
             for (const s of Object.values(world.structures)) {
               if (s.ownerId || s.structureType === "road" || s.structureType === "container" || s.structureType === "rampart") {
                 activeRooms.add(s.pos.roomName);
@@ -831,8 +1061,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       }
     }
 
-    if (opts.snapshotsDir && snapshots.length === 0) {
-      saveSnap("final");
+    if (opts.snapshotsDir) {
+      if (spec.goal === "defense") {
+        saveSnap("end");
+      } else if (snapshots.length === 0) {
+        saveSnap("final");
+      }
     }
   } finally {
     for (const drv of drivers) drv.dispose?.();
@@ -848,11 +1082,21 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const blueDmg = (bL?.damageDealtCreeps ?? 0) + (bL?.damageDealtStructures ?? 0);
   const redDmg = (rL?.damageDealtCreeps ?? 0) + (rL?.damageDealtStructures ?? 0);
   const blueBodyCost = bL?.bodyEnergyCost ?? 0;
+  const spawnEnergySpent = Math.max(0, blueBodyCost - initialBlueBodyCost);
   const blueBoostCost = bL?.boostMineralCost ?? 0;
   const blueTowerEnergy = bL?.towerEnergySpent ?? 0;
   const blueHarvested = bL?.energyHarvested ?? 0;
   const blueMinerals = bL?.mineralsHarvested ?? 0;
   const blueStructLost = bL?.structuresLost ?? 0;
+  const structuresLostByType: Record<string, number> = {};
+  for (const [sid, st] of initialDefenderStructTypes.entries()) {
+    if (!world.structures[sid]) {
+      structuresLostByType[st] = (structuresLostByType[st] ?? 0) + 1;
+    }
+  }
+  const attackerLosses = Object.values(world.factions)
+    .filter((f) => !f.isNpc && !isFriendly(world, defenderId, f.id))
+    .reduce((acc, f) => acc + f.ledger.creepsLost, 0);
 
   let rclReached = 0;
   let rclProgress = 0;
@@ -874,7 +1118,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
   if (spec.goal === "defense") {
     if (winner === "blue") {
-      netEfficiencyScore = Number((1000 - blueStructLost * 150 - blueTowerEnergy * 0.05 - blueBodyCost * 0.1).toFixed(2));
+      netEfficiencyScore = Number((1000 - blueStructLost * 150 - blueTowerEnergy * 0.05 - spawnEnergySpent * 0.1).toFixed(2));
       failureDiagnosis = `Held room; raiders eliminated at tick ${world.time} (lost ${blueStructLost} structures, spent ${blueTowerEnergy} tower energy).`;
     } else if (winner === "red") {
       netEfficiencyScore = Number((-500 - blueStructLost * 100 - redDmg * 0.001).toFixed(2));
@@ -883,7 +1127,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       failureDiagnosis = `${breachNote}${towerNote}all spawns destroyed at tick ${world.time}.`;
     } else {
       netEfficiencyScore = Number((100 + blueDmg * 0.01 - blueStructLost * 150 - blueTowerEnergy * 0.05).toFixed(2));
-      failureDiagnosis = `${firstBreachTick ? `Rampart breached at tick ${firstBreachTick}; ` : "Walls held; "}fight timed out at tick ${world.time}.`;
+      failureDiagnosis = `${firstBreachTick ? `Breached at tick ${firstBreachTick}; ` : "Walls held; "}fight timed out at tick ${world.time}.`;
     }
   } else if (spec.goal === "keeper_harvest") {
     const resourceValue = blueHarvested + blueMinerals * 5;
@@ -919,6 +1163,18 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const avgModelCpu = ticksRun > 0 ? (bL?.modelCpuTotal ?? 0) / ticksRun : 0;
   const avgWallMs = ticksRun > 0 ? (bL?.jsCpuTotalMs ?? 0) / ticksRun : 0;
   const avgCpuMs = cpuMode === "model" ? avgModelCpu : avgWallMs;
+  if (maxDefenderModelCpu === 0 && modelSamples.length > 0) {
+    for (const s of modelSamples) if (s > maxDefenderModelCpu) maxDefenderModelCpu = s;
+  }
+  if (maxDefenderWallMs === 0 && samples.length > 0) {
+    for (const s of samples) if (s > maxDefenderWallMs) maxDefenderWallMs = s;
+  }
+  const defenderCpu: DefenderCpuSummary = {
+    avgModel: Number(avgModelCpu.toFixed(4)),
+    maxModel: Number(maxDefenderModelCpu.toFixed(4)),
+    avgWall: Number(avgWallMs.toFixed(4)),
+    maxWall: Number(maxDefenderWallMs.toFixed(4)),
+  };
   const botTimeMs = Number(
     Object.values(world.factions).reduce((acc, f) => acc + f.ledger.jsCpuTotalMs, 0).toFixed(2),
   );
@@ -989,6 +1245,15 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       remoteEnergyDelivered: scheduler.remoteEnergyDelivered,
       consoleResults: scheduler.consoleResults,
       flagsPlaced: scheduler.flagsPlaced,
+      breachTick: firstBreachTick,
+      coreLostTick,
+      structuresLostByType,
+      lowestRampartHits: lastLowestRampartHits,
+      spawnEnergySpent,
+      safeModesUsed,
+      attackerLosses,
+      defenderCpu,
+      ...(containmentLevel ? { containmentLevel } : {}),
       ...(loadedStamp ? { loadedStamp } : {}),
     }),
     timeseries,
@@ -997,6 +1262,19 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     attackerSupplyCost: scheduler.attackerSupplyCost,
     remoteEnergyDelivered: scheduler.remoteEnergyDelivered,
     consoleResults: scheduler.consoleResults,
+    breachTick: firstBreachTick,
+    coreLostTick,
+    structuresLostByType,
+    lowestRampartHits: lastLowestRampartHits,
+    spawnEnergySpent,
+    safeModesUsed,
+    attackerLosses,
+    defenderCpu,
+    matchKey: spec.matchKey ?? null,
+    mapId: spec.mapIdLabel ?? loadedStamp?.mapId ?? spec.mapId ?? null,
+    shapeTags: spec.shapeTags ?? [],
+    isHoldout: Boolean(spec.isHoldout),
+    ...(containmentLevel ? { containmentLevel } : {}),
     ...(loadedStamp ? { loadedStamp } : {}),
   };
 }

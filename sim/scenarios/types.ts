@@ -56,6 +56,32 @@ export type ScriptedEvent =
       travelDistance?: number;
       creeps: WaveCreepSpec[];
     }
+  | {
+      tick: number;
+      kind: "spawn_power_creep";
+      ownerId?: string;
+      seat?: string;
+      roomName?: string;
+      name: string;
+      className?: string;
+      level?: number;
+      x?: number;
+      y?: number;
+      edge?: "top" | "right" | "bottom" | "left";
+      ops?: number;
+      powers?: Record<number, number>;
+    }
+  | {
+      tick: number;
+      kind: "spawn_nuke";
+      ownerId?: string;
+      seat?: string;
+      roomName?: string;
+      launchRoomName?: string;
+      x: number;
+      y: number;
+      timeToLand: number;
+    }
   | { tick: number; kind?: "console"; seat: string; console: string }
   | {
       tick: number;
@@ -125,6 +151,12 @@ export interface ScenarioSpec {
   supply?: DefenderSupplySpec;
   roomStatus?: Record<string, RoomStatusInfo>;
   offline?: boolean;
+  disableEarlyStop?: boolean;
+  unsafeOpponents?: boolean;
+  matchKey?: string;
+  mapIdLabel?: string;
+  shapeTags?: string[];
+  isHoldout?: boolean;
 }
 
 export interface SweepConfigFile {

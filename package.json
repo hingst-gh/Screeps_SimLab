@@ -12,7 +12,8 @@
     "sim:test": "node --no-warnings --test sim/tests/*.test.ts",
     "sim:typecheck": "tsc -p tsconfig.sim.json",
     "sim:fuzz": "node --no-warnings sim/referee/fuzzer.ts",
-    "sim:bench": "node --no-warnings sim/bench.ts"
+    "sim:bench": "node --no-warnings sim/bench.ts",
+    "siege": "node --no-warnings sim/cli.ts siege-matrix"
   },
   "dependencies": {
     "@screeps/common": "2.17.1",

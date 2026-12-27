@@ -1,0 +1,28 @@
+{
+  "routine": {
+    "description": "Cloud Linux 4-core routine run (~1h budget): 2 designs x 4 opponents x 4 maps x 2 seeds = 64 matches, tuning set rotated by date.",
+    "designs": 2,
+    "opponents": 4,
+    "maps": 4,
+    "seeds": 2,
+    "ticks": 20000,
+    "boostTier": 3,
+    "size": 1,
+    "includeHoldout": false,
+    "rotateByDate": true,
+    "workers": 4
+  },
+  "full": {
+    "description": "Full PC optimization run: all designs x full pool (incl. holdout) x all maps x 3 seeds on all cores.",
+    "designs": "all",
+    "opponents": "all",
+    "maps": "all",
+    "seeds": 3,
+    "ticks": 20000,
+    "boostTier": 3,
+    "size": 1,
+    "includeHoldout": true,
+    "rotateByDate": false,
+    "workers": "all"
+  }
+}

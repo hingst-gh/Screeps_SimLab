@@ -68,6 +68,19 @@ export interface RunInsert {
   bot_errors_json: string;
   notify_json: string;
   final_stats_json: string;
+  breach_tick?: number | null;
+  core_lost_tick?: number | null;
+  lowest_rampart_hits?: number | null;
+  spawn_energy_spent?: number;
+  safe_modes_used?: number;
+  attacker_losses?: number;
+  attacker_cost_json?: string;
+  defender_cpu_avg?: number;
+  defender_cpu_max?: number;
+  match_key?: string | null;
+  map_id?: string | null;
+  shape_tags_json?: string;
+  is_holdout?: number;
 }
 
 const ALLOWED_SORT_COLS = new Set([
@@ -92,6 +105,11 @@ const ALLOWED_SORT_COLS = new Set([
   "avg_wall_ms",
   "p95_cpu_ms",
   "rcl_reached",
+  "breach_tick",
+  "core_lost_tick",
+  "lowest_rampart_hits",
+  "spawn_energy_spent",
+  "attacker_losses",
   "id",
 ]);
 
@@ -176,6 +194,19 @@ export class SimDatabase {
         bot_errors_json TEXT NOT NULL DEFAULT '[]',
         notify_json TEXT NOT NULL DEFAULT '[]',
         final_stats_json TEXT NOT NULL,
+        breach_tick INTEGER,
+        core_lost_tick INTEGER,
+        lowest_rampart_hits INTEGER,
+        spawn_energy_spent INTEGER NOT NULL DEFAULT 0,
+        safe_modes_used INTEGER NOT NULL DEFAULT 0,
+        attacker_losses INTEGER NOT NULL DEFAULT 0,
+        attacker_cost_json TEXT NOT NULL DEFAULT '{}',
+        defender_cpu_avg REAL NOT NULL DEFAULT 0,
+        defender_cpu_max REAL NOT NULL DEFAULT 0,
+        match_key TEXT,
+        map_id TEXT,
+        shape_tags_json TEXT NOT NULL DEFAULT '[]',
+        is_holdout INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (experiment_id) REFERENCES experiments(id)
       );
 
@@ -240,6 +271,19 @@ export class SimDatabase {
       ["bot_console_json", "TEXT NOT NULL DEFAULT '[]'"],
       ["bot_errors_json", "TEXT NOT NULL DEFAULT '[]'"],
       ["notify_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["breach_tick", "INTEGER"],
+      ["core_lost_tick", "INTEGER"],
+      ["lowest_rampart_hits", "INTEGER"],
+      ["spawn_energy_spent", "INTEGER NOT NULL DEFAULT 0"],
+      ["safe_modes_used", "INTEGER NOT NULL DEFAULT 0"],
+      ["attacker_losses", "INTEGER NOT NULL DEFAULT 0"],
+      ["attacker_cost_json", "TEXT NOT NULL DEFAULT '{}'"],
+      ["defender_cpu_avg", "REAL NOT NULL DEFAULT 0"],
+      ["defender_cpu_max", "REAL NOT NULL DEFAULT 0"],
+      ["match_key", "TEXT"],
+      ["map_id", "TEXT"],
+      ["shape_tags_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["is_holdout", "INTEGER NOT NULL DEFAULT 0"],
     ];
     for (const [col, spec] of additions) {
       if (!existingCols.has(col)) {
@@ -295,7 +339,10 @@ export class SimDatabase {
         net_efficiency_score, rcl_reached, rcl_progress,
         avg_cpu_ms, avg_model_cpu, avg_wall_ms, p95_cpu_ms,
         non_deterministic, pathfinder_fallback, rule_diffs_count,
-        bot_console_json, bot_errors_json, notify_json, final_stats_json
+        bot_console_json, bot_errors_json, notify_json, final_stats_json,
+        breach_tick, core_lost_tick, lowest_rampart_hits, spawn_energy_spent, safe_modes_used,
+        attacker_losses, attacker_cost_json, defender_cpu_avg, defender_cpu_max,
+        match_key, map_id, shape_tags_json, is_holdout
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
@@ -307,6 +354,9 @@ export class SimDatabase {
         ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?, ?
       )
     `);
@@ -322,6 +372,10 @@ export class SimDatabase {
       run.avg_cpu_ms, run.avg_model_cpu, run.avg_wall_ms, run.p95_cpu_ms,
       run.non_deterministic, run.pathfinder_fallback, run.rule_diffs_count,
       run.bot_console_json, run.bot_errors_json, run.notify_json, run.final_stats_json,
+      run.breach_tick ?? null, run.core_lost_tick ?? null, run.lowest_rampart_hits ?? null,
+      run.spawn_energy_spent ?? 0, run.safe_modes_used ?? 0, run.attacker_losses ?? 0,
+      run.attacker_cost_json ?? "{}", run.defender_cpu_avg ?? 0, run.defender_cpu_max ?? 0,
+      run.match_key ?? null, run.map_id ?? null, run.shape_tags_json ?? "[]", run.is_holdout ?? 0,
     );
     return Number(res.lastInsertRowid);
   }
@@ -494,6 +548,24 @@ export class SimDatabase {
     };
   }
 
+  getCompletedMatchKeys(): Set<string> {
+    const rows = this.db
+      .prepare("SELECT DISTINCT match_key FROM runs WHERE match_key IS NOT NULL AND match_key != ''")
+      .all() as Array<{ match_key: string }>;
+    return new Set(rows.map((r) => r.match_key));
+  }
+
+  getRunsByMatchKeys(keys: string[]): any[] {
+    if (keys.length === 0) return [];
+    const out: any[] = [];
+    const stmt = this.db.prepare("SELECT * FROM runs WHERE match_key = ? ORDER BY id DESC LIMIT 1");
+    for (const k of keys) {
+      const row = stmt.get(k);
+      if (row) out.push(row);
+    }
+    return out;
+  }
+
   runRawReadOnlyQuery(sql: string): any[] {
     const trimmed = sql.trim().replace(/;+$/, "");
     if (!/^(SELECT|WITH|EXPLAIN|PRAGMA)\b/i.test(trimmed)) {
@@ -504,5 +576,110 @@ export class SimDatabase {
 
   close(): void {
     this.db.close();
+  }
+}
+
+export function mergeDatabases(
+  aPath: string,
+  bPath: string,
+  outPath: string,
+): { outPath: string; experimentsCopied: number; runsCopied: number; duplicatesSkipped: number } {
+  const dst = new SimDatabase(outPath);
+  const srcA = new SimDatabase(aPath);
+  const srcB = new SimDatabase(bPath);
+  const seenKeys = dst.getCompletedMatchKeys();
+  let experimentsCopied = 0;
+  let runsCopied = 0;
+  let duplicatesSkipped = 0;
+
+  const copyFrom = (src: SimDatabase) => {
+    const exps = src.runRawReadOnlyQuery("SELECT * FROM experiments ORDER BY id ASC");
+    const expMap = new Map<number, number>();
+    for (const e of exps) {
+      let cfg: Record<string, any> = {};
+      try { cfg = JSON.parse(e.config_json || "{}"); } catch { cfg = {}; }
+      const newExpId = dst.createExperiment({
+        name: e.name,
+        suite: e.suite,
+        executionMode: e.execution_mode,
+        workers: e.workers,
+        config: cfg,
+      });
+      if (e.summary_json) {
+        try { dst.finalizeExperiment(newExpId, JSON.parse(e.summary_json)); } catch { /* ignore */ }
+      }
+      expMap.set(e.id, newExpId);
+      experimentsCopied++;
+    }
+
+    const runs = src.runRawReadOnlyQuery("SELECT * FROM runs ORDER BY id ASC");
+    for (const r of runs) {
+      if (r.match_key && seenKeys.has(r.match_key)) {
+        duplicatesSkipped++;
+        continue;
+      }
+      const newExpId = expMap.get(r.experiment_id) ?? dst.createExperiment({
+        name: "merged",
+        suite: "siege",
+        executionMode: r.execution_mode ?? "auto",
+        workers: 1,
+        config: {},
+      });
+      const newRunId = dst.insertRun({
+        ...r,
+        experiment_id: newExpId,
+      });
+      if (r.match_key) seenKeys.add(r.match_key);
+      runsCopied++;
+
+      const ts = src.runRawReadOnlyQuery(`SELECT tick, metrics_json FROM run_timeseries WHERE run_id = ${Number(r.id)} ORDER BY id ASC`);
+      if (ts.length > 0) {
+        dst.insertTimeseriesBatch(
+          newRunId,
+          ts.map((row) => ({ tick: row.tick, metrics: JSON.parse(row.metrics_json || "{}") })),
+        );
+      }
+      const diffs = src.runRawReadOnlyQuery(`SELECT tick, room_name, object_id, object_type, field, fast_value, ref_value, intents_json FROM rule_diffs WHERE run_id = ${Number(r.id)} ORDER BY id ASC`);
+      if (diffs.length > 0) {
+        const parseVal = (v: string | null) => {
+          if (v === null || v === "undefined") return undefined;
+          try { return JSON.parse(v); } catch { return v; }
+        };
+        dst.insertRuleDiffsBatch(
+          newRunId,
+          diffs.map((d) => ({
+            tick: d.tick,
+            roomName: d.room_name,
+            objectId: d.object_id,
+            objectType: d.object_type,
+            field: d.field,
+            fastValue: parseVal(d.fast_value),
+            refValue: parseVal(d.ref_value),
+            intents: JSON.parse(d.intents_json || "[]"),
+          })),
+        );
+      }
+      const snaps = src.runRawReadOnlyQuery(`SELECT tick, room_name, label, png_path, svg_path FROM snapshots WHERE run_id = ${Number(r.id)} ORDER BY id ASC`);
+      for (const s of snaps) {
+        dst.insertSnapshot({
+          runId: newRunId,
+          tick: s.tick,
+          roomName: s.room_name,
+          label: s.label,
+          pngPath: s.png_path,
+          svgPath: s.svg_path,
+        });
+      }
+    }
+  };
+
+  try {
+    copyFrom(srcA);
+    copyFrom(srcB);
+    return { outPath, experimentsCopied, runsCopied, duplicatesSkipped };
+  } finally {
+    srcA.close();
+    srcB.close();
+    dst.close();
   }
 }

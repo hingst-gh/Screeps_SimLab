@@ -35,6 +35,31 @@ npm run sim -- run economy --bot /path/to/dist/main.js --ticks 1000 --shadow 50 
 npm run sim -- run arena --bot /path/to/dist/main.js --opponent /path/to/opp.js --mode vm --ticks 3000 --json
 npm run sim -- run defense-matrix --scripted-baseline --limit 2 --ticks 200 --snapshot-every 50
 npm run sim -- compare <expA> <expB> --json
+# Run siege-matrix (Step 7)
+npm run siege -- --profile routine --out sim/data/siege
+npm run siege -- --base base.json --ramparts a.json,b.json,c.json --attacks melee-breach,ranged-quad,dismantler,tower-drain --seeds 3 --ticks 20000
+npm run siege -- --profile routine --resume sim/data/siege/siege.sqlite
+npm run siege -- merge pc.sqlite cloud.sqlite --out combined.sqlite
+npm run sim -- pool add --name v-prev --bundle /path/to/dist/main.js
+npm run sim -- plan-base --map gen-open-02 --seat /path/to/dist/main.js --rcl 8 --out out-base.json
+```
+
+## Untrusted Opponent Containment
+
+`opponent:` seats never run in fast in-process mode. They run inside a separate OS process (`sim/runtime/isolatedSeatWorker.ts`) hosted by `IsolatedSeatDriver` with a scrubbed environment (`PATH` and temp `HOME` only — zero `TOKEN`/`KEY`/`SECRET`/`PASSWORD`/`AUTH` variables).
+
+| Mode | File Write | File Read | Child Process / Workers | Network | Notes |
+|---|---|---|---|---|---|
+| Fast in-process (`--mode fast`) | Refused for `opponent:` | Refused | Refused | Refused | Owner's own bundle and scripted plans only |
+| `node --permission` | Blocked | Bundle + `sim/` + `node_modules/` only | Blocked | OS-level only | Native addons disabled (`--allow-addons` omitted) |
+| `unshare --net` (or `--user --net`) + `node --permission` | Blocked | Bundle + `sim/` + `node_modules/` only | Blocked | **Blocked (`ENETUNREACH`)** | Default on Linux cloud containers |
+| Network-disabled container (Docker) | Read-only `/work` mount | Mounted workspace only | Blocked by `--permission` | **Disabled (`--network none`)** | **Required on Windows**; recommended in CI |
+
+Windows / CI one-liner (builds from [Dockerfile](Dockerfile) and runs with networking disabled):
+
+```bash
+docker build -t screeps-simlab .
+docker run --rm --network none -v "${PWD}:/work:ro" -v "${PWD}/sim-out:/out" screeps-simlab siege-matrix --profile routine --out /out --offline
 ```
 
 See `sim/bots/README.md` for adding opponent bots.

@@ -2919,7 +2919,7 @@ function resolveNukeImpact(
     } else {
       const f = world.factions[c.ownerId];
       if (f && c.ownerId !== "Invader" && c.ownerId !== "Source Keeper") {
-        f.ledger.creepsLost += c.body.length;
+        f.ledger.creepsLost++;
       }
       logEvent(world, rn, C.EVENT_OBJECT_DESTROYED, c.id, { type: "creep" });
       delete world.creeps[id];

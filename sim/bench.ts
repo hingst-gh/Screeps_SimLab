@@ -223,6 +223,37 @@ async function main() {
     });
   }
 
+  const raiderBot = resolve("sim/bots/raider-bot/main.js");
+  if (existsSync(raiderBot)) {
+    try {
+      const isoSpec = buildSuite("arena", {
+        botPath: raiderBot,
+        opponentPaths: [raiderBot],
+        limit: 1,
+        maxTicks: 200,
+        mode: "vm",
+      })[0];
+      if (isoSpec.factions[1]) {
+        isoSpec.factions[1] = { ...isoSpec.factions[1], isOpponent: true };
+      }
+      isoSpec.unsafeOpponents = false;
+      const isoRes = await runMatch(isoSpec);
+      rows.push({
+        benchmark: "2 seats (1 isolated opponent process, 200t)",
+        ticksPerSec: isoRes.ticksPerSec,
+        target: "measure",
+        notes: isoRes.containmentLevel ?? "isolated",
+      });
+    } catch (err: any) {
+      rows.push({
+        benchmark: "2 seats (1 isolated opponent process, 200t)",
+        ticksPerSec: 0,
+        target: "measure",
+        notes: `skipped: ${String(err?.message ?? err).slice(0, 48)}`,
+      });
+    }
+  }
+
   console.table(rows);
   process.exit(0);
 }

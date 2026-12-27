@@ -74,9 +74,10 @@ export interface TickRunResult {
 
 export interface BotDriver {
   readonly factionId: string;
-  readonly kind: "fast" | "vm" | "scripted";
-  runTick(world: WorldState): TickRunResult;
-  evalConsole?(code: string, world: WorldState): { ok: boolean; value?: any; error?: string };
+  readonly kind: "fast" | "vm" | "scripted" | "isolated";
+  readonly isAsync?: boolean;
+  runTick(world: WorldState): TickRunResult | Promise<TickRunResult>;
+  evalConsole?(code: string, world: WorldState): { ok: boolean; value?: any; error?: string } | Promise<{ ok: boolean; value?: any; error?: string }>;
   resetGlobal?(world: WorldState): void;
   flushMemory?(world?: WorldState): string;
   inspectGlobal?(expr: string): any;
@@ -283,7 +284,7 @@ export function runTicksWithWatchdog(opts: {
           const drv = opts.drivers[di];
           activeFactionId = drv.factionId;
           inBotCode = true;
-          const res = drv.runTick(opts.world);
+          const res = drv.runTick(opts.world) as TickRunResult;
           inBotCode = false;
           if (res.error && errors.length < 20) {
             errors.push(`t=${opts.world.time} [${drv.factionId}]: ${res.error}`);
@@ -1022,7 +1023,8 @@ export type ScriptedBehavior =
   | "kiter_duo"
   | "keeper_hunter"
   | "ally_defender"
-  | "tower_defender";
+  | "tower_defender"
+  | "tower_only";
 
 export class ScriptedActorDriver implements BotDriver {
   readonly factionId: string;
@@ -1051,6 +1053,15 @@ export class ScriptedActorDriver implements BotDriver {
 
   runTick(world: WorldState): TickRunResult {
     this.worldRef = world;
+    if (this.behavior === "tower_only") {
+      const t0 = performance.now();
+      const intentCount = this.runTowerOnly(world);
+      const jsCpuMs = Math.max(0, performance.now() - t0);
+      const intentCpu = intentCount * 0.2;
+      const modelCpu = intentCpu;
+      const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, "model");
+      return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount };
+    }
     const start = performance.now();
     const visible = computeFactionVision(world, this.factionId);
     const ctx = this.realm.buildTickContext({
@@ -1076,6 +1087,61 @@ export class ScriptedActorDriver implements BotDriver {
     const { intentCount, intentCpu, modelCpu } = ctx.getTickIntentStats();
     const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, "model");
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount };
+  }
+
+  private runTowerOnly(world: WorldState): number {
+    // Fast direct scan skipping API wrapper creation; deterministic target tie-break:
+    // highest active HEAL parts -> lowest hits -> closest range -> lowest id.
+    let intents = 0;
+    const hostilesByRoom = new Map<string, Array<{ id: string; x: number; y: number; healParts: number; hits: number }>>();
+    for (const id in world.creeps) {
+      const c = world.creeps[id];
+      if (c.spawning || c.ownerId === this.factionId) continue;
+      if (c.ownerId === "Source Keeper" || c.ownerId === "Invader") continue;
+      let healParts = 0;
+      for (let i = 0; i < c.body.length; i++) {
+        if (c.body[i].type === "heal" && c.body[i].hits > 0) healParts++;
+      }
+      let arr = hostilesByRoom.get(c.pos.roomName);
+      if (!arr) {
+        arr = [];
+        hostilesByRoom.set(c.pos.roomName, arr);
+      }
+      arr.push({ id: c.id, x: c.pos.x, y: c.pos.y, healParts, hits: c.hits });
+    }
+    if (hostilesByRoom.size === 0) return 0;
+
+    for (const id in world.structures) {
+      const s = world.structures[id];
+      if (s.structureType !== "tower" || s.ownerId !== this.factionId || (s.store.energy ?? 0) < 10) continue;
+      const hostiles = hostilesByRoom.get(s.pos.roomName);
+      if (!hostiles || hostiles.length === 0) continue;
+      let best = hostiles[0];
+      let bestDist = Math.max(Math.abs(best.x - s.pos.x), Math.abs(best.y - s.pos.y));
+      for (let i = 1; i < hostiles.length; i++) {
+        const h = hostiles[i];
+        const d = Math.max(Math.abs(h.x - s.pos.x), Math.abs(h.y - s.pos.y));
+        if (
+          h.healParts > best.healParts ||
+          (h.healParts === best.healParts && (
+            h.hits < best.hits ||
+            (h.hits === best.hits && (d < bestDist || (d === bestDist && h.id < best.id)))
+          ))
+        ) {
+          best = h;
+          bestDist = d;
+        }
+      }
+      world.intents.push({
+        factionId: this.factionId,
+        kind: "tower_attack",
+        actorId: s.id,
+        args: { targetId: best.id },
+        seq: world.intentSeq++,
+      });
+      intents++;
+    }
+    return intents;
   }
 
   private runTowerDefender(Game: any): void {

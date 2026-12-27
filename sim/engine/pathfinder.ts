@@ -102,7 +102,7 @@ try {
   nativePf = require("@xxscreeps/pathfinder") as NativePf;
 } catch (err: any) {
   fallbackUsed = true;
-  if (!fallbackWarned) {
+  if (!fallbackWarned && process.env.SIM_ISOLATED_SEAT !== "1") {
     fallbackWarned = true;
     console.warn(
       `[SimLab] Warning: @xxscreeps/pathfinder could not load (${err?.message ?? err}); using JS fallback pathfinder.`,
