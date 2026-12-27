@@ -950,6 +950,9 @@ export function createScreepsRealm(params: {
       if (this.store.energy < C.NUKER_ENERGY_CAPACITY || (this.store.G ?? 0) < C.NUKER_GHODIUM_CAPACITY) {
         return C.ERR_NOT_ENOUGH_RESOURCES;
       }
+      if (!pos || !Number.isInteger(pos.x) || !Number.isInteger(pos.y) || pos.x < 0 || pos.x > 49 || pos.y < 0 || pos.y > 49 || typeof pos.roomName !== "string" || !/^(W|E)\d+(S|N)\d+$/.test(pos.roomName)) {
+        return C.ERR_INVALID_ARGS;
+      }
       if (getRoomLinearDistance(this.pos.roomName, pos.roomName) > C.NUKE_RANGE) {
         return C.ERR_NOT_IN_RANGE;
       }

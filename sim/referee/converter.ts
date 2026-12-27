@@ -12,6 +12,8 @@ import {
   type CreepState,
   type StructureState,
   type TombstoneState,
+  type RuinState,
+  type NukeState,
   type ConstructionSiteState,
 } from "../engine/worldState.ts";
 import { loadReferenceEngine } from "./loadEngine.ts";
@@ -319,6 +321,19 @@ export function worldRoomToEnginePayload(
     };
   }
 
+  for (const n of Object.values(world.nukes)) {
+    if (n.pos.roomName !== roomName) continue;
+    roomObjects[n.id] = {
+      _id: n.id,
+      type: "nuke",
+      room: roomName,
+      x: n.pos.x,
+      y: n.pos.y,
+      landTime: gameTime + n.timeToLand,
+      launchRoomName: n.launchRoomName,
+    };
+  }
+
   const userIntents: Record<string, { objects: Record<string, Record<string, any>> }> = {};
   const ensureUserObj = (factionId: string, actorId: string) => {
     const uid = toRefUserId(factionId);
@@ -568,6 +583,7 @@ export function applyRefereeObjectsToWorld(
   roomName: string,
   refObjects: Record<string, any>,
   intentsForLedger?: IntentRecord[],
+  crossRoomNewNukeIds?: Set<string>,
 ): InterRoomMove[] {
   const interRoomMoves: InterRoomMove[] = [];
 
@@ -603,6 +619,11 @@ export function applyRefereeObjectsToWorld(
   }
   for (const [id, ru] of Object.entries(world.ruins)) {
     if (ru.pos.roomName === roomName) delete world.ruins[id];
+  }
+  for (const [id, n] of Object.entries(world.nukes)) {
+    if (n.pos.roomName === roomName && (!crossRoomNewNukeIds || !crossRoomNewNukeIds.has(id))) {
+      delete world.nukes[id];
+    }
   }
 
   for (const [id, o] of Object.entries(refObjects)) {
@@ -742,6 +763,17 @@ export function applyRefereeObjectsToWorld(
         ticksToDecay: Math.max(0, (o.decayTime ?? world.time) - world.time),
         store: { ...(o.store ?? {}) },
       };
+    } else if (o.type === "nuke") {
+      world.nukes[id] = {
+        id,
+        pos: { x: o.x, y: o.y, roomName: o.room },
+        launchRoomName: o.launchRoomName ?? roomName,
+        ownerId: fromRefUserId(o.user) ?? "blue",
+        timeToLand: Math.max(0, (o.landTime ?? world.time) - world.time),
+      };
+      if (crossRoomNewNukeIds && o.room !== roomName) {
+        crossRoomNewNukeIds.add(id);
+      }
     } else if (o.type === "flag") {
       // flags tracked separately
     } else {
@@ -909,6 +941,8 @@ export function diffRoomStates(
       rs.type === "energy" ||
       rs.type === "tombstone" ||
       rs.type === "ruin" ||
+      rs.type === "nuke" ||
+      rs.type === "powerCreep" ||
       rs.type === "flag"
     ) continue;
     let fs: StructureState | undefined = fastWorld.structures[rs._id];
@@ -969,6 +1003,12 @@ export function diffRoomStates(
     }
     if (rs.type === "tower" || rs.type === "spawn" || rs.type === "extension") {
       push(rs._id, rs.type, "store.energy", fs.store.energy ?? 0, rs.store?.energy ?? 0);
+    }
+    if (rs.type === "nuker") {
+      push(rs._id, rs.type, "store.energy", fs.store.energy ?? 0, rs.store?.energy ?? 0);
+      push(rs._id, rs.type, "store.G", fs.store.G ?? 0, rs.store?.G ?? 0);
+      const refCd = rs.cooldownTime != null && rs.cooldownTime > tick + 1 ? rs.cooldownTime - (tick + 1) : 0;
+      push(rs._id, rs.type, "cooldown", fs.cooldown ?? 0, refCd);
     }
   }
 
@@ -1088,6 +1128,52 @@ export function diffRoomStates(
         fastValue: true, refValue: false, intents: [],
       });
     }
+  }
+
+  // C8: Compare ruins (verifies nuke destroys structures with NO ruins)
+  const fastRuins = Object.values(fastWorld.ruins).filter((r) => r.pos.roomName === roomName);
+  const refRuins = Object.values(refObjects).filter((o: any) => o && o.type === "ruin");
+  const matchedFastRuins = new Set<string>();
+  for (const rr of refRuins) {
+    let fr: RuinState | undefined = fastWorld.ruins[rr._id];
+    if (!fr || fr.pos.roomName !== roomName) {
+      fr = fastRuins.find(
+        (r) => !matchedFastRuins.has(r.id) && r.pos.x === rr.x && r.pos.y === rr.y && r.structureType === (rr.structure?.type ?? "unknown"),
+      );
+    }
+    if (!fr) {
+      diffs.push({ roomName, tick, objectId: rr._id, objectType: "ruin", field: "exists", fastValue: false, refValue: true, intents: [] });
+      continue;
+    }
+    matchedFastRuins.add(fr.id);
+  }
+  for (const fr of fastRuins) {
+    if (matchedFastRuins.has(fr.id)) continue;
+    diffs.push({ roomName, tick, objectId: fr.id, objectType: "ruin", field: "exists", fastValue: true, refValue: false, intents: [] });
+  }
+
+  // C8: Compare nukes targeting this room
+  const fastNukes = Object.values(fastWorld.nukes).filter((n) => n.pos.roomName === roomName);
+  const refNukes = Object.values(refObjects).filter((o: any) => o && o.type === "nuke" && o.room === roomName);
+  const matchedFastNukes = new Set<string>();
+  for (const rn of refNukes) {
+    let fn: NukeState | undefined = fastWorld.nukes[rn._id];
+    if (!fn || fn.pos.roomName !== roomName) {
+      fn = fastNukes.find(
+        (n) => !matchedFastNukes.has(n.id) && n.pos.x === rn.x && n.pos.y === rn.y && n.launchRoomName === rn.launchRoomName,
+      );
+    }
+    if (!fn) {
+      diffs.push({ roomName, tick, objectId: rn._id, objectType: "nuke", field: "exists", fastValue: false, refValue: true, intents: [] });
+      continue;
+    }
+    matchedFastNukes.add(fn.id);
+    const refTtl = Math.max(0, (rn.landTime ?? tick + 1) - (tick + 1));
+    push(rn._id, "nuke", "timeToLand", fn.timeToLand, refTtl);
+  }
+  for (const fn of fastNukes) {
+    if (matchedFastNukes.has(fn.id)) continue;
+    diffs.push({ roomName, tick, objectId: fn.id, objectType: "nuke", field: "exists", fastValue: true, refValue: false, intents: [] });
   }
 
   for (const rSrc of Object.values(refObjects)) {

@@ -58,7 +58,10 @@ export type TestMutation =
   | "l4_downgrade_progress"
   | "l4_attack_controller"
   | "l5_reserve_cap"
-  | "l5_gcl_claim";
+  | "l5_gcl_claim"
+  | "c8_nuke_no_overflow"
+  | "c8_nuke_keeps_safemode"
+  | "c8_nuke_leaves_tombstone";
 let activeTestMutation: TestMutation = "none";
 
 export function setTestMutation(m: TestMutation): void {
@@ -337,8 +340,26 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   idx.rebuild(world);
 
   const rawIntents = world.intents;
-  const intents = arbitrateIntents(rawIntents);
+  const arbitratedIntents = arbitrateIntents(rawIntents);
   world.intents = [];
+
+  // C8: nukes/pretick.js — null createCreep when landTime == 1 + gameTime
+  let nukeLandingRooms: Set<string> | null = null;
+  for (const id in world.nukes) {
+    const n = world.nukes[id];
+    if (n.timeToLand === 1) {
+      if (!nukeLandingRooms) nukeLandingRooms = new Set<string>();
+      nukeLandingRooms.add(n.pos.roomName);
+    }
+  }
+  const intents = nukeLandingRooms
+    ? arbitratedIntents.filter((it) => {
+        if (it.kind !== "spawn_creep") return true;
+        const sp = world.structures[it.actorId];
+        return !sp || !nukeLandingRooms!.has(sp.pos.roomName);
+      })
+    : arbitratedIntents;
+  let newlyLaunchedNukeIds: Set<string> | null = null;
 
   for (let i = 0; i < intents.length; i++) {
     const f = world.factions[intents[i].factionId];
@@ -665,7 +686,18 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
             }
           } else if (STRUCT_AND_ROOM_INTENT_KINDS.has(it.kind)) {
             if (it.kind === "create_site" && !newlyCreatedSiteIds) newlyCreatedSiteIds = new Set<string>();
-            resolveStructureOrPowerIntent(world, idx, it, newlySpawnedBySpawnIds, startTtlByCreep, pendingSafeModeActivated, preStage1OffIds, newlyCreatedSiteIds);
+            if (it.kind === "launch_nuke" && !newlyLaunchedNukeIds) newlyLaunchedNukeIds = new Set<string>();
+            resolveStructureOrPowerIntent(
+              world,
+              idx,
+              it,
+              newlySpawnedBySpawnIds,
+              startTtlByCreep,
+              pendingSafeModeActivated,
+              preStage1OffIds,
+              newlyCreatedSiteIds,
+              newlyLaunchedNukeIds,
+            );
           }
         }
       }
@@ -695,6 +727,22 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
         }
       }
       roomEnergyAvailable.set(rn, avail);
+    }
+  }
+
+  // C8: Snapshot controller safeMode / upgradeBlocked before controllers/tick decrements them
+  let preNukeCtrl: Map<string, { hadSafeMode: boolean; hadUpgradeBlocked: boolean; wasInvuln: boolean }> | null = null;
+  let preInterRoomByCreep: Map<string, string> | null = null;
+  if (nukeLandingRooms) {
+    preNukeCtrl = new Map();
+    for (const rn of nukeLandingRooms) {
+      const ctrl = idx.controllersByRoom.get(rn);
+      if (!ctrl) continue;
+      preNukeCtrl.set(rn, {
+        hadSafeMode: (ctrl.safeMode ?? 0) > 0 || pendingSafeModeActivated.has(ctrl.id),
+        hadUpgradeBlocked: (ctrl.upgradeBlocked ?? 0) > 0 || pendingUpgradeBlocked.has(ctrl.id),
+        wasInvuln: ctrl.effects.some((e) => e.effect === C.EFFECT_INVULNERABILITY && e.ticksRemaining > 0),
+      });
     }
   }
 
@@ -753,17 +801,6 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     }
   }
   if (world.config.enableInvaders) tickInvaderTriggersAndCores(world);
-
-  // Nuke countdowns
-  const nukes = world.nukes;
-  for (const id in nukes) {
-    const nuke = nukes[id];
-    nuke.timeToLand -= 1;
-    if (nuke.timeToLand <= 0) {
-      resolveNukeImpact(world, idx, nuke.pos);
-      delete nukes[id];
-    }
-  }
 
   // 3.2 Sources, minerals, deposits
   tickSourcesMineralsDeposits(world, idx);
@@ -983,6 +1020,10 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
         const f = world.factions[c.ownerId];
         if (f) f.ledger.borderBounces++;
       }
+      if (nukeLandingRooms && pendingInterRoom.roomName !== c.pos.roomName) {
+        if (!preInterRoomByCreep) preInterRoomByCreep = new Map<string, string>();
+        preInterRoomByCreep.set(c.id, c.pos.roomName);
+      }
       c.pos = pendingInterRoom;
       if (isBorderExit) c.exitedOnTick = world.time;
     }
@@ -1046,6 +1087,32 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       pc.pos = null;
       pc.ticksToLive = 0;
       pc.spawnCooldownTime = world.time + 1000;
+    }
+  }
+
+  // 3.6 Nukes tick (exact port of @screeps/engine nukes/tick.js, after creeps/controllers/spawns)
+  const nukes = world.nukes;
+  for (const id in nukes) {
+    if (newlyLaunchedNukeIds && newlyLaunchedNukeIds.has(id)) continue;
+    const nuke = nukes[id];
+    if (nuke.timeToLand <= 0) {
+      delete nukes[id];
+      continue;
+    }
+    if (nuke.timeToLand === 1) {
+      resolveNukeImpact(
+        world,
+        idx,
+        nuke.pos,
+        preNukeCtrl?.get(nuke.pos.roomName),
+        preInterRoomByCreep,
+        newlyCreatedSiteIds,
+        preTombstones,
+        preRuins,
+      );
+      nuke.timeToLand = 0; // Kept in room for 1 tick; deleted next tick (nukes/tick.js:80)
+    } else {
+      nuke.timeToLand -= 1;
     }
   }
 
@@ -2024,6 +2091,7 @@ function resolveStructureOrPowerIntent(
   pendingSafeModeActivated: Set<string>,
   preStage1OffIds: Set<string> | null,
   newlyCreatedSiteIds: Set<string> | null,
+  newlyLaunchedNukeIds: Set<string> | null,
 ): void {
   if (it.kind === "rampart_set_public") {
     if (activeTestMutation === "s2_setpublic_early") return;
@@ -2312,34 +2380,150 @@ function resolveStructureOrPowerIntent(
     if (!nuker || nuker.structureType !== "nuker" || nuker.ownerId !== it.factionId || (nuker.cooldown ?? 0) > 0) return;
     if (activeTestMutation !== "s5_downgrade_active" && !isStructureActive(world, nuker, idx.controllersByRoom.get(nuker.pos.roomName))) return;
     if ((nuker.store.energy ?? 0) < C.NUKER_ENERGY_CAPACITY || (nuker.store.G ?? 0) < C.NUKER_GHODIUM_CAPACITY) return;
+    const pos = it.args.pos;
+    if (!pos || !Number.isInteger(pos.x) || !Number.isInteger(pos.y) || pos.x < 0 || pos.x > 49 || pos.y < 0 || pos.y > 49) return;
+    if (typeof pos.roomName !== "string" || !/^(W|E)\d+(S|N)\d+$/.test(pos.roomName)) return;
+    if (getRoomLinearDistance(nuker.pos.roomName, pos.roomName) > C.NUKE_RANGE) return;
     removeStore(nuker.store, "energy", C.NUKER_ENERGY_CAPACITY);
     removeStore(nuker.store, "G", C.NUKER_GHODIUM_CAPACITY);
     nuker.cooldown = C.NUKER_COOLDOWN;
     const id = world.ids.nextId();
-    world.nukes[id] = { id, pos: { ...it.args.pos }, launchRoomName: nuker.pos.roomName, ownerId: it.factionId, timeToLand: world.config.nukeLandTime ?? C.NUKE_LAND_TIME };
+    world.nukes[id] = {
+      id,
+      pos: { x: pos.x, y: pos.y, roomName: pos.roomName },
+      launchRoomName: nuker.pos.roomName,
+      ownerId: it.factionId,
+      timeToLand: Math.max(0, (world.config.nukeLandTime ?? C.NUKE_LAND_TIME) - 1),
+    };
+    if (newlyLaunchedNukeIds) newlyLaunchedNukeIds.add(id);
   }
 }
 
-function resolveNukeImpact(world: WorldState, idx: SpatialIndex, pos: { x: number; y: number; roomName: string }): void {
-  for (const cs of idx.sitesByRoom.get(pos.roomName) ?? []) delete world.constructionSites[cs.id];
-  const affected = (idx.structuresByRoom.get(pos.roomName) ?? []).filter((s) => posRange(s.pos.x, s.pos.y, pos.x, pos.y) <= 2);
-  for (const s of affected) {
-    if (s.structureType === "controller") {
-      s.upgradeBlocked = C.CONTROLLER_NUKE_BLOCKED_UPGRADE;
-      s.safeMode = undefined;
-      continue;
-    }
-    const dmg = pos.x === s.pos.x && pos.y === s.pos.y ? C.NUKE_DAMAGE[0] : C.NUKE_DAMAGE[2];
-    const ramp = s.structureType !== "rampart" ? idx.getRampartAt(pos.roomName, s.pos.x, s.pos.y) : undefined;
-    if (ramp) {
-      ramp.hits -= dmg;
-      if (ramp.hits <= 0) destroyStructure(world, idx, ramp);
-    } else {
-      s.hits -= dmg;
-      if (s.hits <= 0) destroyStructure(world, idx, s);
+function resolveNukeImpact(
+  world: WorldState,
+  idx: SpatialIndex,
+  pos: { x: number; y: number; roomName: string },
+  ctrlSnap?: { hadSafeMode: boolean; hadUpgradeBlocked: boolean; wasInvuln: boolean },
+  preInterRoomByCreep?: Map<string, string> | null,
+  newlyCreatedSiteIds?: Set<string> | null,
+  preTombstones?: Set<string> | null,
+  preRuins?: Set<string> | null,
+): void {
+  const rn = pos.roomName;
+
+  // 1. Wipe pre-existing construction sites, tombstones, and ruins (nukes/tick.js:28-31;
+  //    same-tick bulk.insert objects have no _id in roomObjects yet so bulk.remove(undefined) is a no-op).
+  //    All resources in rn are wiped because _create-energy.js assigns _id and puts them in roomObjects.
+  for (const id in world.constructionSites) {
+    if (world.constructionSites[id].pos.roomName === rn && (!newlyCreatedSiteIds || !newlyCreatedSiteIds.has(id))) {
+      delete world.constructionSites[id];
     }
   }
-  for (const c of (idx.creepsByRoom.get(pos.roomName) ?? []).slice()) {
-    if (world.creeps[c.id]) killCreep(world, idx, c, 0);
+  for (const id in world.resources) {
+    if (world.resources[id].pos.roomName === rn) {
+      delete world.resources[id];
+    }
+  }
+  for (const id in world.tombstones) {
+    if (world.tombstones[id].pos.roomName === rn && preTombstones && preTombstones.has(id)) {
+      delete world.tombstones[id];
+    }
+  }
+  for (const id in world.ruins) {
+    if (world.ruins[id].pos.roomName === rn && preRuins && preRuins.has(id)) {
+      delete world.ruins[id];
+    }
+  }
+
+  // 2. Kill all creeps in the room with NO tombstone / NO drop (creeps/_die.js:20)
+  for (const id in world.creeps) {
+    const c = world.creeps[id];
+    const effectiveRoom = preInterRoomByCreep?.get(id) ?? c.pos.roomName;
+    if (effectiveRoom !== rn) continue;
+    if (activeTestMutation === "c8_nuke_leaves_tombstone") {
+      killCreep(world, idx, c, C.CREEP_CORPSE_RATE);
+    } else {
+      const f = world.factions[c.ownerId];
+      if (f && c.ownerId !== "Invader" && c.ownerId !== "Source Keeper") {
+        f.ledger.creepsLost += c.body.length;
+      }
+      logEvent(world, rn, C.EVENT_OBJECT_DESTROYED, c.id, { type: "creep" });
+      delete world.creeps[id];
+    }
+  }
+
+  // 3. PowerCreeps in room -> hits = 0 (nukes/tick.js:25-27)
+  for (const id in world.powerCreeps) {
+    const pc = world.powerCreeps[id];
+    if (pc.pos && pc.pos.roomName === rn) {
+      pc.hits = 0;
+    }
+  }
+
+  // 4. Cancel spawn.spawning for all spawns in room (nukes/tick.js:32-36)
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.pos.roomName === rn && s.structureType === "spawn" && s.spawning != null) {
+      s.spawning = null;
+    }
+  }
+
+  // 5. 5x5 splash (10M center / 5M range 1-2), rampart overflow, bypasses PWR_FORTIFY/EFFECT_INVULNERABILITY, NO ruin
+  const roomStructs: StructureState[] = [];
+  let ctrl: StructureState | undefined;
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.pos.roomName !== rn) continue;
+    if (s.structureType === "controller") ctrl = s;
+    else if (Math.abs(s.pos.x - pos.x) <= 2 && Math.abs(s.pos.y - pos.y) <= 2) roomStructs.push(s);
+  }
+  const destroyByNuke = (s: StructureState) => {
+    if (s.ownerId && world.factions[s.ownerId]) world.factions[s.ownerId].ledger.structuresLost++;
+    logEvent(world, rn, C.EVENT_OBJECT_DESTROYED, s.id, { type: s.structureType });
+    idx.removeStructure(s);
+    delete world.structures[s.id];
+  };
+  for (let dx = -2; dx <= 2; dx++) {
+    const nx = pos.x + dx;
+    if (nx < 0 || nx > 49) continue;
+    for (let dy = -2; dy <= 2; dy++) {
+      const ny = pos.y + dy;
+      if (ny < 0 || ny > 49) continue;
+      let dmg = dx === 0 && dy === 0 ? C.NUKE_DAMAGE[0] : C.NUKE_DAMAGE[2];
+      let rampart: StructureState | undefined;
+      for (let i = 0; i < roomStructs.length; i++) {
+        const s = roomStructs[i];
+        if (s.structureType === "rampart" && s.pos.x === nx && s.pos.y === ny && world.structures[s.id]) {
+          rampart = s;
+          break;
+        }
+      }
+      if (rampart) {
+        const rHits = rampart.hits;
+        rampart.hits -= dmg;
+        if (rampart.hits <= 0) destroyByNuke(rampart);
+        dmg = activeTestMutation === "c8_nuke_no_overflow" ? 0 : dmg - rHits;
+      }
+      if (dmg > 0) {
+        for (let i = 0; i < roomStructs.length; i++) {
+          const s = roomStructs[i];
+          if (s === rampart || s.pos.x !== nx || s.pos.y !== ny || !world.structures[s.id]) continue;
+          if (s.hitsMax <= 0) continue;
+          s.hits -= dmg;
+          if (s.hits <= 0) destroyByNuke(s);
+        }
+      }
+    }
+  }
+
+  // 6. Controller anywhere in room: cancel active safeMode + cooldown; set upgradeBlocked (nukes/tick.js:62-77)
+  if (ctrl) {
+    if (ctrlSnap?.hadSafeMode && activeTestMutation !== "c8_nuke_keeps_safemode") {
+      ctrl.safeMode = undefined;
+      ctrl.safeModeCooldown = undefined;
+    }
+    if (ctrl.ownerId && !ctrlSnap?.wasInvuln && !ctrlSnap?.hadUpgradeBlocked) {
+      ctrl.upgradeBlocked = C.CONTROLLER_NUKE_BLOCKED_UPGRADE - 1;
+    }
   }
 }

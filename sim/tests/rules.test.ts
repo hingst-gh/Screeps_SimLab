@@ -242,7 +242,97 @@ describe("rules matrix — 3.1 Combat", () => {
     resolveTick(world);
     assert.equal(injured.hits, 100);
   });
-  it("C8: nuke splash/rampart overflow/safe mode cancel", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("C8: nuke pretick, launch validation, 10M/5M splash, rampart overflow, fortify bypass, wipe, safeMode cancel, and delayed removal", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1", "W0N1"]);
+    world.config.nukeLandTime = 3;
+    world.structures["ctrl"] = {
+      id: "ctrl", structureType: "controller", ownerId: "blue", level: 8,
+      pos: { x: 5, y: 5, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+      effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000, safeMode: 50, safeModeCooldown: 2000,
+    };
+    world.structures["nuker"] = {
+      id: "nuker", structureType: "nuker", ownerId: "blue",
+      pos: { x: 30, y: 30, roomName: "W1N1" }, hits: 1000, hitsMax: 1000,
+      store: { energy: C.NUKER_ENERGY_CAPACITY, G: C.NUKER_GHODIUM_CAPACITY },
+      storeCapacity: C.NUKER_ENERGY_CAPACITY + C.NUKER_GHODIUM_CAPACITY, cooldown: 0, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["sp"] = {
+      id: "sp", structureType: "spawn", ownerId: "blue", name: "Sp1",
+      pos: { x: 20, y: 20, roomName: "W1N1" }, hits: 5000, hitsMax: 5000,
+      store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+      spawning: { name: "mid", needTime: 3, remainingTime: 2, body: ["move"], ownerId: "blue", cost: 50 },
+    };
+    world.structures["ramp"] = {
+      id: "ramp", structureType: "rampart", ownerId: "blue", isPublic: false,
+      pos: { x: 20, y: 20, roomName: "W1N1" }, hits: 2_000_000, hitsMax: 300_000_000,
+      store: {}, storeCapacity: 0, effects: [{ effect: C.PWR_FORTIFY, level: 1, ticksRemaining: 10 }], notifyWhenAttacked: true,
+    };
+    world.structures["ext_r1"] = {
+      id: "ext_r1", structureType: "extension", ownerId: "blue",
+      pos: { x: 21, y: 20, roomName: "W1N1" }, hits: 1000, hitsMax: 1000,
+      store: { energy: 50 }, storeCapacity: 50,
+      effects: [{ effect: C.EFFECT_INVULNERABILITY, ticksRemaining: 10 }], notifyWhenAttacked: true,
+    };
+    world.structures["wall_r2"] = {
+      id: "wall_r2", structureType: "constructedWall",
+      pos: { x: 22, y: 22, roomName: "W1N1" }, hits: 6_000_000, hitsMax: 300_000_000,
+      store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+    };
+    world.structures["sp2"] = {
+      id: "sp2", structureType: "spawn", ownerId: "blue", name: "Sp2",
+      pos: { x: 40, y: 40, roomName: "W1N1" }, hits: 5000, hitsMax: 5000,
+      store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+    };
+    const vic = spawnCreepRecord(world, { name: "vic", ownerId: "blue", pos: { x: 41, y: 40, roomName: "W1N1" }, body: ["work", "carry", "move"] });
+    vic.store.energy = 25;
+    world.powerCreeps["pc"] = {
+      id: "pc", name: "OpN", ownerId: "blue", className: "operator", level: 1,
+      pos: { x: 42, y: 40, roomName: "W1N1" }, hits: 1000, hitsMax: 1000, store: {}, storeCapacity: 100,
+      ticksToLive: 1000, spawnCooldownTime: 0, powers: {}, notifyWhenAttacked: true, effects: [],
+    };
+    world.constructionSites["cs"] = { id: "cs", ownerId: "blue", pos: { x: 10, y: 10, roomName: "W1N1" }, structureType: "road", progress: 100, progressTotal: 300 };
+    world.resources["res"] = { id: "res", pos: { x: 11, y: 10, roomName: "W1N1" }, resourceType: "energy", amount: 100 };
+    world.tombstones["tb"] = { id: "tb", pos: { x: 12, y: 10, roomName: "W1N1" }, creepName: "o", creepId: "o1", ownerId: "blue", deathTime: 0, ticksToDecay: 50, store: { energy: 10 } };
+    world.ruins["ru"] = { id: "ru", pos: { x: 13, y: 10, roomName: "W1N1" }, structureType: "extension", structureId: "e0", ownerId: "blue", destroyTime: 0, ticksToDecay: 50, store: { energy: 10 } };
+
+    // Out-of-range and invalid-room checks
+    const bc = ctx(blueRealm, "blue");
+    assert.equal(bc.Game.getObjectById("nuker").launchNuke(new blueRealm.globals.RoomPosition(20, 20, "W20N1")), C.ERR_NOT_IN_RANGE);
+    assert.equal(bc.Game.getObjectById("nuker").launchNuke(new blueRealm.globals.RoomPosition(20, 20, "BAD")), C.ERR_INVALID_ARGS);
+    assert.equal(bc.Game.getObjectById("nuker").launchNuke(new blueRealm.globals.RoomPosition(20, 20, "W1N1")), C.OK);
+    resolveTick(world); // tick 0: launched, timeToLand = 3 - 1 = 2, cooldown = 99999
+    assert.equal(world.structures["nuker"].store.energy ?? 0, 0);
+    assert.equal(world.structures["nuker"].store.G ?? 0, 0);
+    assert.equal(world.structures["nuker"].cooldown, C.NUKER_COOLDOWN - 1);
+    assert.equal(Object.values(world.nukes)[0]?.timeToLand, 2);
+
+    resolveTick(world); // tick 1: timeToLand = 1
+    assert.equal(Object.values(world.nukes)[0]?.timeToLand, 1);
+
+    // Tick 2: landing tick — pretick blocks sp2.spawnCreep
+    world.intents.push({ factionId: "blue", kind: "spawn_creep", actorId: "sp2", args: { name: "blocked", body: ["move"] }, seq: world.intentSeq++ });
+    resolveTick(world);
+    assert.equal(world.structures["sp2"].spawning ?? null, null, "nukes/pretick must block spawn_creep on landing tick");
+    assert.equal(world.structures["sp2"].store.energy, 300, "blocked spawn_creep must not consume energy");
+    assert.equal(world.structures["ramp"], undefined, "2M rampart destroyed by 10M center nuke");
+    assert.equal(world.structures["sp"], undefined, "8M overflow destroys spawn underneath despite PWR_FORTIFY");
+    assert.equal(world.structures["ext_r1"], undefined, "5M splash destroys extension despite EFFECT_INVULNERABILITY");
+    assert.equal(world.structures["wall_r2"].hits, 1_000_000, "range-2 wall takes 5M damage");
+    assert.equal(Object.keys(world.creeps).length, 0, "all creeps killed room-wide");
+    assert.equal(world.powerCreeps["pc"].hits, 0, "powerCreep hits set to 0");
+    assert.equal(Object.keys(world.constructionSites).length, 0);
+    assert.equal(Object.keys(world.resources).length, 0);
+    assert.equal(Object.keys(world.tombstones).length, 0, "nuke leaves no tombstones");
+    assert.equal(Object.keys(world.ruins).length, 0, "nuke leaves no ruins");
+    assert.equal(world.structures["ctrl"].safeMode, undefined, "active safeMode canceled");
+    assert.equal(world.structures["ctrl"].safeModeCooldown, undefined, "safeModeCooldown cleared");
+    assert.equal(world.structures["ctrl"].upgradeBlocked, C.CONTROLLER_NUKE_BLOCKED_UPGRADE - 1);
+    assert.equal(Object.values(world.nukes).length, 1, "nuke persists 1 tick at timeToLand=0");
+    assert.equal(Object.values(world.nukes)[0].timeToLand, 0);
+
+    resolveTick(world); // tick 3: nuke deleted
+    assert.equal(Object.values(world.nukes).length, 0);
+  });
 });
 
 describe("rules matrix — 3.2 Movement and room borders", () => {
@@ -1501,6 +1591,9 @@ describe("fuzzer self-test (mutation detection)", () => {
     "l4_attack_controller",
     "l5_reserve_cap",
     "l5_gcl_claim",
+    "c8_nuke_no_overflow",
+    "c8_nuke_keeps_safemode",
+    "c8_nuke_leaves_tombstone",
   ] as const) {
     it(`detects mutation: ${mut}`, async () => {
       setTestMutation(mut);

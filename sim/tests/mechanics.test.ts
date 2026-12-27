@@ -229,10 +229,14 @@ describe("mechanics", () => {
     assert.ok(sk);
     assert.equal(sk.body.length, 50);
 
-    // Nuke lands on tick +1 (nukeLandTime=2) and kills SK
+    // Nuke lands on tick +1 (nukeLandTime=2), kills SK, stays with timeToLand=0 for 1 tick (nukes/tick.js:80)
+    resolveTick(world);
+    assert.equal(Object.values(world.nukes).length, 1);
+    assert.equal(Object.values(world.nukes)[0].timeToLand, 0);
+    assert.equal(Object.values(world.creeps).filter((c) => c.ownerId === "Source Keeper").length, 0);
+    // Removed on the tick after impact
     resolveTick(world);
     assert.equal(Object.values(world.nukes).length, 0);
-    assert.equal(Object.values(world.creeps).filter((c) => c.ownerId === "Source Keeper").length, 0);
   });
 
   it("applies automatic melee hit-back and suppresses hit-back when target is under a rampart", () => {

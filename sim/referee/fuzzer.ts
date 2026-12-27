@@ -83,6 +83,7 @@ function cloneWorldState(w: ReturnType<typeof createWorldState>) {
   c.resources = JSON.parse(JSON.stringify(w.resources));
   c.tombstones = JSON.parse(JSON.stringify(w.tombstones));
   c.ruins = JSON.parse(JSON.stringify(w.ruins));
+  c.nukes = JSON.parse(JSON.stringify(w.nukes));
   c.intents = JSON.parse(JSON.stringify(w.intents));
   c.intentSeq = w.intentSeq;
   return c;
@@ -227,6 +228,9 @@ function generateRandomIntentsForTick(
       }
     } else if (s.structureType === "rampart" && s.ownerId && rng() < 0.55) {
       push(s.ownerId, "rampart_set_public", s.id, { isPublic: rng() < 0.5 });
+    } else if (s.structureType === "nuker" && s.ownerId && (s.cooldown ?? 0) <= 0 && (s.store.energy ?? 0) >= C.NUKER_ENERGY_CAPACITY && (s.store.G ?? 0) >= C.NUKER_GHODIUM_CAPACITY && rng() < 0.75) {
+      const targetRoom = rng() < 0.65 ? "W1N1" : "W0N1";
+      push(s.ownerId, "launch_nuke", s.id, { pos: { x: 18 + Math.floor(rng() * 5), y: 18 + Math.floor(rng() * 5), roomName: targetRoom } });
     }
   }
 
@@ -732,6 +736,76 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
           }
         }
       }
+    } else if (archetype >= 0.98) {
+      // C8 nuke archetype: ready RCL 8 nuker + incoming nuke (timeToLand 1..3), rampart overflow, PWR_FORTIFY, safeMode, wipe targets
+      ticks = Math.max(ticks, 4);
+      const ctrl = fastWorld.structures["ctrl1"];
+      ctrl.ownerId = "blue";
+      ctrl.level = 8;
+      ctrl.progress = 0;
+      ctrl.progressTotal = 0;
+      ctrl.safeMode = 50;
+      ctrl.safeModeCooldown = 2000;
+      ctrl.upgradeBlocked = rng() < 0.2 ? 5 : 0;
+      fastWorld.structures["nuker1"] = {
+        id: "nuker1", structureType: "nuker", ownerId: "blue",
+        pos: { x: 30, y: 30, roomName: "W1N1" }, hits: 1000, hitsMax: 1000,
+        store: { energy: C.NUKER_ENERGY_CAPACITY, G: C.NUKER_GHODIUM_CAPACITY },
+        storeCapacity: C.NUKER_ENERGY_CAPACITY + C.NUKER_GHODIUM_CAPACITY,
+        cooldown: 0, effects: [], notifyWhenAttacked: true,
+      };
+      if (!fastWorld.structures["sp1"]) {
+        fastWorld.structures["sp1"] = {
+          id: "sp1", structureType: "spawn", ownerId: "blue", name: "Spawn1",
+          pos: { x: 20, y: 20, roomName: "W1N1" }, hits: 5000, hitsMax: 5000,
+          store: { energy: 300 }, storeCapacity: 300, effects: [], notifyWhenAttacked: true,
+        };
+      } else {
+        fastWorld.structures["sp1"].pos = { x: 20, y: 20, roomName: "W1N1" };
+        fastWorld.structures["sp1"].store.energy = 300;
+      }
+      t1[20 * 50 + 20] = 0; t1[20 * 50 + 21] = 0; t1[21 * 50 + 20] = 0;
+      fastWorld.structures["n_ramp"] = {
+        id: "n_ramp", structureType: "rampart", ownerId: "blue", isPublic: false,
+        pos: { x: 20, y: 20, roomName: "W1N1" }, hits: 2_000_000, hitsMax: 300_000_000,
+        store: {}, storeCapacity: 0, ticksToDecay: 50,
+        effects: [{ effect: C.PWR_FORTIFY, level: 1, ticksRemaining: 20 }], notifyWhenAttacked: true,
+      };
+      fastWorld.structures["n_ext"] = {
+        id: "n_ext", structureType: "extension", ownerId: "blue",
+        pos: { x: 21, y: 20, roomName: "W1N1" }, hits: 1000, hitsMax: 1000,
+        store: { energy: 50 }, storeCapacity: 50,
+        effects: [{ effect: C.EFFECT_INVULNERABILITY, ticksRemaining: 20 }], notifyWhenAttacked: true,
+      };
+      fastWorld.structures["n_wall"] = {
+        id: "n_wall", structureType: "constructedWall",
+        pos: { x: 20, y: 21, roomName: "W1N1" }, hits: 6_000_000, hitsMax: 300_000_000,
+        store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      };
+      const v = spawnCreepRecord(fastWorld, {
+        name: "n_vic", ownerId: "blue", pos: { x: 22, y: 20, roomName: "W1N1" },
+        body: ["work", "carry", "move"],
+      });
+      v.store.energy = 25;
+      fastWorld.constructionSites["n_cs"] = {
+        id: "n_cs", ownerId: "blue", pos: { x: 25, y: 25, roomName: "W1N1" },
+        structureType: "road", progress: 100, progressTotal: 300,
+      };
+      fastWorld.resources["n_res"] = {
+        id: "n_res", pos: { x: 26, y: 25, roomName: "W1N1" }, resourceType: "energy", amount: 50,
+      };
+      fastWorld.tombstones["n_tomb"] = {
+        id: "n_tomb", pos: { x: 27, y: 25, roomName: "W1N1" }, creepName: "old", creepId: "old1",
+        ownerId: "blue", deathTime: 0, ticksToDecay: 50, store: { energy: 10 },
+      };
+      fastWorld.ruins["n_ruin"] = {
+        id: "n_ruin", pos: { x: 28, y: 25, roomName: "W1N1" }, structureType: "extension",
+        structureId: "old_ext", ownerId: "blue", destroyTime: 0, ticksToDecay: 50, store: { energy: 10 },
+      };
+      fastWorld.nukes["nuke0"] = {
+        id: "nuke0", pos: { x: 20, y: 20, roomName: "W1N1" }, launchRoomName: "W0N1",
+        ownerId: "red", timeToLand: 1 + Math.floor(rng() * 3),
+      };
     } else {
       const creepCount = 2 + Math.floor(rng() * 6);
       for (let k = 0; k < creepCount; k++) {
@@ -774,6 +848,9 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       for (const n of Object.values(refWorld.nukes)) activeRooms.add(n.pos.roomName);
       for (const it of intentsCopy) {
         if (it.kind === "create_site" && refWorld.rooms[it.actorId]) activeRooms.add(it.actorId);
+        if (it.kind === "launch_nuke" && it.args?.pos?.roomName && refWorld.rooms[it.args.pos.roomName]) {
+          activeRooms.add(it.args.pos.roomName);
+        }
       }
 
       const refResults: Array<{ rn: string; refObjects: Record<string, any> }> = [];
@@ -783,8 +860,9 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       }
       refWorld.time += 1;
       const moves: InterRoomMove[] = [];
+      const crossRoomNewNukeIds = new Set<string>();
       for (const { rn, refObjects } of refResults) {
-        moves.push(...applyRefereeObjectsToWorld(refWorld, rn, refObjects, intentsCopy));
+        moves.push(...applyRefereeObjectsToWorld(refWorld, rn, refObjects, intentsCopy, crossRoomNewNukeIds));
       }
       if (moves.length > 0) applyInterRoomMoves(refWorld, moves);
 
@@ -798,6 +876,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         if (!r) continue;
         const d = diffRoomStates(fastWorld, r.refObjects, rn, refWorld.time - 1, undefined, intentsCopy);
         for (const item of d) {
+          if (item.objectType === "nuke") continue; // compared globally below for cross-room launches
           if (item.field === "alive" && item.fastValue === true && item.refValue === false) {
             const fc = fastWorld.creeps[item.objectId];
             if (fc && Object.values(refWorld.creeps).some((rc) => rc.name === fc.name)) continue;
@@ -815,6 +894,36 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       if (exitedOutOfWorld && diffs.length === 0) break;
 
       if (!exitedOutOfWorld) {
+        // C8: Global nuke parity check (covers self-room and cross-room launches)
+        const fastNukes = Object.values(fastWorld.nukes);
+        const refNukes = Object.values(refWorld.nukes);
+        const matchedRefNukes = new Set<string>();
+        for (const fn of fastNukes) {
+          let rn = refWorld.nukes[fn.id];
+          if (!rn) {
+            rn = refNukes.find(
+              (x) =>
+                !matchedRefNukes.has(x.id) &&
+                x.pos.roomName === fn.pos.roomName &&
+                x.pos.x === fn.pos.x &&
+                x.pos.y === fn.pos.y &&
+                x.launchRoomName === fn.launchRoomName,
+            )!;
+          }
+          if (!rn) {
+            diffs.push({ roomName: fn.pos.roomName, tick: refWorld.time - 1, objectId: fn.id, objectType: "nuke", field: "exists", fastValue: true, refValue: false, intents: [] });
+            continue;
+          }
+          matchedRefNukes.add(rn.id);
+          if (fn.timeToLand !== rn.timeToLand) {
+            diffs.push({ roomName: fn.pos.roomName, tick: refWorld.time - 1, objectId: fn.id, objectType: "nuke", field: "timeToLand", fastValue: fn.timeToLand, refValue: rn.timeToLand, intents: [] });
+          }
+        }
+        for (const rn of refNukes) {
+          if (matchedRefNukes.has(rn.id)) continue;
+          diffs.push({ roomName: rn.pos.roomName, tick: refWorld.time - 1, objectId: rn.id, objectType: "nuke", field: "exists", fastValue: false, refValue: true, intents: [] });
+        }
+
         for (const fid of Object.keys(fastWorld.factions)) {
           const fbb = fastWorld.factions[fid]?.ledger.borderBounces ?? 0;
           const rbb = refWorld.factions[fid]?.ledger.borderBounces ?? 0;
@@ -913,6 +1022,38 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
             delete refWorld.tombstones[match.id];
             match.id = ft.id;
             refWorld.tombstones[ft.id] = match;
+          }
+        }
+      }
+      for (const fn of Object.values(fastWorld.nukes)) {
+        if (!refWorld.nukes[fn.id]) {
+          const match = Object.values(refWorld.nukes).find(
+            (rn) =>
+              rn.pos.roomName === fn.pos.roomName &&
+              rn.pos.x === fn.pos.x &&
+              rn.pos.y === fn.pos.y &&
+              rn.launchRoomName === fn.launchRoomName,
+          );
+          if (match) {
+            delete refWorld.nukes[match.id];
+            match.id = fn.id;
+            refWorld.nukes[fn.id] = match;
+          }
+        }
+      }
+      for (const fr of Object.values(fastWorld.ruins)) {
+        if (!refWorld.ruins[fr.id]) {
+          const match = Object.values(refWorld.ruins).find(
+            (rr) =>
+              rr.pos.roomName === fr.pos.roomName &&
+              rr.pos.x === fr.pos.x &&
+              rr.pos.y === fr.pos.y &&
+              rr.structureType === fr.structureType,
+          );
+          if (match) {
+            delete refWorld.ruins[match.id];
+            match.id = fr.id;
+            refWorld.ruins[fr.id] = match;
           }
         }
       }
