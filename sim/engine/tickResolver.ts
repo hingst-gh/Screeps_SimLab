@@ -739,7 +739,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
                 : activeTestMutation === "suicide_corpse_rate"
                   ? 0.1
                   : C.CREEP_CORPSE_RATE;
-              killCreep(world, idx, c, dropRate, startTtlByCreep.get(c.id));
+              killCreep(world, idx, c, dropRate, startTtlByCreep.get(c.id), "recycled");
             }
           } else if (it.kind === "pull") {
             if (activeTestMutation === "no_pull") continue;
@@ -876,8 +876,8 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
               if (c) { c.spawning = false; c.pos = { x: drop.x, y: drop.y, roomName: sp.pos.roomName }; }
               sp.spawning = null;
             } else {
-              // M9: keep remainingTime = 1 so spawn retries next tick (spawns/tick.js:26)
-              sp.spawning.remainingTime = 1;
+              // M9: keep remainingTime = 0 (spawnTime = gameTime + 1 => remainingTime = 0 next tick; spawns/tick.js:26, structures.js:1319) so spawn retries next tick
+              sp.spawning.remainingTime = 0;
             }
           }
         }
@@ -1041,7 +1041,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     // TTL expiration (creeps/tick.js:73-76: gameTime >= ageTime - 1 <=> startTtl <= 1)
     if (startTtl <= 1) {
       const rate = activeTestMutation === "age_corpse_rate" ? 0.1 : C.CREEP_CORPSE_RATE;
-      killCreep(world, idx, c, rate, startTtl);
+      killCreep(world, idx, c, rate, startTtl, "expired");
       continue;
     }
     c.ticksToLive = startTtl - 1;
@@ -1075,7 +1075,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       const nextHits = Math.min(c.hitsMax, c.hits - mitigated + heal);
       if (nextHits <= 0) {
         c.hits = 0;
-        killCreep(world, idx, c, C.CREEP_CORPSE_RATE, startTtl);
+        killCreep(world, idx, c, C.CREEP_CORPSE_RATE, startTtl, "killed");
         continue;
       }
       c.hits = nextHits;
@@ -1293,7 +1293,8 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     }
   }
 
-  // ── Advance World Clock & Reset rawMemory flags ──────────────────────────
+  // ── Advance World Clock, PRNG & Reset rawMemory flags ────────────────────
+  world.rng();
   world.time += 1;
   for (const f of Object.values(world.factions)) {
     f.rawMemorySetThisTick = false;
@@ -1709,6 +1710,7 @@ function resolveCombatIntent(
         if (dmg <= 0) return;
         removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+        world.factions[it.factionId].ledger.towerAttackEnergy += C.TOWER_ENERGY_COST;
         if (ramp) {
           if (!isWallFortified(ramp)) addStructDmg(ramp.id, dmg, tower.ownerId);
         } else {
@@ -1725,6 +1727,7 @@ function resolveCombatIntent(
         if (dmg <= 0) return;
         removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+        world.factions[it.factionId].ledger.towerAttackEnergy += C.TOWER_ENERGY_COST;
         if (ramp) {
           if (!isWallFortified(ramp)) addStructDmg(ramp.id, dmg, tower.ownerId);
         } else {
@@ -1741,6 +1744,7 @@ function resolveCombatIntent(
         if (dmg <= 0) return;
         removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+        world.factions[it.factionId].ledger.towerAttackEnergy += C.TOWER_ENERGY_COST;
         if (!isWallFortified(hitTarget)) addStructDmg(hitTarget.id, dmg, tower.ownerId);
         world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: hitTarget.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "tower_attack", amount: dmg });
         logEvent(world, tower.pos.roomName, C.EVENT_ATTACK, tower.id, { targetId: hitTarget.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
@@ -1755,6 +1759,7 @@ function resolveCombatIntent(
         if (amt <= 0) return;
         removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+        world.factions[it.factionId].ledger.towerHealEnergy += C.TOWER_ENERGY_COST;
         addCreepHeal(targetCreep.id, amt, tower.ownerId);
         world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: targetCreep.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: targetCreep.pos.x, toY: targetCreep.pos.y, kind: "tower_heal", amount: amt });
       } else if (targetPc && targetPc.pos && targetPc.pos.roomName === tower.pos.roomName) {
@@ -1763,6 +1768,7 @@ function resolveCombatIntent(
         if (amt <= 0) return;
         removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+        world.factions[it.factionId].ledger.towerHealEnergy += C.TOWER_ENERGY_COST;
         addCreepHeal(targetPc.id, amt, tower.ownerId);
         world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: targetPc.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: targetPc.pos.x, toY: targetPc.pos.y, kind: "tower_heal", amount: amt });
       }
@@ -1774,6 +1780,7 @@ function resolveCombatIntent(
       if (amt <= 0) return;
       removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
       world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
+      world.factions[it.factionId].ledger.towerRepairEnergy += C.TOWER_ENERGY_COST;
       world.factions[it.factionId].ledger.repairEnergySpent += C.TOWER_ENERGY_COST;
       target.hits = Math.min(target.hitsMax, target.hits + amt);
       world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: target.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_repair", amount: amt });
@@ -1788,6 +1795,7 @@ function killCreep(
   c: CreepState,
   dropRate: number = C.CREEP_CORPSE_RATE,
   startTtl?: number,
+  reason: "killed" | "expired" | "recycled" = "killed",
 ): void {
   const ttl = startTtl ?? c.ticksToLive;
   const tombStore: Record<string, number> = {};
@@ -1843,7 +1851,12 @@ function killCreep(
     store: tombStore,
   };
   const f = world.factions[c.ownerId];
-  if (f) f.ledger.creepsLost++;
+  if (f) {
+    f.ledger.creepsLost++;
+    if (reason === "expired") f.ledger.creepsExpired++;
+    else if (reason === "recycled") f.ledger.creepsRecycled++;
+    else f.ledger.creepsKilled++;
+  }
   logEvent(world, c.pos.roomName, C.EVENT_OBJECT_DESTROYED, c.id, { type: "creep" });
   idx.removeCreep(c);
   delete world.creeps[c.id];
@@ -2500,7 +2513,7 @@ function resolveStructureOrPowerIntent(
     if (!sp || sp.structureType !== "spawn" || sp.ownerId !== it.factionId) return;
     if (!c || c.ownerId !== sp.ownerId || c.spawning) return;
     if (sp.pos.roomName !== c.pos.roomName || posRange(sp.pos.x, sp.pos.y, c.pos.x, c.pos.y) > 1) return;
-    killCreep(world, idx, c, 1.0, startTtlByCreep.get(c.id));
+    killCreep(world, idx, c, 1.0, startTtlByCreep.get(c.id), "recycled");
   } else if (it.kind === "activate_safe_mode") {
     const ctrl = world.structures[it.actorId];
     if (!ctrl || ctrl.structureType !== "controller" || ctrl.ownerId !== it.factionId) return;
@@ -2949,11 +2962,12 @@ function resolveNukeImpact(
     const effectiveRoom = preInterRoomByCreep?.get(id) ?? c.pos.roomName;
     if (effectiveRoom !== rn) continue;
     if (activeTestMutation === "c8_nuke_leaves_tombstone") {
-      killCreep(world, idx, c, C.CREEP_CORPSE_RATE);
+      killCreep(world, idx, c, C.CREEP_CORPSE_RATE, undefined, "killed");
     } else {
       const f = world.factions[c.ownerId];
       if (f && c.ownerId !== "Invader" && c.ownerId !== "Source Keeper") {
         f.ledger.creepsLost++;
+        f.ledger.creepsKilled++;
       }
       logEvent(world, rn, C.EVENT_OBJECT_DESTROYED, c.id, { type: "creep" });
       delete world.creeps[id];

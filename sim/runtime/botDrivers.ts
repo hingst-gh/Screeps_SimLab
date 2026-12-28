@@ -85,7 +85,7 @@ export interface BotDriver {
   resetGlobal?(world: WorldState): void;
   flushMemory?(world?: WorldState): string;
   readMemoryPath?(path: string, world: WorldState): any;
-  getRngState?(): number;
+  getRngState?(): number | undefined;
   inspectGlobal?(expr: string): any;
   dispose?(): void;
 }
@@ -431,6 +431,7 @@ export class FastRealmDriver implements BotDriver {
   private lastResetTick = -1;
   private consoleMaxLines: number;
   private consoleMaxChars: number;
+  private capturedConsole: ReturnType<typeof makeCapturedConsole>;
 
   constructor(opts: {
     factionId: string;
@@ -459,6 +460,10 @@ export class FastRealmDriver implements BotDriver {
     this.origMathRandom = Math.random;
     this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0, opts.initialRngState);
     this.globalResetTicks = new Set(opts.globalResetAtTicks ?? []);
+    this.capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet, {
+      maxLines: this.consoleMaxLines,
+      maxChars: this.consoleMaxChars,
+    });
 
     if (opts.initialMemory) {
       const m = JSON.parse(JSON.stringify(opts.initialMemory));
@@ -524,10 +529,7 @@ export class FastRealmDriver implements BotDriver {
   private evaluateBundle(): void {
     const botDir = this.botDir;
     const code = readFileSync(this.botPath, "utf8");
-    const capturedConsole = makeCapturedConsole(() => this.worldRef, this.factionId, !this.quiet, {
-      maxLines: this.consoleMaxLines,
-      maxChars: this.consoleMaxChars,
-    });
+    const capturedConsole = this.capturedConsole;
     const evalFile = (filePath: string, mod: { exports: any }, reqFn: (id: string) => any) => {
       const fileCode = readFileSync(filePath, "utf8");
       const fn = new Function(
@@ -646,7 +648,9 @@ export class FastRealmDriver implements BotDriver {
     });
 
     const prevRandom = Math.random;
+    const prevConsole = g.console;
     Math.random = this.seededRandom;
+    g.console = this.capturedConsole;
     let error: string | undefined;
     let timedOut = false;
     try {
@@ -665,6 +669,7 @@ export class FastRealmDriver implements BotDriver {
       recordBotError(world, this.factionId, e?.message || String(e), e?.stack);
     } finally {
       Math.random = prevRandom;
+      g.console = prevConsole;
     }
     const jsCpuMs = Math.max(0, performance.now() - start);
     const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
@@ -736,7 +741,9 @@ export class FastRealmDriver implements BotDriver {
       },
     });
     const prevRandom = Math.random;
+    const prevConsole = g.console;
     Math.random = this.seededRandom;
+    g.console = this.capturedConsole;
     let res: { ok: boolean; value?: any; error?: string };
     try {
       if (shouldEval) {
@@ -750,6 +757,7 @@ export class FastRealmDriver implements BotDriver {
       res = { ok: false, error: e?.stack || e?.message || String(e) };
     } finally {
       Math.random = prevRandom;
+      g.console = prevConsole;
     }
     const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
     if (faction.rawMemorySetThisTick) {

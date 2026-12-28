@@ -20,7 +20,8 @@ import { ensureOpponentCached, fetchAllOpponents, listOpponents } from "./tools/
 import { listStockPresets, mergeDefenderSupply, parseIncomeFlag, parseStockFlag } from "./runner/events.ts";
 import { runSiegeMatrix, runSiegeMerge } from "./runner/siegeMatrix.ts";
 import { runMatrix } from "./runner/matrixRunner.ts";
-import { loadScenarioFile } from "./scenarios/loader.ts";
+import { loadScenarioFile, formatMeasuresList, getMeasuresCatalog, validateMeasureNames } from "./scenarios/loader.ts";
+import { findNearestName } from "./scenarios/validation.ts";
 import { addToOpponentPool, loadPoolManifest } from "./runner/opponentPool.ts";
 import { runPlanBase } from "./maps/planBase.ts";
 import { assertOpponentContainment } from "./runtime/containment.ts";
@@ -34,6 +35,25 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
   multiFlags: Record<string, string[]>;
 }
+
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "help",
+  "all",
+  "offline",
+  "unsafe-opponents",
+  "scripted-baseline",
+  "live",
+  "fail-on-error",
+  "fail-on-diff",
+  "stop-on-core-lost",
+  "no-calibration-row",
+  "mirror",
+  "swap-seats",
+  "no-calibrate",
+  "holdout",
+  "split-ramparts",
+]);
 
 function parseArgs(argv: string[]): ParsedArgs {
   const positional: string[] = [];
@@ -51,7 +71,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       } else {
         const key = a.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith("--")) {
+        if (!BOOLEAN_FLAGS.has(key) && next && !next.startsWith("--")) {
           flags[key] = next;
           (multiFlags[key] ??= []).push(next);
           i++;
@@ -64,6 +84,20 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
   }
   return { positional, flags, multiFlags };
+}
+
+function validateFlags(
+  cmdLabel: string,
+  flags: Record<string, string | boolean>,
+  allowed: ReadonlySet<string>,
+): void {
+  for (const key of Object.keys(flags)) {
+    if (allowed.has(key)) continue;
+    const nearest = findNearestName(key, allowed);
+    throw new Error(
+      `Unknown flag '--${key}' for '${cmdLabel}'.${nearest ? ` Did you mean '--${nearest}'?` : ` Allowed flags: ${Array.from(allowed).sort().map((k) => `--${k}`).join(", ")}`}`,
+    );
+  }
 }
 
 function strFlag(flags: Record<string, string | boolean>, k: string): string | undefined {
@@ -83,6 +117,7 @@ function printHelp(): void {
 
 Usage:
   npm run sim -- list-scenarios [--json]
+  npm run sim -- measures [--json]
   npm run sim -- run <suite-or-file> [--bot <path>] [--opponent <path> ...]
                      [--seat name=path ...] [--base FILE] [--ramparts A,B,...]
                      [--maps POOL_JSON] [--terrain-dir DIR] [--offline] [--unsafe-opponents]
@@ -93,8 +128,8 @@ Usage:
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N]
                      [--live] [--port 4321] [--snapshot-every N] [--snapshots-dir PATH]
-                     [--console-max-lines N] [--console-max-chars N] [--quiet-ticks N]
-                     [--record FILE] [--record-rooms A,B] [--record-from N] [--record-to N] [--record-memory-path PATH]
+                     [--console-max-lines N] [--console-max-chars N] [--console-out FILE] [--quiet-ticks N]
+                     [--record FILE] [--record-rooms A,B] [--record-from N] [--record-to N] [--record-every N] [--record-memory-path PATH]
                      [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
   npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume DB]
                      [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR]
@@ -207,6 +242,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "list-scenarios") {
+    validateFlags("list-scenarios", flags, new Set(["json", "help"]));
     outputJsonOrTable(
       asJson,
       BUILTIN_SUITES,
@@ -215,7 +251,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "measures") {
+    validateFlags("measures", flags, new Set(["json", "help"]));
+    outputJsonOrTable(asJson, getMeasuresCatalog(), formatMeasuresList());
+    return;
+  }
+
   if (cmd === "api-report") {
+    validateFlags("api-report", flags, new Set(["bot", "ticks", "seed", "room", "rcl", "mode", "json", "help"]));
     const botPath = strFlag(flags, "bot");
     if (!botPath) throw new Error("api-report requires --bot <path>");
     const ticks = numFlag(flags, "ticks") ?? 20;
@@ -243,6 +286,7 @@ async function main(): Promise<void> {
     const cacheDir = strFlag(flags, "cache-dir");
     const offline = Boolean(flags.offline);
     if (sub === "list") {
+      validateFlags("opponents list", flags, new Set(["manifest", "cache-dir", "offline", "json", "help"]));
       const list = listOpponents(manifestPath);
       outputJsonOrTable(
         asJson,
@@ -257,6 +301,7 @@ async function main(): Promise<void> {
       return;
     }
     if (sub === "fetch") {
+      validateFlags("opponents fetch", flags, new Set(["all", "manifest", "cache-dir", "offline", "json", "help"]));
       const fetchAll = Boolean(flags.all);
       const name = positional[2];
       const onLog = asJson ? () => {} : (msg: string) => process.stdout.write(`${msg}\n`);
@@ -290,6 +335,7 @@ async function main(): Promise<void> {
 
   if (cmd === "siege-matrix") {
     if (positional[1] === "merge") {
+      validateFlags("siege-matrix merge", flags, new Set(["out", "json", "help"]));
       const aPath = positional[2];
       const bPath = positional[3];
       if (!aPath || !bPath) {
@@ -303,6 +349,18 @@ async function main(): Promise<void> {
       );
       return;
     }
+    validateFlags(
+      "siege-matrix",
+      flags,
+      new Set([
+        "profile", "profiles-file", "base", "ramparts", "attacks", "boost-tier", "size", "waves",
+        "safe-modes", "entry-rank", "stop-on-core-lost", "emit-scenarios", "no-calibration-row",
+        "pool", "maps", "terrain-dir", "map-ids", "holdout", "resume", "out", "db",
+        "snapshots-dir", "record-dir", "record-match", "record", "workers", "candidate", "prev",
+        "bot", "date", "ticks", "seeds", "stock", "income", "mirror", "swap-seats", "shadow",
+        "fail-on-error", "fail-on-diff", "offline", "unsafe-opponents", "no-calibrate", "json", "help",
+      ]),
+    );
     const splitCsv = (key: string): string[] | undefined => {
       const vals = (multiFlags[key] ?? []).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
       return vals.length > 0 ? vals : undefined;
@@ -372,6 +430,14 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "matrix") {
+    validateFlags(
+      "matrix",
+      flags,
+      new Set([
+        "workers", "ticks", "out", "db", "resume", "measures", "group-by", "emit-scenarios",
+        "mode", "engine", "shadow", "offline", "unsafe-opponents", "fail-on-error", "fail-on-diff", "json", "help",
+      ]),
+    );
     const cfgPath = positional[1];
     if (!cfgPath) {
       throw new Error("Usage: npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume DB] [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR] [--json]");
@@ -409,6 +475,7 @@ async function main(): Promise<void> {
     const sub = positional[1];
     const poolDir = strFlag(flags, "pool");
     if (sub === "add") {
+      validateFlags("pool add", flags, new Set(["name", "bundle", "pool", "role", "holdout", "notes", "json", "help"]));
       const name = strFlag(flags, "name");
       const bundlePath = strFlag(flags, "bundle");
       if (!name || !bundlePath) {
@@ -430,6 +497,7 @@ async function main(): Promise<void> {
       return;
     }
     if (sub === "list") {
+      validateFlags("pool list", flags, new Set(["pool", "json", "help"]));
       const loaded = loadPoolManifest(poolDir ?? "sim/pool");
       outputJsonOrTable(
         asJson,
@@ -444,6 +512,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "plan-base") {
+    validateFlags("plan-base", flags, new Set(["map", "seat", "bot", "rcl", "out", "maps", "terrain-dir", "hook", "ticks", "seed", "json", "help"]));
     const mapId = strFlag(flags, "map");
     const botPath = strFlag(flags, "seat") ?? strFlag(flags, "bot");
     const rcl = numFlag(flags, "rcl");
@@ -471,6 +540,20 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "run") {
+    validateFlags(
+      "run",
+      flags,
+      new Set([
+        "bot", "opponent", "seat", "base", "ramparts", "maps", "terrain-dir", "offline",
+        "unsafe-opponents", "stock", "income", "safe-modes", "from-state", "save-state",
+        "save-state-tick", "stop-on-core-lost", "measures", "mode", "engine", "shadow",
+        "cpu", "watchdog-ms", "fail-on-error", "fail-on-diff", "workers", "ticks", "limit",
+        "seed", "live", "port", "snapshot-every", "snapshots-dir", "console-max-lines",
+        "console-max-chars", "console-out", "quiet-ticks", "record", "record-rooms",
+        "record-from", "record-to", "record-every", "record-memory-path", "db", "weights",
+        "scripted-baseline", "name", "json", "help",
+      ]),
+    );
     const target = positional[1];
     if (!target) throw new Error("Missing suite or scenario file. Try: npm run sim -- list-scenarios");
     const mode = (strFlag(flags, "mode") ?? "auto") as ExecutionMode;
@@ -506,6 +589,7 @@ async function main(): Promise<void> {
     const safeModesFlag = numFlag(flags, "safe-modes");
     const consoleMaxLinesFlag = numFlag(flags, "console-max-lines");
     const consoleMaxCharsFlag = numFlag(flags, "console-max-chars");
+    const consoleOutFlag = strFlag(flags, "console-out");
     const quietTicksFlag = numFlag(flags, "quiet-ticks");
     const recordPathFlag = strFlag(flags, "record");
     const recordRoomsFlag = (multiFlags["record-rooms"] ?? [])
@@ -514,6 +598,10 @@ async function main(): Promise<void> {
       .filter(Boolean);
     const recordFromFlag = numFlag(flags, "record-from");
     const recordToFlag = numFlag(flags, "record-to");
+    const recordEveryFlag = numFlag(flags, "record-every");
+    if (recordEveryFlag !== undefined && (!Number.isInteger(recordEveryFlag) || recordEveryFlag < 1)) {
+      throw new Error(`Invalid --record-every '${recordEveryFlag}' (expected integer >= 1)`);
+    }
     const recordMemoryPathFlag = strFlag(flags, "record-memory-path");
     const fromStateFlag = strFlag(flags, "from-state");
     const saveStateFlag = strFlag(flags, "save-state");
@@ -521,8 +609,13 @@ async function main(): Promise<void> {
     const stopOnCoreLostFlag = Boolean(flags["stop-on-core-lost"]);
     const measuresFlag = (multiFlags.measures ?? [])
       .flatMap((v) => v.split(","))
-      .map((s) => s.trim())
-      .filter(Boolean);
+      .map((s) => s.trim());
+    if (multiFlags.measures && multiFlags.measures.length > 0) {
+      if (measuresFlag.length === 0 || measuresFlag.some((m) => !m)) {
+        throw new Error("Empty measure name is not allowed in --measures. Run 'npm run sim -- measures' to list valid names.");
+      }
+      validateMeasureNames(measuresFlag);
+    }
     const stockFlags = multiFlags.stock ?? [];
     const incomeFlag = strFlag(flags, "income");
     let cliSupply = undefined;
@@ -607,6 +700,10 @@ async function main(): Promise<void> {
         ...(consoleMaxLinesFlag !== undefined ? { consoleMaxLines: consoleMaxLinesFlag } : {}),
         ...(consoleMaxCharsFlag !== undefined ? { consoleMaxChars: consoleMaxCharsFlag } : {}),
         ...(quietTicksFlag !== undefined ? { defenseQuietTicks: quietTicksFlag } : {}),
+        ...(recordRoomsFlag.length > 0 ? { recordRooms: recordRoomsFlag } : {}),
+        ...(recordFromFlag !== undefined ? { recordFrom: recordFromFlag } : {}),
+        ...(recordToFlag !== undefined ? { recordTo: recordToFlag } : {}),
+        ...(recordEveryFlag !== undefined ? { recordEvery: recordEveryFlag } : {}),
         ...(recordMemoryPathFlag ? { recordMemoryPath: recordMemoryPathFlag } : {}),
         ...(fromStateFlag ? { fromState: resolve(fromStateFlag) } : {}),
         ...(saveStateOpt ? { saveState: saveStateOpt } : {}),
@@ -676,6 +773,7 @@ async function main(): Promise<void> {
               rooms: recordRoomsFlag.length > 0 ? recordRoomsFlag : undefined,
               fromTick: recordFromFlag,
               toTick: recordToFlag,
+              every: recordEveryFlag,
               memoryPath: recordMemoryPathFlag,
             }
           : undefined,
@@ -685,6 +783,59 @@ async function main(): Promise<void> {
           ? (done, total, rate) => liveServer.updateProgress(done, total, rate)
           : undefined,
       });
+
+      let consoleOutPath: string | undefined;
+      if (consoleOutFlag) {
+        consoleOutPath = resolve(consoleOutFlag);
+        const dir = dirname(consoleOutPath);
+        if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+        if (consoleOutPath.endsWith(".json")) {
+          writeFileSync(
+            consoleOutPath,
+            JSON.stringify(
+              {
+                experimentId,
+                runs: results.map((r) => ({
+                  runId: r.runId,
+                  variantLabel: r.variantLabel,
+                  botConsoleBySeat: r.botConsoleLogsBySeat ?? {},
+                  botConsoleDropped: r.botConsoleDropped ?? 0,
+                  consoleResults: r.consoleResults ?? [],
+                })),
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+        } else {
+          const outLines: string[] = [];
+          for (const r of results) {
+            const runTag = r.runId ?? r.variantLabel;
+            const bySeat = r.botConsoleLogsBySeat ?? {};
+            for (const [seatId, entry] of Object.entries(bySeat)) {
+              for (const line of entry.lines) {
+                outLines.push(`[${runTag}][${seatId}@t${line.tick}][${line.level}] ${line.text}`);
+              }
+              if (entry.dropped > 0) {
+                outLines.push(`[${runTag}][${seatId}] ... (${entry.dropped} lines dropped)`);
+              }
+            }
+            for (const ev of r.consoleResults ?? []) {
+              const evLogs = ev.logs ?? [];
+              for (const log of evLogs) {
+                outLines.push(`[${runTag}][${ev.seat}@t${log.tick}][event:${log.level}] ${log.text}`);
+              }
+              if (ev.error) {
+                outLines.push(`[${runTag}][${ev.seat}@t${ev.tick}][event:error] ${ev.error}`);
+              } else if (ev.value !== undefined) {
+                outLines.push(`[${runTag}][${ev.seat}@t${ev.tick}][event:result] ${typeof ev.value === "string" ? ev.value : JSON.stringify(ev.value)}`);
+              }
+            }
+          }
+          writeFileSync(consoleOutPath, outLines.length > 0 ? `${outLines.join("\n")}\n` : "", "utf8");
+        }
+      }
 
       const wins = results.filter((r) => r.winner === "blue").length;
       const totalErrors = results.reduce((acc, r) => acc + r.botErrors.length, 0);
@@ -713,6 +864,7 @@ async function main(): Promise<void> {
         engineTimeMs: totalEngineMs,
         ratePerMin,
         dbPath,
+        ...(consoleOutPath ? { consoleOutPath } : {}),
         topRuns: results
           .slice()
           .sort((a, b) => b.netEfficiencyScore - a.netEfficiencyScore)
@@ -741,9 +893,11 @@ async function main(): Promise<void> {
             pathfinderFallback: r.pathfinderFallback,
             ruleDiffsCount: r.ruleDiffsCount,
             botErrorsCount: r.botErrors.length,
+            botConsoleBySeat: r.botConsoleLogsBySeat ?? {},
             botConsoleDropped: r.botConsoleDropped ?? 0,
             consoleResults: r.consoleResults ?? [],
             seatStats: r.seatStats,
+            stateHash: r.stateHash,
             firstErrors: r.botErrors.slice(0, 10),
             netEfficiencyScore: r.netEfficiencyScore,
             failureDiagnosis: r.failureDiagnosis,
@@ -767,12 +921,13 @@ async function main(): Promise<void> {
       const recLine = recPaths.length > 0 ? `\nRecorded replay: ${recPaths.join(", ")}` : "";
       const savedPaths = results.map((r) => r.savedStatePath).filter(Boolean) as string[];
       const savedLine = savedPaths.length > 0 ? `\nSaved state: ${savedPaths.join(", ")}` : "";
+      const consoleLine = consoleOutPath ? `\nConsole log: ${consoleOutPath}` : "";
       const mvFirst = results.find((r) => r.measuredValues)?.measuredValues;
       const mvLine = mvFirst ? `\nMeasures: ${JSON.stringify(mvFirst)}` : "";
       outputJsonOrTable(
         asJson,
         summary,
-        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}${savedLine}${mvLine}`,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}`,
       );
 
       if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0)) {
@@ -786,6 +941,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "sweep") {
+    validateFlags("sweep", flags, new Set(["workers", "ticks", "mode", "bot", "db", "json", "help"]));
     const cfgPath = positional[1];
     if (!cfgPath || !existsSync(resolve(cfgPath))) {
       throw new Error("Usage: npm run sim -- sweep <sweep-config.json>");
@@ -858,6 +1014,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "query") {
+    validateFlags("query", flags, new Set(["experiment", "suite", "top", "sort", "sql", "db", "json", "help"]));
     const db = new SimDatabase(dbPath);
     try {
       const rawSql = strFlag(flags, "sql");
@@ -889,6 +1046,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "compare") {
+    validateFlags("compare", flags, new Set(["db", "json", "help"]));
     const expA = Number(positional[1]);
     const expB = Number(positional[2]);
     if (!Number.isFinite(expA) || !Number.isFinite(expB)) {
@@ -908,6 +1066,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "snapshot") {
+    validateFlags("snapshot", flags, new Set(["scenario", "bot", "tick", "out", "scripted-baseline", "json", "help"]));
     const target = strFlag(flags, "scenario") ?? "defense-matrix";
     const tick = numFlag(flags, "tick") ?? 80;
     const outDir = resolve(strFlag(flags, "out") ?? "sim/snapshots");
@@ -928,6 +1087,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "snapshot-base") {
+    validateFlags("snapshot-base", flags, new Set(["bot", "ticks", "room", "seed", "out", "json", "help"]));
     const botPath = strFlag(flags, "bot");
     if (!botPath) throw new Error("snapshot-base requires --bot <path to dist/main.js>");
     const ticks = numFlag(flags, "ticks") ?? 1000;
@@ -960,6 +1120,14 @@ async function main(): Promise<void> {
     if (flags.token !== undefined) {
       throw new Error("Do not pass API tokens on the command line; set the SCREEPS_TOKEN environment variable instead.");
     }
+    validateFlags(
+      "import-room",
+      flags,
+      new Set([
+        "shard", "server", "neutral-id", "out-dir", "out-base", "out-ramparts",
+        "out-terrain", "split-ramparts", "overlay-name", "offline", "json", "help",
+      ]),
+    );
     const roomName = positional[1];
     if (!roomName) {
       throw new Error(

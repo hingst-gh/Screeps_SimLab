@@ -86,7 +86,7 @@ declare var Buffer: {
 
 declare module "node:fs" {
   export function readFileSync(path: string, encoding: "utf8"): string;
-  export function readFileSync(path: string): Uint8Array;
+  export function readFileSync(path: string): Uint8Array & { toString(enc?: string): string };
   export function writeFileSync(path: string, data: string | Uint8Array, encoding?: string): void;
   export function mkdirSync(path: string, opts?: { recursive?: boolean }): void;
   export function existsSync(path: string): boolean;
@@ -96,7 +96,7 @@ declare module "node:fs" {
   export function statSync(path: string): { isDirectory(): boolean; isFile(): boolean; size: number };
   export function copyFileSync(src: string, dest: string): void;
   export function openSync(path: string, flags: string, mode?: number): number;
-  export function writeSync(fd: number, data: string, position?: number | null, encoding?: string): number;
+  export function writeSync(fd: number, data: string | Uint8Array, position?: number | null, encoding?: string): number;
   export function closeSync(fd: number): void;
 }
 
@@ -123,6 +123,8 @@ declare module "node:os" {
 
 declare module "node:zlib" {
   export function deflateSync(data: Uint8Array, opts?: { level?: number }): Uint8Array;
+  export function gzipSync(data: string | Uint8Array, opts?: { level?: number }): Uint8Array & { toString(enc?: string): string };
+  export function gunzipSync(data: Uint8Array): Uint8Array & { toString(enc?: string): string };
 }
 
 declare module "node:crypto" {

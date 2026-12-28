@@ -1,5 +1,6 @@
 // sim/engine/snapshot.ts — Deterministic full WorldState capture/restore & JSON persistence.
 
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createPrng, IdGenerator, type PrngFn } from "./prng.ts";
@@ -152,8 +153,18 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
   const factions: Record<string, FactionState> = {};
   for (const [k, f] of Object.entries(snap.factions)) {
     const { observedRoomsNextTick, ...rest } = f;
+    const restoredLedger = {
+      ...deepClone(rest.ledger),
+      towerAttackEnergy: rest.ledger?.towerAttackEnergy ?? 0,
+      towerHealEnergy: rest.ledger?.towerHealEnergy ?? 0,
+      towerRepairEnergy: rest.ledger?.towerRepairEnergy ?? 0,
+      creepsKilled: rest.ledger?.creepsKilled ?? 0,
+      creepsExpired: rest.ledger?.creepsExpired ?? 0,
+      creepsRecycled: rest.ledger?.creepsRecycled ?? 0,
+    };
     factions[k] = {
       ...deepClone(rest),
+      ledger: restoredLedger,
       publicSegments: Array.isArray(rest.publicSegments) ? [...rest.publicSegments] : [],
       defaultPublicSegment: rest.defaultPublicSegment ?? null,
       activeForeignSegmentRequest: rest.activeForeignSegmentRequest ? { ...rest.activeForeignSegmentRequest } : null,
@@ -213,6 +224,113 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
     intents: deepClone(snap.intents),
     intentSeq: snap.intentSeq,
   };
+}
+
+function canonicalizeForHash(val: any): any {
+  if (val === null || val === undefined) return val;
+  if (val instanceof Date) return val.toISOString();
+  if (Array.isArray(val)) return val.map(canonicalizeForHash);
+  if (typeof val === "object") {
+    const out: Record<string, any> = {};
+    for (const k of Object.keys(val).sort()) {
+      const v = val[k];
+      if (v === undefined) continue;
+      out[k] = canonicalizeForHash(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+export function computeWorldStateHash(
+  world: WorldState,
+  driverRngStates?: Record<string, number>,
+): string {
+  const rngFn = world.rng as Partial<PrngFn>;
+  const rngState = typeof rngFn?.getState === "function" ? rngFn.getState() : null;
+
+  const factions: Record<string, any> = {};
+  for (const k of Object.keys(world.factions).sort()) {
+    const f = world.factions[k];
+    factions[k] = {
+      id: f.id,
+      username: f.username,
+      isNpc: f.isNpc,
+      allyIds: f.allyIds,
+      gcl: f.gcl,
+      gpl: f.gpl,
+      credits: f.credits,
+      cpuLimit: f.cpuLimit,
+      rawMemory: f.rawMemory,
+      segments: f.segments,
+      activeSegments: f.activeSegments,
+      publicSegments: f.publicSegments,
+      defaultPublicSegment: f.defaultPublicSegment,
+      activeForeignSegmentRequest: f.activeForeignSegmentRequest,
+      foreignSegment: f.foreignSegment,
+      interShardSegment: f.interShardSegment,
+      observedRoomsNextTick: Array.from(f.observedRoomsNextTick).sort(),
+    };
+  }
+
+  const rooms: Record<string, any> = {};
+  for (const k of Object.keys(world.rooms).sort()) {
+    const r = world.rooms[k];
+    rooms[k] = {
+      name: r.name,
+      roomType: r.roomType,
+      status: r.status ?? null,
+      terrainEncoded: encodeTerrain(r.terrain),
+      harvestedEnergyTotal: r.harvestedEnergyTotal,
+      eventLog: r.eventLog,
+    };
+  }
+
+  const structures: Record<string, any> = {};
+  for (const k of Object.keys(world.structures).sort()) {
+    const s = world.structures[k];
+    structures[k] = {
+      ...s,
+      sign: s.sign
+        ? {
+            username: s.sign.username,
+            text: s.sign.text,
+            time: s.sign.time,
+            datetime: s.sign.datetime instanceof Date ? s.sign.datetime.toISOString() : String(s.sign.datetime),
+          }
+        : s.sign,
+    };
+  }
+
+  const payload = {
+    time: world.time,
+    seed: world.seed,
+    rngState,
+    idCounter: world.ids.getCounter(),
+    idPrefix: world.ids.getPrefix(),
+    intentSeq: world.intentSeq,
+    config: world.config,
+    driverRngStates: driverRngStates ?? {},
+    factions,
+    rooms,
+    creeps: world.creeps,
+    powerCreeps: world.powerCreeps,
+    structures,
+    sources: world.sources,
+    minerals: world.minerals,
+    deposits: world.deposits,
+    resources: world.resources,
+    tombstones: world.tombstones,
+    ruins: world.ruins,
+    constructionSites: world.constructionSites,
+    flags: world.flags,
+    nukes: world.nukes,
+    marketOrders: world.marketOrders,
+    transactions: world.transactions,
+  };
+
+  const json = JSON.stringify(canonicalizeForHash(payload));
+  return createHash("sha256").update(json).digest("hex");
 }
 
 export function saveSnapshotFile(filePath: string, snap: WorldSnapshot): string {

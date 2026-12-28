@@ -689,10 +689,10 @@ export function createScreepsRealm(params: {
       m.spawns[this.name] = val;
     }
     canCreateCreep(body: string[], name?: string): number {
-      return this.spawnCreep(body, name ?? `dry_${Math.random()}`, { dryRun: true });
+      return this.spawnCreep(body, name ?? `dry_${getWorld().rng()}`, { dryRun: true });
     }
     createCreep(body: string[], name?: string, memory?: any): string | number {
-      const n = name ?? `creep_${getWorld().time}_${Math.floor(Math.random() * 10000)}`;
+      const n = name ?? `creep_${getWorld().time}_${Math.floor(getWorld().rng() * 10000)}`;
       const res = this.spawnCreep(body, n, { memory });
       return res === C.OK ? n : res;
     }

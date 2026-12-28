@@ -15,11 +15,18 @@ import {
 import { DEFAULT_MAP_POOL_PATH, loadMapPool, loadTerrainFile, resolveMapFromPool } from "../maps/pool.ts";
 import { importRoomFromScreeps } from "../maps/roomImporter.ts";
 import { mergeDefenderSupply, parseStockFlag } from "../runner/events.ts";
-import type { MatchResult } from "../runner/matchRunner.ts";
 import { assertOpponentContainment } from "../runtime/containment.ts";
 import { ensureOpponentCached } from "../tools/opponents.ts";
 import { buildAttackPlan, parseWavesSpec } from "./attackPlans.ts";
 import { analyzeWeakPoints, pickNukeTarget } from "./weakPoint.ts";
+import { validateScenarioSpecInput } from "./validation.ts";
+import {
+  KNOWN_MEASURES,
+  extractMeasures,
+  validateMeasureNames,
+  formatMeasuresList,
+  getMeasuresCatalog,
+} from "./measures.ts";
 import type {
   DefenderSupplySpec,
   FactionControllerSpec,
@@ -29,6 +36,14 @@ import type {
   WavesSpec,
 } from "./types.ts";
 
+export {
+  KNOWN_MEASURES,
+  extractMeasures,
+  validateMeasureNames,
+  formatMeasuresList,
+  getMeasuresCatalog,
+};
+
 export interface ResolveScenarioOptions {
   baseDir?: string;
   offline?: boolean;
@@ -37,127 +52,6 @@ export interface ResolveScenarioOptions {
   opponentCacheDir?: string;
   onLog?: (msg: string) => void;
 }
-
-export const KNOWN_MEASURES: Record<string, string> = {
-  winner: "winner",
-  outcome: "outcome",
-  terminationReason: "terminationReason",
-  termination_reason: "terminationReason",
-  ticksRun: "ticksRun",
-  ticks_run: "ticksRun",
-  rclReached: "rclReached",
-  rcl_reached: "rclReached",
-  rclProgress: "rclProgress",
-  rcl_progress: "rclProgress",
-  blueEnergyHarvested: "blueEnergyHarvested",
-  blue_energy_harvested: "blueEnergyHarvested",
-  ownEnergyHarvested: "ownEnergyHarvested",
-  own_energy_harvested: "ownEnergyHarvested",
-  remoteEnergyHarvested: "remoteEnergyHarvested",
-  remote_energy_harvested: "remoteEnergyHarvested",
-  remoteEnergyDelivered: "remoteEnergyDelivered",
-  remote_energy_delivered: "remoteEnergyDelivered",
-  blueMineralsHarvested: "blueMineralsHarvested",
-  blue_minerals_harvested: "blueMineralsHarvested",
-  blueBodyCost: "blueBodyCost",
-  blue_body_cost: "blueBodyCost",
-  blueBoostCost: "blueBoostCost",
-  blue_boost_cost: "blueBoostCost",
-  blueTowerEnergy: "blueTowerEnergy",
-  blue_tower_energy: "blueTowerEnergy",
-  blueRepairEnergy: "blueRepairEnergy",
-  blue_repair_energy: "blueRepairEnergy",
-  blueDamageDealt: "blueDamageDealt",
-  blue_damage_dealt: "blueDamageDealt",
-  blueDamageTaken: "blueDamageTaken",
-  blue_damage_taken: "blueDamageTaken",
-  blueHealingDone: "blueHealingDone",
-  blue_healing_done: "blueHealingDone",
-  blueStructuresLost: "blueStructuresLost",
-  blue_structures_lost: "blueStructuresLost",
-  redBodyCost: "redBodyCost",
-  red_body_cost: "redBodyCost",
-  redDamageDealt: "redDamageDealt",
-  red_damage_dealt: "redDamageDealt",
-  borderBounces: "borderBounces",
-  border_bounces: "borderBounces",
-  spawnBusyTicks: "spawnBusyTicks",
-  spawn_busy_ticks: "spawnBusyTicks",
-  ordersCount: "ordersCount",
-  orders_count: "ordersCount",
-  memoryBytesLast: "memoryBytesLast",
-  memory_bytes_last: "memoryBytesLast",
-  netEfficiencyScore: "netEfficiencyScore",
-  net_efficiency_score: "netEfficiencyScore",
-  avgModelCpu: "avgModelCpu",
-  avg_model_cpu: "avgModelCpu",
-  avgWallMs: "avgWallMs",
-  avg_wall_ms: "avgWallMs",
-  avgCpuMs: "avgCpuMs",
-  avg_cpu_ms: "avgCpuMs",
-  p95CpuMs: "p95CpuMs",
-  p95_cpu_ms: "p95CpuMs",
-  ticksPerSec: "ticksPerSec",
-  ticks_per_sec: "ticksPerSec",
-  botErrorsCount: "botErrors.length",
-  bot_errors_count: "botErrors.length",
-  ruleDiffsCount: "ruleDiffsCount",
-  rule_diffs_count: "ruleDiffsCount",
-  breachTick: "breachTick",
-  breach_tick: "breachTick",
-  firstLineRampartLostTick: "firstLineRampartLostTick",
-  first_line_rampart_lost_tick: "firstLineRampartLostTick",
-  firstRampartLostTick: "firstRampartLostTick",
-  first_rampart_lost_tick: "firstRampartLostTick",
-  coreLostTick: "coreLostTick",
-  core_lost_tick: "coreLostTick",
-  firstCoreLostType: "firstCoreLostType",
-  first_core_lost_type: "firstCoreLostType",
-  spawnLostTick: "spawnLostTick",
-  spawn_lost_tick: "spawnLostTick",
-  allSpawnsLostTick: "allSpawnsLostTick",
-  all_spawns_lost_tick: "allSpawnsLostTick",
-  storageLostTick: "storageLostTick",
-  storage_lost_tick: "storageLostTick",
-  terminalLostTick: "terminalLostTick",
-  terminal_lost_tick: "terminalLostTick",
-  lastTowerLostTick: "lastTowerLostTick",
-  last_tower_lost_tick: "lastTowerLostTick",
-  lowestRampartHits: "lowestRampartHits",
-  lowest_rampart_hits: "lowestRampartHits",
-  lowestLineRampartHits: "lowestLineRampartHits",
-  lowest_line_rampart_hits: "lowestLineRampartHits",
-  lowestBuiltRampartHits: "lowestBuiltRampartHits",
-  lowest_built_rampart_hits: "lowestBuiltRampartHits",
-  spawnEnergySpent: "spawnEnergySpent",
-  spawn_energy_spent: "spawnEnergySpent",
-  safeModesUsed: "safeModesUsed",
-  safe_modes_used: "safeModesUsed",
-  safeModeTicks: "safeModeTicks",
-  safe_mode_ticks: "safeModeTicks",
-  attackerLosses: "attackerLosses",
-  attacker_losses: "attackerLosses",
-  entryRank: "entryRank",
-  entry_rank: "entryRank",
-  entryX: "entryX",
-  entry_x: "entryX",
-  entryY: "entryY",
-  entry_y: "entryY",
-  entryReason: "entryReason",
-  entry_reason: "entryReason",
-  secondaryEntryRank: "secondaryEntryRank",
-  secondary_entry_rank: "secondaryEntryRank",
-  secondaryEntryX: "secondaryEntryX",
-  secondary_entry_x: "secondaryEntryX",
-  secondaryEntryY: "secondaryEntryY",
-  secondary_entry_y: "secondaryEntryY",
-  secondaryEntryReason: "secondaryEntryReason",
-  secondary_entry_reason: "secondaryEntryReason",
-  controllerDowngradeDelta: "controllerDowngradeDelta",
-  controller_downgrade_delta: "controllerDowngradeDelta",
-  controllerUpgradeBlocked: "controllerUpgradeBlocked",
-  controller_upgrade_blocked: "controllerUpgradeBlocked",
-};
 
 export function resolveScenarioPath(p: string, baseDir?: string): string {
   if (isAbsolute(p)) return p;
@@ -267,31 +161,11 @@ async function materializeRoomSpec(
   return { rooms, centerRoom: bp.roomName };
 }
 
-function getDotMetric(root: any, path: string): any {
-  const parts = path.split(".");
-  let cur: any = root;
-  for (let i = 0; i < parts.length; i++) {
-    if (cur == null || typeof cur !== "object") return undefined;
-    cur = cur[parts[i]];
-  }
-  return cur;
-}
-
-export function extractMeasures(result: MatchResult, measures: string[]): Record<string, any> {
-  const out: Record<string, any> = {};
-  for (const rawKey of measures) {
-    const key = rawKey.trim();
-    if (!key) continue;
-    const mapped = KNOWN_MEASURES[key] ?? key;
-    out[key] = getDotMetric(result, mapped) ?? null;
-  }
-  return out;
-}
-
 export async function resolveScenarioSpec(
   raw: ScenarioSpecInput,
   opts: ResolveScenarioOptions = {},
 ): Promise<ScenarioSpec> {
+  validateScenarioSpecInput(raw);
   const baseDir = opts.baseDir;
   const seed = raw.seed ?? 100;
   const endConditions = raw.endConditions;
@@ -527,6 +401,11 @@ export async function resolveScenarioSpec(
     }
   }
 
+  if (raw.measures && raw.measures.length > 0) {
+    validateMeasureNames(raw.measures, { knownSeats: factions.map((f) => f.id) });
+  }
+  const resolvedRecord = raw.record ? resolveOutputPath(raw.record, baseDir) : undefined;
+
   const supply = resolveStockList(raw.stock, raw.supply);
   const effectiveExecutionMode =
     executionMode === "auto" && factions.some((f) => f.isOpponent) ? "vm" : executionMode;
@@ -556,6 +435,11 @@ export async function resolveScenarioSpec(
     ...(terrainDir ? { terrainDir } : {}),
     ...(fromState ? { fromState } : {}),
     ...(saveState ? { saveState } : {}),
+    ...(resolvedRecord ? { record: resolvedRecord } : {}),
+    ...(raw.recordFrom !== undefined ? { recordFrom: raw.recordFrom } : {}),
+    ...(raw.recordTo !== undefined ? { recordTo: raw.recordTo } : {}),
+    ...(raw.recordEvery !== undefined ? { recordEvery: raw.recordEvery } : {}),
+    ...(raw.recordRooms ? { recordRooms: raw.recordRooms.slice() } : {}),
     ...(supply ? { supply } : {}),
     ...(events ? { events } : {}),
     ...(reinforcements ? { reinforcements } : {}),

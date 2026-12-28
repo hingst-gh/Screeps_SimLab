@@ -6,7 +6,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { SimDatabase } from "../db/database.ts";
-import { extractMeasures, KNOWN_MEASURES, resolveScenarioSpec, type ResolveScenarioOptions } from "../scenarios/loader.ts";
+import { extractMeasures, resolveScenarioSpec, validateMeasureNames, type ResolveScenarioOptions } from "../scenarios/loader.ts";
+import { validateMatrixConfig, validateScenarioSpecInput } from "../scenarios/validation.ts";
 import type { ScenarioSpec, ScenarioSpecInput } from "../scenarios/types.ts";
 import type { ExecutionMode } from "../runtime/botDrivers.ts";
 import type { EngineMode } from "../scenarios/types.ts";
@@ -226,6 +227,9 @@ function readMeasuresFromDbRow(row: any, measures: string[]): Record<string, any
     blueBodyCost: row.blue_body_cost,
     blueBoostCost: row.blue_boost_cost,
     blueTowerEnergy: row.blue_tower_energy,
+    blueTowerAttackEnergy: stats.blueTowerAttackEnergy ?? 0,
+    blueTowerHealEnergy: stats.blueTowerHealEnergy ?? 0,
+    blueTowerRepairEnergy: stats.blueTowerRepairEnergy ?? 0,
     blueRepairEnergy: row.blue_repair_energy,
     blueDamageDealt: row.blue_damage_dealt,
     blueDamageTaken: row.damage_taken,
@@ -244,6 +248,7 @@ function readMeasuresFromDbRow(row: any, measures: string[]): Record<string, any
     p95CpuMs: row.p95_cpu_ms,
     ticksPerSec: row.ticks_per_sec,
     ruleDiffsCount: row.rule_diffs_count,
+    stateHash: stats.stateHash ?? null,
     breachTick: stats.breachTick ?? row.breach_tick ?? null,
     firstLineRampartLostTick: stats.firstLineRampartLostTick ?? row.first_line_rampart_lost_tick ?? null,
     firstRampartLostTick: stats.firstRampartLostTick ?? row.first_rampart_lost_tick ?? null,
@@ -327,6 +332,8 @@ export async function runMatrix(
     cfg = cfgOrPath;
   }
 
+  validateMatrixConfig(cfg);
+
   if (!cfg || typeof cfg.name !== "string" || !cfg.name.trim()) {
     throw new Error("Matrix config requires a non-empty 'name'");
   }
@@ -345,6 +352,7 @@ export async function runMatrix(
     }
     const parsed = JSON.parse(readFileSync(scPath, "utf8"));
     baseScenario = Array.isArray(parsed) ? parsed[0] : parsed;
+    validateScenarioSpecInput(baseScenario, "baseScenario");
     scenarioBaseDir = dirname(scPath);
   } else {
     baseScenario = cfg.baseScenario;
@@ -362,11 +370,7 @@ export async function runMatrix(
         ? baseScenario.measures
         : ["outcome", "winner", "ticksRun", "rclReached", "blueEnergyHarvested", "netEfficiencyScore"];
 
-  for (const m of measures) {
-    if (!KNOWN_MEASURES[m] && !m.includes(".")) {
-      throw new Error(`Unknown measure '${m}' (use a known field or a dotted path like seatStats.blue.structuresLost)`);
-    }
-  }
+  validateMeasureNames(measures);
 
   const axisNames = cfg.axes.map((a) => a.name);
   const groupBy = (opts.groupBy && opts.groupBy.length > 0)
@@ -454,7 +458,9 @@ export async function runMatrix(
       onLog: opts.quiet ? () => {} : (m) => process.stdout.write(`${m}\n`),
     };
     const pendingScenarios: ScenarioSpec[] = [];
-    for (const item of pendingItems) {
+    for (let pi = 0; pi < pendingItems.length; pi++) {
+      const item = pendingItems[pi];
+      validateScenarioSpecInput(item.input, `matrix.cell[${pi}]`);
       pendingScenarios.push(await resolveScenarioSpec(item.input, resolveOpts));
     }
 

@@ -6,6 +6,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } f
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { encodeTerrain } from "../maps/mapGenerator.ts";
 import { isFriendly, type WorldState } from "../engine/worldState.ts";
 import { resolveBotEntry, type BotDriver } from "../runtime/botDrivers.ts";
@@ -16,6 +17,8 @@ export interface RecordOptions {
   rooms?: string[];
   fromTick?: number;
   toTick?: number;
+  every?: number;
+  gzip?: boolean;
   memoryPath?: string;
 }
 
@@ -41,11 +44,23 @@ export interface ReplayHeader {
   recordRooms: string[] | null;
   fromTick: number;
   toTick: number | null;
+  every?: number;
   rooms: string[];
   terrain: Record<string, string>;
   sources: Record<string, Array<{ x: number; y: number }>>;
   minerals: Record<string, Array<{ x: number; y: number; mineralType: string }>>;
   seats: ReplaySeatHeader[];
+}
+
+export interface ReplayCreepDef {
+  id: string;
+  name: string;
+  owner: string;
+  fullBody: Record<string, number>;
+  bodyParts: string[];
+  boosts: Record<string, string>;
+  hitsMax: number;
+  pc?: boolean;
 }
 
 export interface ReplayCreep {
@@ -58,7 +73,10 @@ export interface ReplayCreep {
   hits: number;
   hitsMax: number;
   body: Record<string, number>;
+  fullBody?: Record<string, number>;
+  bodyParts?: string[];
   boosts: Record<string, string>;
+  fullBoosts?: Record<string, string>;
   fatigue: number;
   say?: string;
   pc?: boolean;
@@ -99,6 +117,7 @@ export interface ReplayFrame {
   type: "frame";
   tick: number;
   rooms: string[];
+  creepDefs?: ReplayCreepDef[];
   creeps: ReplayCreep[];
   structures: ReplayStructure[];
   structuresRemoved: string[];
@@ -117,6 +136,7 @@ export interface ReplayEndRecord {
 
 export interface LoadedReplay {
   header: ReplayHeader;
+  creepDefs: Record<string, ReplayCreepDef>;
   frames: ReplayFrame[];
   end?: ReplayEndRecord;
 }
@@ -164,11 +184,15 @@ export class MatchRecorder {
   private ended = false;
   private lastStructures = new Map<string, string>();
   private seenRooms = new Set<string>();
+  private seenCreepDefs = new Set<string>();
   private explicitRooms: Set<string> | null;
   private defaultRoom: string;
   private defenderId: string;
   private fromTick: number;
   private toTick: number | null;
+  private every: number;
+  private firstRecordedTick: number | null = null;
+  private useGzip: boolean;
   private memoryPaths = new Map<string, string>();
   private rawMemCache = new Map<string, { raw: string; parsed: any }>();
 
@@ -179,7 +203,9 @@ export class MatchRecorder {
     defaultRoom: string;
     defenderId: string;
   }) {
-    this.filePath = resolve(opts.record.path);
+    this.useGzip = opts.record.gzip !== false;
+    const rawResolved = resolve(opts.record.path);
+    this.filePath = this.useGzip && !rawResolved.endsWith(".gz") ? `${rawResolved}.gz` : rawResolved;
     const parent = dirname(this.filePath);
     if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
     this.fd = openSync(this.filePath, "w");
@@ -188,6 +214,7 @@ export class MatchRecorder {
     this.defenderId = opts.defenderId;
     this.fromTick = opts.record.fromTick ?? 0;
     this.toTick = opts.record.toTick ?? null;
+    this.every = Math.max(1, Math.floor(opts.record.every ?? 1));
     this.explicitRooms =
       opts.record.rooms && opts.record.rooms.length > 0
         ? new Set(opts.record.rooms.filter(Boolean))
@@ -243,6 +270,7 @@ export class MatchRecorder {
       recordRooms: this.explicitRooms ? Array.from(this.explicitRooms).sort() : null,
       fromTick: this.fromTick,
       toTick: this.toTick,
+      ...(this.every > 1 ? { every: this.every } : {}),
       rooms: headerRooms,
       terrain,
       sources,
@@ -255,7 +283,12 @@ export class MatchRecorder {
 
   private flush(): void {
     if (this.closed || this.buffer.length === 0) return;
-    writeSync(this.fd, `${this.buffer.join("\n")}\n`, null, "utf8");
+    const chunk = `${this.buffer.join("\n")}\n`;
+    if (this.useGzip) {
+      writeSync(this.fd, gzipSync(Buffer.from(chunk, "utf8")));
+    } else {
+      writeSync(this.fd, chunk, null, "utf8");
+    }
     this.buffer.length = 0;
   }
 
@@ -296,6 +329,11 @@ export class MatchRecorder {
     if (this.closed) return;
     if (resolvedTick < this.fromTick) return;
     if (this.toTick !== null && resolvedTick > this.toTick) return;
+    if (this.firstRecordedTick === null) {
+      this.firstRecordedTick = resolvedTick;
+    } else if (this.every > 1 && (resolvedTick - this.firstRecordedTick) % this.every !== 0) {
+      return;
+    }
 
     const activeRooms = new Set<string>();
     if (this.explicitRooms) {
@@ -319,10 +357,32 @@ export class MatchRecorder {
     }
     const roomsSorted = Array.from(activeRooms).sort();
 
+    const creepDefs: ReplayCreepDef[] = [];
     const creeps: ReplayCreep[] = [];
     for (const id in world.creeps) {
       const c = world.creeps[id];
       if (c.spawning || !activeRooms.has(c.pos.roomName)) continue;
+      if (!this.seenCreepDefs.has(c.id)) {
+        this.seenCreepDefs.add(c.id);
+        const fullBody: Record<string, number> = {};
+        const fullBoosts: Record<string, string> = {};
+        const bodyParts: string[] = [];
+        for (let i = 0; i < c.body.length; i++) {
+          const p = c.body[i];
+          fullBody[p.type] = (fullBody[p.type] ?? 0) + 1;
+          bodyParts.push(p.type);
+          if (p.boost && !fullBoosts[p.type]) fullBoosts[p.type] = p.boost;
+        }
+        creepDefs.push({
+          id: c.id,
+          name: c.name,
+          owner: c.ownerId,
+          fullBody,
+          bodyParts,
+          boosts: fullBoosts,
+          hitsMax: c.hitsMax,
+        });
+      }
       const body: Record<string, number> = {};
       const boosts: Record<string, string> = {};
       for (let i = 0; i < c.body.length; i++) {
@@ -351,6 +411,19 @@ export class MatchRecorder {
     for (const id in world.powerCreeps) {
       const pc = world.powerCreeps[id];
       if (!pc.pos || pc.ticksToLive <= 0 || !activeRooms.has(pc.pos.roomName)) continue;
+      if (!this.seenCreepDefs.has(pc.id)) {
+        this.seenCreepDefs.add(pc.id);
+        creepDefs.push({
+          id: pc.id,
+          name: pc.name,
+          owner: pc.ownerId,
+          fullBody: { power: pc.level },
+          bodyParts: ["power"],
+          boosts: {},
+          hitsMax: pc.hitsMax,
+          pc: true,
+        });
+      }
       const rec: ReplayCreep = {
         id: pc.id,
         name: pc.name,
@@ -444,6 +517,7 @@ export class MatchRecorder {
       type: "frame",
       tick: resolvedTick,
       rooms: roomsSorted,
+      ...(creepDefs.length > 0 ? { creepDefs } : {}),
       creeps,
       structures,
       structuresRemoved,
@@ -482,21 +556,38 @@ export class MatchRecorder {
 }
 
 export function loadReplayFile(filePath: string): LoadedReplay {
-  const lines = readFileSync(resolve(filePath), "utf8")
+  let abs = resolve(filePath);
+  if (!existsSync(abs) && !abs.endsWith(".gz") && existsSync(`${abs}.gz`)) {
+    abs = `${abs}.gz`;
+  }
+  const raw = readFileSync(abs);
+  const text =
+    raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b
+      ? gunzipSync(raw).toString("utf8")
+      : raw.toString("utf8");
+  const lines = text
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
   if (lines.length === 0) throw new Error(`Replay file is empty: ${filePath}`);
   const header = JSON.parse(lines[0]) as ReplayHeader;
   if (header.type !== "header") throw new Error(`Replay file missing header record: ${filePath}`);
+  const creepDefs: Record<string, ReplayCreepDef> = {};
   const frames: ReplayFrame[] = [];
   let end: ReplayEndRecord | undefined;
   for (let i = 1; i < lines.length; i++) {
     const rec = JSON.parse(lines[i]);
-    if (rec.type === "frame") frames.push(rec as ReplayFrame);
-    else if (rec.type === "end") end = rec as ReplayEndRecord;
+    if (rec.type === "frame") {
+      const f = rec as ReplayFrame;
+      if (Array.isArray(f.creepDefs)) {
+        for (const def of f.creepDefs) creepDefs[def.id] = def;
+      }
+      frames.push(f);
+    } else if (rec.type === "end") {
+      end = rec as ReplayEndRecord;
+    }
   }
-  return { header, frames, end };
+  return { header, creepDefs, frames, end };
 }
 
 export function reconstructFrameState(replay: LoadedReplay, frameIndex: number): ReconstructedFrame {
@@ -512,9 +603,19 @@ export function reconstructFrameState(replay: LoadedReplay, frameIndex: number):
     }
   }
   const target = replay.frames[clamped];
+  const creeps: ReplayCreep[] = target.creeps.map((c) => {
+    const def = replay.creepDefs?.[c.id];
+    if (!def) return c;
+    return {
+      ...c,
+      fullBody: def.fullBody,
+      bodyParts: def.bodyParts,
+      fullBoosts: def.boosts,
+    };
+  });
   return {
     tick: target.tick,
-    creeps: target.creeps,
+    creeps,
     structures,
     actions: target.actions,
     controllers: target.controllers,

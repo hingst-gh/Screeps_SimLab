@@ -478,7 +478,7 @@ describe("rules matrix — 3.2 Movement and room borders", () => {
     assert.equal(bc.Game.spawns.Spawn1.spawnCreep(["move"], "blocked1"), C.OK);
     for (let i = 0; i < 4; i++) resolveTick(world);
     assert.ok(world.structures["sp1"].spawning, "Spawn must stay spawning while ring is blocked");
-    assert.equal(world.structures["sp1"].spawning!.remainingTime, 1);
+    assert.equal(world.structures["sp1"].spawning!.remainingTime, 0);
     // Unblock (11,10) -> creep born next tick
     world.rooms["W1N1"].terrain[10 * 50 + 11] = 0;
     resolveTick(world);

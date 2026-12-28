@@ -1199,7 +1199,7 @@ describe("Review 6 containment, targeting, and reporting", () => {
         noCalibrate: true,
         quiet: true,
       });
-      const files = readdirSync(recDir).filter((f) => f.endsWith(".jsonl"));
+      const files = readdirSync(recDir).filter((f) => f.endsWith(".jsonl") || f.endsWith(".jsonl.gz"));
       assert.equal(files.length, 1, `Expected 1 recorded replay, got ${files.join(", ")}`);
       assert.ok(files[0].includes("dismantler"), files[0]);
       assert.equal(summary.recordedReplays.length, 1);

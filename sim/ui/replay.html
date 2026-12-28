@@ -264,7 +264,7 @@
     <span class="meta" id="matchMeta">No replay loaded</span>
   </div>
   <div class="toolbar">
-    <label class="file-btn">Load Replay<input type="file" id="fileInput" accept=".jsonl,.ndjson,.json,.txt" /></label>
+    <label class="file-btn">Load Replay<input type="file" id="fileInput" accept=".jsonl,.jsonl.gz,.gz,.ndjson,.json,.txt" /></label>
     <button id="sideBySideBtn" title="Show two rooms side by side" disabled>2-Room View</button>
     <span class="meta" id="endMeta"></span>
   </div>
@@ -275,9 +275,9 @@
     <div class="canvas-area" id="canvasArea">
       <div class="empty-state" id="emptyState">
         <h2>Drop a replay file here</h2>
-        <div class="mono">Generated via: npm run sim -- run ... --record match.jsonl</div>
+        <div class="mono">Generated via: npm run sim -- run ... --record match.jsonl.gz</div>
         <div class="muted" style="font-size:12px;">Zero network requests. Files stay completely local in your browser.</div>
-        <label class="file-btn">Choose File<input type="file" id="fileInputEmpty" accept=".jsonl,.ndjson,.json,.txt" /></label>
+        <label class="file-btn">Choose File<input type="file" id="fileInputEmpty" accept=".jsonl,.jsonl.gz,.gz,.ndjson,.json,.txt" /></label>
       </div>
     </div>
     <div class="controls-bar">
@@ -347,6 +347,7 @@ const state = {
   hitWallByFrame: [],
   hoverTile: null,
   lastStructures: new Map(),
+  creepDefs: new Map(),
 };
 
 const el = (id) => document.getElementById(id);
@@ -433,11 +434,17 @@ function buildIndices() {
   state.wallSeries = new Map();
   state.wallMeta = new Map();
   state.hitWallByFrame = new Array(state.frames.length).fill(null);
+  state.creepDefs = new Map();
 
   const cur = new Map();
   const prevWallHits = new Map();
   for (let fi = 0; fi < state.frames.length; fi++) {
     const f = state.frames[fi];
+    if (Array.isArray(f.creepDefs)) {
+      for (let di = 0; di < f.creepDefs.length; di++) {
+        state.creepDefs.set(f.creepDefs[di].id, f.creepDefs[di]);
+      }
+    }
     for (let i = 0; i < f.structures.length; i++) {
       const s = f.structures[i];
       cur.set(s.id, s);
@@ -721,7 +728,8 @@ function renderRoomCanvas(canvas, rn, frame, structsMap) {
     ctx.lineWidth = c.id === state.selectedCreepId ? 1.8 : 0.9;
     ctx.stroke();
     ctx.fillStyle = "#0b0f14";
-    ctx.fillText(creepBadge(c.body), cx, cy + 0.5);
+    const def = state.creepDefs.get(c.id);
+    ctx.fillText(creepBadge((def && def.fullBody) || c.body), cx, cy + 0.5);
     if (c.hits < c.hitsMax) {
       const frac = Math.max(0, Math.min(1, c.hits / Math.max(1, c.hitsMax)));
       ctx.fillStyle = "#0f172a";
@@ -815,10 +823,14 @@ function renderCreeps(frame) {
       item.className = "creep-item" + (c.id === state.selectedCreepId ? " selected" : "");
       const frac = Math.max(0, Math.min(100, Math.round((c.hits / Math.max(1, c.hitsMax)) * 100)));
       const boostTxt = c.boosts && Object.keys(c.boosts).length > 0 ? " [" + Object.values(c.boosts).join(",") + "]" : "";
+      const def = state.creepDefs.get(c.id);
+      const liveTxt = fmtBody(c.body);
+      const fullTxt = def && def.fullBody ? fmtBody(def.fullBody) : liveTxt;
+      const bodyTxt = fullTxt !== liveTxt ? liveTxt + " (full: " + fullTxt + ")" : liveTxt;
       item.innerHTML =
         '<div class="creep-top"><span>' + esc(c.name) + '</span><span>' + fmtNum(c.hits) + '/' + fmtNum(c.hitsMax) + '</span></div>' +
         '<div class="hp-bar"><div class="hp-fill" style="width:' + frac + '%;background:' + (frac > 50 ? "#22c55e" : frac > 25 ? "#f59e0b" : "#ef4444") + '"></div></div>' +
-        '<div class="creep-sub">' + esc(c.room) + ' (' + c.x + ',' + c.y + ') | ' + esc(fmtBody(c.body)) + esc(boostTxt) +
+        '<div class="creep-sub">' + esc(c.room) + ' (' + c.x + ',' + c.y + ') | ' + esc(bodyTxt) + esc(boostTxt) +
         (c.fatigue > 0 ? ' | fat=' + c.fatigue : '') + (c.say ? ' | "' + esc(c.say) + '"' : '') + '</div>';
       item.onclick = () => {
         state.selectedCreepId = c.id;
@@ -929,8 +941,11 @@ function updateHoverBox() {
   for (let i = 0; i < frame.creeps.length; i++) {
     const c = frame.creeps[i];
     if (c.room === ht.room && c.x === ht.x && c.y === ht.y) {
+      const def = state.creepDefs.get(c.id);
+      const liveTxt = fmtBody(c.body);
+      const fullTxt = def && def.fullBody ? fmtBody(def.fullBody) : liveTxt;
       lines.push("creep: " + c.name + " [" + c.owner + "] " + fmtNum(c.hits) + "/" + fmtNum(c.hitsMax));
-      lines.push("  body: " + fmtBody(c.body) + (Object.keys(c.boosts || {}).length ? " boosts=" + JSON.stringify(c.boosts) : ""));
+      lines.push("  body: " + (fullTxt !== liveTxt ? liveTxt + " (full: " + fullTxt + ")" : liveTxt) + (Object.keys(c.boosts || {}).length ? " boosts=" + JSON.stringify(c.boosts) : ""));
       if (c.fatigue > 0 || c.say) lines.push("  fat=" + c.fatigue + (c.say ? ' say="' + c.say + '"' : ""));
     }
   }
@@ -994,18 +1009,26 @@ function stepFrame(delta) {
   renderCurrent();
 }
 
-function handleFile(file) {
+async function handleFile(file) {
   if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    try {
-      const parsed = parseReplayText(String(reader.result || ""));
-      loadReplayObj(parsed, file.name);
-    } catch (err) {
-      alert("Failed to load replay: " + (err && err.message ? err.message : String(err)));
+  try {
+    const buf = await file.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    let text;
+    if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) {
+      if (typeof DecompressionStream === "undefined") {
+        throw new Error("This browser does not support DecompressionStream for .gz replays.");
+      }
+      const stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream("gzip"));
+      text = await new Response(stream).text();
+    } else {
+      text = new TextDecoder().decode(u8);
     }
-  };
-  reader.readAsText(file);
+    const parsed = parseReplayText(text);
+    loadReplayObj(parsed, file.name);
+  } catch (err) {
+    alert("Failed to load replay: " + (err && err.message ? err.message : String(err)));
+  }
 }
 
 el("fileInput").addEventListener("change", (ev) => handleFile(ev.target.files[0]));

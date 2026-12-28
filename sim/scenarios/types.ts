@@ -294,6 +294,11 @@ export interface ScenarioSpec {
   consoleMaxLines?: number;
   consoleMaxChars?: number;
   defenseQuietTicks?: number;
+  record?: string;
+  recordFrom?: number;
+  recordTo?: number;
+  recordEvery?: number;
+  recordRooms?: string[];
   recordMemoryPath?: string;
   roomStatus?: Record<string, RoomStatusInfo>;
   offline?: boolean;

@@ -197,10 +197,29 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
         if (total === 1) {
           runRecord = opts.record;
         } else {
-          const ext = extname(opts.record.path) || ".jsonl";
-          const base = basename(opts.record.path, extname(opts.record.path));
-          runRecord = { ...opts.record, path: join(dirname(opts.record.path), `${base}.run${idx + 1}${ext}`) };
+          const rawPath = opts.record.path;
+          const isGz = rawPath.endsWith(".gz");
+          const stemPath = isGz ? rawPath.slice(0, -3) : rawPath;
+          const ext = extname(stemPath) || ".jsonl";
+          const base = basename(stemPath, extname(stemPath));
+          const suffix = isGz ? `${ext}.gz` : ext;
+          runRecord = { ...opts.record, path: join(dirname(rawPath), `${base}.run${idx + 1}${suffix}`) };
         }
+      } else if (spec.record && total > 1) {
+        const rawPath = spec.record;
+        const isGz = rawPath.endsWith(".gz");
+        const stemPath = isGz ? rawPath.slice(0, -3) : rawPath;
+        const ext = extname(stemPath) || ".jsonl";
+        const base = basename(stemPath, extname(stemPath));
+        const suffix = isGz ? `${ext}.gz` : ext;
+        runRecord = {
+          path: join(dirname(rawPath), `${base}.run${idx + 1}${suffix}`),
+          rooms: spec.recordRooms,
+          fromTick: spec.recordFrom,
+          toTick: spec.recordTo,
+          every: spec.recordEvery,
+          memoryPath: spec.recordMemoryPath,
+        };
       }
       w.send({
         type: "run",

@@ -5,8 +5,11 @@
 ## Quick CLI Reference
 
 ```bash
+# List every known measure name with one line of meaning
+npm run sim -- measures [--json]
+
 # Run a single scenario JSON (or JSON array of scenarios)
-npm run sim -- run path/to/scenario.json [--ticks N] [--seed N] [--mode auto|vm|fast] [--json]
+npm run sim -- run path/to/scenario.json [--ticks N] [--seed N] [--mode auto|vm|fast] [--console-out FILE] [--record FILE --record-every N] [--json]
 
 # Save whole world state at a specific tick (or end of match if --save-state-tick is omitted)
 npm run sim -- run economy --bot path/to/main.js --ticks 2000 --save-state sim/snapshots/t2000.json
@@ -24,7 +27,7 @@ SCREEPS_TOKEN=... npm run sim -- import-room W1N1 --shard shard3 --split-rampart
 
 ## Schema Overview
 
-Relative file paths inside a scenario JSON are checked relative to the scenario file's directory first, then relative to the repository root.
+Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail immediately with the field path and nearest known name. Relative file paths inside a scenario JSON are checked relative to the scenario file's directory first, then relative to the repository root.
 
 | Field | Type | Description |
 |---|---|---|
@@ -34,7 +37,7 @@ Relative file paths inside a scenario JSON are checked relative to the scenario 
 | `goal` | `"economy" \| "defense" \| "arena" \| "keeper_harvest"` | Scoring and default end-condition mode. |
 | `roomName` | `string` | Primary room name (inferred from first room when omitted). |
 | `seed` | `number` | Deterministic PRNG seed (default `100`). |
-| `maxTicks` | `number` | Tick cap (default `endConditions.maxTicks ?? 1000`). |
+| `maxTicks` | `number` | Tick cap (default `endConditions.maxTicks ?? 1000`). When resuming with `fromState`, `maxTicks` counts ticks run from the resume point. |
 | `executionMode` | `"auto" \| "vm" \| "fast"` | `"auto"` uses `fast` for 1 CJS seat, `vm` for 2+ CJS seats or any `opponent:` seat. |
 | `engineMode` | `"fast" \| "reference"` | Fast resolver (default) or `@screeps/engine@4.4.4` referee. |
 | `cpuMode` | `"model" \| "wall"` | CPU accounting mode (default `"model"`). |
@@ -54,13 +57,20 @@ Relative file paths inside a scenario JSON are checked relative to the scenario 
 | `stock` | `string \| string[]` | Preset name (`rcl8-boosted`, `rcl8-t2`, `rcl8-t1`, `rcl8-unboosted`, `rcl6-boosted`; aliases `rcl8`, `rcl8-t3`) and/or `key=value` overrides (e.g. `"rcl8-boosted,storage.energy=800000"`). |
 | `supply` | `DefenderSupplySpec` | Explicit `storage`, `terminal`, `towers`, `spawns`, `extensions`, `labs`, and `income` (`closed` or `remote`). |
 | `safeModes` | `number` | Overrides controller `safeModeAvailable`. When omitted, uses the base stamp file's value (default `1` for owned controllers). |
-| `events` | `ScriptedEvent[]` | Timed events: `spawn_wave`, `spawn_power_creep`, `spawn_nuke`, `cut_remote_income`, `console`, `flag`. |
+| `events` | `ScriptedEvent[]` | Timed events: `spawn_wave`, `spawn_power_creep`, `spawn_nuke`, `cut_remote_income`, `console`, `flag`. With `fromState`, event `tick` values are absolute `Game.time`. |
 | `reinforcements` | `WaveReinforcementSpec[]` | Dynamic wave spawner (`count`, `budget`, or `continuous`) with safe-mode waiting and target switching. |
 | `attackPlan` | `ScenarioAttackPlanSpec` | Declarative built-in attack plan (`planName`, `ownerId`, `defenderId`, `boostTier`, `size`, `waves`, `entryRank`, `seed`, etc.). |
-| `fromState` | `string` | Path to a saved `WorldSnapshot` JSON to resume/branch from (preserves rooms, structures, creeps, Memory, segments, RNG state). |
+| `fromState` | `string` | Path to a saved `WorldSnapshot` JSON to resume/branch from (preserves rooms, structures, creeps, Memory, segments, RNG state). Event ticks and reported ticks remain absolute `Game.time`, while `maxTicks` counts ticks from the resume point. |
 | `saveState` | `{ path, tick? }` | Saves full `WorldSnapshot` JSON after `tick` (or end of match when `tick` is omitted). |
+| `record` | `string` | Output path for replay recording. Written as gzip JSONL by default (`.gz` is appended if missing). Frames record each creep's full body once in `creepDefs` and live part counts per frame. |
+| `recordFrom` | `number` | First absolute tick to include in the replay recording. |
+| `recordTo` | `number` | Last absolute tick to include in the replay recording. |
+| `recordEvery` | `number` | Record every Nth eligible tick (anchored at the first eligible tick; integer >= 1). |
+| `recordRooms` | `string[]` | Restrict recorded frames to these room names. |
 | `endConditions` | `ScenarioEndConditions` | `{ maxTicks, stopOnCoreLost, stopOnAllSpawnsLost, stopOnRaidersEliminated, stopOnAttackersWithdrew, quietTicks, stopAtRcl, disableEarlyStop }`. |
-| `measures` | `string[]` | Metric names (or dotted paths like `seatStats.blue.structuresLost`) extracted into `measuredValues` and matrix summaries. |
+| `measures` | `string[]` | Validated metric names (or dotted paths like `seatStats.blue.structuresLost`, `seatStats.blue.rclReached`, `stateHash`) extracted into `measuredValues` and matrix summaries. Run `npm run sim -- measures` for the full list. |
+
+Note on console output: `--json` writes only JSON to stdout in both `fast` and `vm` modes. Per-seat bot logs are returned in `topRuns[].botConsoleBySeat`, event console logs in `topRuns[].consoleResults[].logs`, and `--console-out FILE` writes all console output to a file (JSON when ending in `.json`, otherwise line-formatted text).
 
 ### `roomSpecs` Variants
 

@@ -27,6 +27,9 @@ export interface FactionLedger {
   boostMineralCost: number;
   boostEnergyCost: number;
   towerEnergySpent: number;
+  towerAttackEnergy: number;
+  towerHealEnergy: number;
+  towerRepairEnergy: number;
   repairEnergySpent: number;
   buildEnergySpent: number;
   upgradeEnergySpent: number;
@@ -42,6 +45,9 @@ export interface FactionLedger {
   healingDone: number;
   creepsSpawned: number;
   creepsLost: number;
+  creepsKilled: number;
+  creepsExpired: number;
+  creepsRecycled: number;
   structuresBuilt: number;
   structuresLost: number;
   borderBounces: number;
@@ -392,6 +398,9 @@ export function createEmptyLedger(): FactionLedger {
     boostMineralCost: 0,
     boostEnergyCost: 0,
     towerEnergySpent: 0,
+    towerAttackEnergy: 0,
+    towerHealEnergy: 0,
+    towerRepairEnergy: 0,
     repairEnergySpent: 0,
     buildEnergySpent: 0,
     upgradeEnergySpent: 0,
@@ -407,6 +416,9 @@ export function createEmptyLedger(): FactionLedger {
     healingDone: 0,
     creepsSpawned: 0,
     creepsLost: 0,
+    creepsKilled: 0,
+    creepsExpired: 0,
+    creepsRecycled: 0,
     structuresBuilt: 0,
     structuresLost: 0,
     borderBounces: 0,

@@ -58,6 +58,7 @@ export class IsolatedSeatDriver implements BotDriver {
   private worldRef: WorldState;
   private consoleMaxLines: number;
   private consoleMaxChars: number;
+  private lastRngState?: number;
 
   constructor(opts: {
     factionId: string;
@@ -66,6 +67,7 @@ export class IsolatedSeatDriver implements BotDriver {
     containment: ContainmentProbe;
     weights?: Record<string, number>;
     initialMemory?: Record<string, any>;
+    initialRngState?: number;
     timeoutMs?: number;
     cpuMode?: CpuMode;
     globalResetAtTicks?: number[];
@@ -78,6 +80,7 @@ export class IsolatedSeatDriver implements BotDriver {
     this.lastCpuMode = opts.cpuMode ?? "model";
     this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
     this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
+    this.lastRngState = opts.initialRngState;
 
     const { botDir } = resolveBotEntry(opts.botPath);
     const absBotPath = resolve(opts.botPath);
@@ -165,6 +168,7 @@ export class IsolatedSeatDriver implements BotDriver {
       botPath: absBotPath,
       weights: opts.weights,
       initialMemory: opts.initialMemory,
+      initialRngState: opts.initialRngState,
       cpuLimit: fac?.cpuLimit,
       cpuBucket: fac?.cpuBucket,
       gcl: fac?.gcl,
@@ -293,6 +297,7 @@ export class IsolatedSeatDriver implements BotDriver {
     fac.observedRoomsNextTick = new Set(Array.isArray(out.observedRoomsNextTick) ? out.observedRoomsNextTick : []);
     fac.cpuBucket = out.cpuBucket ?? fac.cpuBucket;
     fac.nonDeterministic = fac.nonDeterministic || Boolean(out.nonDeterministic);
+    if (typeof out.rngState === "number") this.lastRngState = out.rngState;
     fac.ledger.memoryBytesLast = out.memoryBytesLast ?? fac.ledger.memoryBytesLast;
     if (Array.isArray(out.botConsoleLogs)) {
       for (const l of out.botConsoleLogs) {
@@ -356,6 +361,10 @@ export class IsolatedSeatDriver implements BotDriver {
 
   flushMemory(world: WorldState = this.worldRef): string {
     return world.factions[this.factionId]?.rawMemory ?? "";
+  }
+
+  getRngState(): number | undefined {
+    return this.lastRngState;
   }
 
   readMemoryPath(path: string, world: WorldState = this.worldRef): any {

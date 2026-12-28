@@ -522,7 +522,15 @@ describe("self-play findings & replay recorder", () => {
       assert.equal(resOn.blueDamageDealt, resOff.blueDamageDealt);
       assert.equal(resOn.redDamageDealt, resOff.redDamageDealt);
       assert.equal(resOn.blueStructuresLost, resOff.blueStructuresLost);
-      assert.deepEqual(resOn.seatStats, resOff.seatStats);
+      const stripWall = (stats: Record<string, any>) =>
+        Object.fromEntries(
+          Object.entries(stats).map(([k, v]) => {
+            const { avgWallMs: _w, ...rest } = v;
+            return [k, rest];
+          }),
+        );
+      assert.deepEqual(stripWall(resOn.seatStats), stripWall(resOff.seatStats));
+      assert.equal(resOn.stateHash, resOff.stateHash);
 
       const loaded = loadReplayFile(recPath);
       assert.equal(loaded.header.type, "header");
@@ -630,7 +638,7 @@ describe("self-play findings & replay recorder", () => {
       } finally {
         db.close();
       }
-      assert.ok(existsSync(workerRecPath));
+      assert.ok(existsSync(`${workerRecPath}.gz`) || existsSync(workerRecPath));
       assert.equal(loadReplayFile(workerRecPath).frames.length, 15);
 
       // Verify sim/ui/replay.html exists, has zero network references, and valid inline JS syntax.

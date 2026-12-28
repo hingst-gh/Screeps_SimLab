@@ -18,6 +18,7 @@ import { CPU_MODEL_VERSION } from "../engine/cpuModel.ts";
 import { isUsingPathfinderFallback } from "../engine/pathfinder.ts";
 import {
   captureWorldSnapshot,
+  computeWorldStateHash,
   loadSnapshotFile,
   restoreWorldSnapshot,
   saveSnapshotFile,
@@ -103,18 +104,31 @@ export interface SeatSiegeStats {
   seatId: string;
   username: string;
   roomName?: string;
+  rclReached: number;
+  rclProgress: number;
+  energyHarvested: number;
+  ownEnergyHarvested: number;
+  remoteEnergyHarvested: number;
+  mineralsHarvested: number;
   structuresLost: number;
   structuresLostByType: Record<string, number>;
   lowestRampartHits: number | null;
   rampartsInitial: number;
   rampartsRemaining: number;
   towerEnergySpent: number;
+  towerAttackEnergy: number;
+  towerHealEnergy: number;
+  towerRepairEnergy: number;
   repairEnergySpent: number;
   creepBodyEnergyCost: number;
   creepBoostMineralCost: number;
   creepSpawnEnergySpent: number;
   creepsSpawned: number;
   creepsLost: number;
+  creepsKilled: number;
+  creepsExpired: number;
+  creepsRecycled: number;
+  damageDealt: number;
   damageDealtCreeps: number;
   damageDealtStructures: number;
   damageTaken: number;
@@ -131,6 +145,13 @@ export interface SeatSiegeStats {
   terminalLostTick?: number | null;
   lastTowerLostTick?: number | null;
   breachTick: number | null;
+  borderBounces: number;
+  spawnBusyTicks: number;
+  ordersCount: number;
+  memoryBytesLast: number;
+  avgModelCpu: number;
+  avgWallMs: number;
+  botErrorsCount: number;
 }
 
 export interface MatchResult {
@@ -151,9 +172,13 @@ export interface MatchResult {
   outcome: string;
   terminationReason: string;
   failureDiagnosis: string;
+  stateHash: string;
   blueBodyCost: number;
   blueBoostCost: number;
   blueTowerEnergy: number;
+  blueTowerAttackEnergy: number;
+  blueTowerHealEnergy: number;
+  blueTowerRepairEnergy: number;
   blueRepairEnergy: number;
   blueEnergyHarvested: number;
   ownEnergyHarvested: number;
@@ -739,6 +764,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           containment: probe,
           weights: f.weights,
           initialMemory: initMem,
+          initialRngState: initRngState,
           timeoutMs: watchdogMs,
           cpuMode,
           globalResetAtTicks: f.globalResetAtTicks,
@@ -1007,12 +1033,29 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     savedStatePath = saveSnapshotFile(spec.saveState.path, snap);
   };
 
-  const recorder = opts.record
+  const effectiveRecord: RecordOptions | undefined = opts.record
+    ? {
+        ...opts.record,
+        rooms: opts.record.rooms ?? spec.recordRooms,
+        fromTick: opts.record.fromTick ?? spec.recordFrom,
+        toTick: opts.record.toTick ?? spec.recordTo,
+        every: opts.record.every ?? spec.recordEvery,
+        memoryPath: opts.record.memoryPath ?? spec.recordMemoryPath,
+      }
+    : spec.record
+      ? {
+          path: spec.record,
+          rooms: spec.recordRooms,
+          fromTick: spec.recordFrom,
+          toTick: spec.recordTo,
+          every: spec.recordEvery,
+          memoryPath: spec.recordMemoryPath,
+        }
+      : undefined;
+
+  const recorder = effectiveRecord
     ? new MatchRecorder({
-        record: {
-          ...opts.record,
-          memoryPath: opts.record.memoryPath ?? spec.recordMemoryPath,
-        },
+        record: effectiveRecord,
         spec,
         world,
         defaultRoom: effectiveRoomName,
@@ -1540,6 +1583,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   };
 
   const hasAsyncDriver = drivers.some((d) => Boolean(d.isAsync));
+  const finalDriverRngStates: Record<string, number> = {};
 
   try {
   try {
@@ -1781,9 +1825,19 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       captureAndSaveState();
     }
   } finally {
-    for (const drv of drivers) drv.dispose?.();
+    for (const drv of drivers) {
+      try {
+        drv.flushMemory?.(world);
+        const rs = drv.getRngState?.();
+        if (typeof rs === "number") finalDriverRngStates[drv.factionId] = rs;
+      } catch {
+        // ignore flush errors during teardown
+      }
+      drv.dispose?.();
+    }
   }
 
+  const stateHash = computeWorldStateHash(world, finalDriverRngStates);
   const durationMs = Number((performance.now() - startWall).toFixed(2));
   const ticksRun = Math.max(0, world.time - startTime);
   const ticksPerSec = Number((ticksRun / Math.max(0.001, durationMs / 1000)).toFixed(1));
@@ -1797,9 +1851,24 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const spawnEnergySpent = Math.max(0, blueBodyCost - (defTracker?.initialBodyCost ?? 0));
   const blueBoostCost = bL?.boostMineralCost ?? 0;
   const blueTowerEnergy = bL?.towerEnergySpent ?? 0;
+  const blueTowerAttackEnergy = bL?.towerAttackEnergy ?? 0;
+  const blueTowerHealEnergy = bL?.towerHealEnergy ?? 0;
+  const blueTowerRepairEnergy = bL?.towerRepairEnergy ?? 0;
   const blueHarvested = bL?.energyHarvested ?? 0;
   const blueMinerals = bL?.mineralsHarvested ?? 0;
   const blueStructLost = bL?.structuresLost ?? 0;
+
+  const seatCtrlBest = new Map<string, { level: number; progress: number }>();
+  for (const s of Object.values(world.structures)) {
+    if (s.structureType !== "controller" || !s.ownerId) continue;
+    const lvl = s.level ?? 0;
+    const prog = s.progress ?? 0;
+    const prev = seatCtrlBest.get(s.ownerId);
+    if (!prev || lvl > prev.level || (lvl === prev.level && prog > prev.progress)) {
+      seatCtrlBest.set(s.ownerId, { level: lvl, progress: prog });
+    }
+  }
+
   const seatStats: Record<string, SeatSiegeStats> = {};
   for (const f of spec.factions) {
     const tr = seatTrackers.get(f.id)!;
@@ -1814,24 +1883,40 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       }
     }
     const bodyCost = led?.bodyEnergyCost ?? 0;
+    const ctrl = seatCtrlBest.get(f.id);
+    const dmgCreeps = led?.damageDealtCreeps ?? 0;
+    const dmgStructs = led?.damageDealtStructures ?? 0;
     seatStats[f.id] = {
       seatId: f.id,
       username: f.username,
       ...(tr.homeRoom ? { roomName: tr.homeRoom } : {}),
+      rclReached: ctrl?.level ?? 0,
+      rclProgress: ctrl?.progress ?? 0,
+      energyHarvested: led?.energyHarvested ?? 0,
+      ownEnergyHarvested: led?.ownEnergyHarvested ?? 0,
+      remoteEnergyHarvested: led?.remoteEnergyHarvested ?? 0,
+      mineralsHarvested: led?.mineralsHarvested ?? 0,
       structuresLost: Math.max(lostTotal, led?.structuresLost ?? 0),
       structuresLostByType: lostByType,
       lowestRampartHits: tr.lowestRampartHits,
       rampartsInitial: tr.initialRamparts,
       rampartsRemaining: tr.rampartsRemaining,
       towerEnergySpent: led?.towerEnergySpent ?? 0,
+      towerAttackEnergy: led?.towerAttackEnergy ?? 0,
+      towerHealEnergy: led?.towerHealEnergy ?? 0,
+      towerRepairEnergy: led?.towerRepairEnergy ?? 0,
       repairEnergySpent: led?.repairEnergySpent ?? 0,
       creepBodyEnergyCost: bodyCost,
       creepBoostMineralCost: led?.boostMineralCost ?? 0,
       creepSpawnEnergySpent: Math.max(0, bodyCost - tr.initialBodyCost),
       creepsSpawned: led?.creepsSpawned ?? 0,
       creepsLost: led?.creepsLost ?? 0,
-      damageDealtCreeps: led?.damageDealtCreeps ?? 0,
-      damageDealtStructures: led?.damageDealtStructures ?? 0,
+      creepsKilled: led?.creepsKilled ?? 0,
+      creepsExpired: led?.creepsExpired ?? 0,
+      creepsRecycled: led?.creepsRecycled ?? 0,
+      damageDealt: dmgCreeps + dmgStructs,
+      damageDealtCreeps: dmgCreeps,
+      damageDealtStructures: dmgStructs,
       damageTaken: led?.damageTaken ?? 0,
       healingDone: led?.healingDone ?? 0,
       safeModesUsed: tr.safeModesUsed,
@@ -1846,6 +1931,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       terminalLostTick: tr.terminalLostTick,
       lastTowerLostTick: tr.lastTowerLostTick,
       breachTick: tr.breachTick,
+      borderBounces: led?.borderBounces ?? 0,
+      spawnBusyTicks: led?.spawnBusyTicks ?? 0,
+      ordersCount: led?.ordersCount ?? 0,
+      memoryBytesLast: led?.memoryBytesLast ?? 0,
+      avgModelCpu: Number((ticksRun > 0 ? (led?.modelCpuTotal ?? 0) / ticksRun : 0).toFixed(4)),
+      avgWallMs: Number((ticksRun > 0 ? (led?.jsCpuTotalMs ?? 0) / ticksRun : 0).toFixed(4)),
+      botErrorsCount: fac?.botErrors.length ?? 0,
     };
   }
   const structuresLostByType: Record<string, number> = seatStats[defenderId]?.structuresLostByType ?? {};
@@ -2017,9 +2109,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     outcome,
     terminationReason,
     failureDiagnosis,
+    stateHash,
     blueBodyCost,
     blueBoostCost,
     blueTowerEnergy,
+    blueTowerAttackEnergy,
+    blueTowerHealEnergy,
+    blueTowerRepairEnergy,
     blueRepairEnergy: bL?.repairEnergySpent ?? 0,
     blueEnergyHarvested: blueHarvested,
     ownEnergyHarvested: bL?.ownEnergyHarvested ?? 0,
@@ -2059,6 +2155,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         intentCpuTotal: Number((bL?.intentCpuTotal ?? 0).toFixed(4)),
         intentCountTotal: bL?.intentCountTotal ?? 0,
       },
+      stateHash,
+      blueTowerAttackEnergy,
+      blueTowerHealEnergy,
+      blueTowerRepairEnergy,
       ruleDiffsTotalCount,
       ruleDiffsStoredCount: ruleDiffs.length,
       first10Errors: allBotErrors.slice(0, 10),

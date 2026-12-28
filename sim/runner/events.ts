@@ -46,6 +46,7 @@ export interface ConsoleEventResult {
   ok: boolean;
   value?: any;
   error?: string;
+  logs?: Array<{ tick: number; level: string; text: string }>;
 }
 
 export interface IncomeRuleState {
@@ -1329,12 +1330,14 @@ export class EventScheduler {
           errors.push(err);
           continue;
         }
+        const prevLogLen = world.factions[ev.seat]?.botConsoleLogs.length ?? 0;
         const res = drv.evalConsole(ev.console, world);
         if (res && typeof (res as any).then === "function") {
           errors.push(`t=${world.time} console [${ev.seat}]: async seat requires processTickAsync`);
           continue;
         }
         const syncRes = res as { ok: boolean; value?: any; error?: string };
+        const logs = world.factions[ev.seat]?.botConsoleLogs.slice(prevLogLen) ?? [];
         this.consoleResults.push({
           tick: world.time,
           seat: ev.seat,
@@ -1342,6 +1345,7 @@ export class EventScheduler {
           ok: syncRes.ok,
           value: sanitizeConsoleValue(syncRes.value),
           error: syncRes.error,
+          logs,
         });
         if (!syncRes.ok) {
           errors.push(`t=${world.time} console [${ev.seat}]: ${syncRes.error ?? "unknown error"}`);
@@ -1495,7 +1499,9 @@ export class EventScheduler {
     this.eventsByTick.set(world.time, due!);
     for (const ev of asyncConsoles) {
       const drv = driversByFaction.get(ev.seat)!;
+      const prevLogLen = world.factions[ev.seat]?.botConsoleLogs.length ?? 0;
       const res = await drv.evalConsole!(ev.console, world);
+      const logs = world.factions[ev.seat]?.botConsoleLogs.slice(prevLogLen) ?? [];
       this.consoleResults.push({
         tick: world.time,
         seat: ev.seat,
@@ -1503,6 +1509,7 @@ export class EventScheduler {
         ok: res.ok,
         value: sanitizeConsoleValue(res.value),
         error: res.error,
+        logs,
       });
       if (!res.ok) errors.push(`t=${world.time} console [${ev.seat}]: ${res.error ?? "unknown error"}`);
     }
