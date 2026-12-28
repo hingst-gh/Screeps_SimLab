@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { classifyRoomType, formatRoomName, parseRoomName } from "../engine/coords.ts";
 import { closeEdgesToMissingNeighbors, type BlueprintStructure, type RoomBlueprint } from "./mapGenerator.ts";
 import type { BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
-import { assertIgnoredCachePath, normalizeStore } from "./roomImporter.ts";
+import { assertIgnoredCachePath, decodeScreepsMemoryPayload, extractBaseStampCreeps, normalizeStore } from "./roomImporter.ts";
 
 export interface ImportMapOptions {
   center: string;
@@ -20,6 +20,8 @@ export interface ImportMapOptions {
   rateMs?: number;
   splitRamparts?: boolean;
   withForeign?: boolean;
+  withCreeps?: boolean;
+  withMemory?: boolean;
   refresh?: boolean;
   offline?: boolean;
   fetchImpl?: typeof fetch;
@@ -56,6 +58,7 @@ export interface ImportedMapManifest {
   withForeign: boolean;
   selfRooms: string[];
   foreignOwners: string[];
+  memoryFile?: string;
   rooms: Record<string, ImportedMapRoomEntry>;
 }
 
@@ -64,6 +67,7 @@ export interface ImportMapResult {
   outDir: string;
   manifestPath: string;
   apiCacheDir: string;
+  memoryPath?: string;
   apiCalls: number;
   roomsImported: number;
 }
@@ -83,6 +87,7 @@ export interface LoadedImportedMap {
   centerRoom: string;
   selfStamps: Record<string, { basePath: string; rampartsPath?: string }>;
   foreignOwners: string[];
+  memoryPath?: string;
   mapDir: string;
 }
 
@@ -275,11 +280,44 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     return { id: neutral, kind: "foreign" };
   };
 
+  const realToNeutralMap = new Map<string, string>();
+  for (const cell of grid) {
+    realToNeutralMap.set(cell.realName, formatRoomName(cell.wx + shift.dx, cell.wy + shift.dy));
+  }
+
+  let importedMemory: Record<string, any> | undefined;
+  let memoryPath: string | undefined;
+  if (opts.withMemory) {
+    const memoryCachePath = join(apiCacheDir, "memory.json");
+    if (existsSync(memoryCachePath) && (!refresh || offline)) {
+      try {
+        const cached = JSON.parse(readFileSync(memoryCachePath, "utf8"));
+        if (cached && typeof cached === "object" && !Array.isArray(cached)) {
+          importedMemory = cached;
+        }
+      } catch {
+        // fall through to re-fetch when online
+      }
+    }
+    if (!importedMemory) {
+      if (offline) {
+        throw new Error(`Offline mode: missing cached account memory at ${memoryCachePath}`);
+      }
+      const mUrl = `${serverUrl}/api/user/memory?shard=${encodeURIComponent(shard)}`;
+      const mData = await throttledFetchJson(mUrl);
+      importedMemory = decodeScreepsMemoryPayload(mData?.data ?? mData);
+      writeJson(memoryCachePath, importedMemory);
+    }
+    memoryPath = join(outDir, "memory.json");
+    assertIgnoredCachePath(memoryPath, "imported memory");
+    writeJson(memoryPath, importedMemory);
+  }
+
   const roomsManifest: Record<string, ImportedMapRoomEntry> = {};
   const selfRooms: string[] = [];
 
   for (const cell of grid) {
-    const neutralName = formatRoomName(cell.wx + shift.dx, cell.wy + shift.dy);
+    const neutralName = realToNeutralMap.get(cell.realName)!;
     const tPath = join(terrainCacheDir, `${cell.realName}.json`);
     const oPath = join(objectsCacheDir, `${cell.realName}.json`);
 
@@ -459,6 +497,14 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
         room: neutralName,
         rcl,
         structures: baseStructures,
+        ...(opts.withCreeps
+          ? {
+              creeps: extractBaseStampCreeps(objects, {
+                ownerUserId: myUserId,
+                roomNameMap: realToNeutralMap,
+              }),
+            }
+          : {}),
         ...(safeModes !== undefined ? { safeModes } : {}),
         ...(controllerProgress !== undefined ? { controllerProgress } : {}),
         meta: { shard, mapId: neutralId },
@@ -502,6 +548,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     withForeign,
     selfRooms: selfRooms.sort(),
     foreignOwners: Array.from(foreignOwnerMap.values()).sort(),
+    ...(memoryPath ? { memoryFile: "memory.json" } : {}),
     rooms: roomsManifest,
   };
   const manifestPath = join(outDir, "map.json");
@@ -512,6 +559,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     outDir,
     manifestPath,
     apiCacheDir,
+    ...(memoryPath ? { memoryPath } : {}),
     apiCalls,
     roomsImported: grid.length,
   };
@@ -602,6 +650,8 @@ export function loadImportedMap(
   }
 
   const blueprints = closeEdgesToMissingNeighbors(rawBlueprints);
+  const candidateMemPath = manifest.memoryFile ? join(mapDir, manifest.memoryFile) : undefined;
+  const memoryPath = candidateMemPath && existsSync(candidateMemPath) ? candidateMemPath : undefined;
   return {
     manifest,
     blueprints,
@@ -609,6 +659,7 @@ export function loadImportedMap(
     centerRoom,
     selfStamps,
     foreignOwners: Array.from(foreignOwnersSet).sort(),
+    ...(memoryPath ? { memoryPath } : {}),
     mapDir,
   };
 }

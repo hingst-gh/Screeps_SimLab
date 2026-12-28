@@ -46,7 +46,7 @@ import {
   type TerrainStitchReport,
 } from "../maps/mapGenerator.ts";
 import { DEFAULT_MAP_POOL_PATH, loadMapPool, resolveMapFromPool, type LoadedMapPool } from "../maps/pool.ts";
-import { applyBaseStampAndOverlays, loadBaseStamp, loadRampartOverlay } from "../maps/baseStamp.ts";
+import { applyBaseStampAndOverlays, loadBaseStamp, loadRampartOverlay, type BaseStampCreepInput } from "../maps/baseStamp.ts";
 import { computeDefenderInteriorMask, computeOutsideReachableForWorld } from "../maps/reachability.ts";
 import {
   applyDefenderSupply,
@@ -103,10 +103,32 @@ export interface DefenderCpuSummary {
   maxWall: number;
 }
 
+export interface TileSamplePoint {
+  tick: number;
+  hits: number;
+}
+
+export interface RoomEnergySamplePoint {
+  tick: number;
+  storage: number;
+  terminal: number;
+  spawns: number;
+  extensions: number;
+  towers: number;
+}
+
+export interface MatchSamples {
+  every: number;
+  firstTileLostTick: Record<string, number | null>;
+  tileHits: Record<string, TileSamplePoint[]>;
+  energyOverTime: Record<string, RoomEnergySamplePoint[]>;
+}
+
 export interface SeatSiegeStats {
   seatId: string;
   username: string;
   roomName?: string;
+  ownedRooms: string[];
   rclReached: number;
   rclProgress: number;
   energyHarvested: number;
@@ -115,6 +137,7 @@ export interface SeatSiegeStats {
   mineralsHarvested: number;
   structuresLost: number;
   structuresLostByType: Record<string, number>;
+  firstLostTickByType: Record<string, number>;
   lowestRampartHits: number | null;
   rampartsInitial: number;
   rampartsRemaining: number;
@@ -235,6 +258,15 @@ export interface MatchResult {
   terminalLostTick?: number | null;
   lastTowerLostTick?: number | null;
   structuresLostByType?: Record<string, number>;
+  firstLostTickByType?: Record<string, number>;
+  finalStorageEnergy?: number;
+  finalSpawnEnergy?: number;
+  finalTowerEnergy?: number;
+  minStorageEnergy?: number | null;
+  minSpawnEnergy?: number | null;
+  minTowerEnergy?: number | null;
+  samples?: MatchSamples;
+  warmupTicks?: number;
   lowestRampartHits?: number | null;
   lowestLineRampartHits?: number | null;
   lowestBuiltRampartHits?: number | null;
@@ -465,7 +497,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
   let effectiveRoomName = spec.roomName || Object.keys(world.rooms)[0] || "W2N2";
   let loadedStamp: StampedLoadInfo | undefined;
-  const needsPool = !loadedSnap && Boolean(spec.base || spec.mapId || spec.factions.some((f) => f.basePath));
+  const needsPool =
+    !loadedSnap &&
+    Boolean(
+      spec.base ||
+        spec.mapId ||
+        spec.factions.some((f) => Boolean(f.basePath) || Boolean(f.rooms?.some((rm) => Boolean(rm.basePath)))),
+    );
   const pool: LoadedMapPool | null = needsPool
     ? loadMapPool(spec.mapPoolPath ?? DEFAULT_MAP_POOL_PATH, spec.terrainDir)
     : null;
@@ -473,6 +511,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const pinnedRooms = new Set<string>();
   const stampedRooms = new Set<string>();
   const neighborSeeds = new Map<string, number>();
+  const stampedCreeps: Array<{ ownerId: string; roomName: string; creep: BaseStampCreepInput }> = [];
   const record3x3Neighbors = (centerRoom: string, baseSeed: number) => {
     const n = getAdjacentRoomName(centerRoom, 1);
     const e = getAdjacentRoomName(centerRoom, 3);
@@ -555,6 +594,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         overlayFiles: [...rampartPaths],
         structureCounts: sortedCounts,
       };
+      if (applied.creeps) {
+        for (const cr of applied.creeps) stampedCreeps.push({ ownerId: defenderId, roomName: applied.centerRoom, creep: cr });
+      }
       if (applied.memory && !seededMemoryByFaction.has(defenderId)) {
         seededMemoryByFaction.set(defenderId, applied.memory);
       }
@@ -585,51 +627,86 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
   }
 
-  for (const f of spec.factions) {
-    if (loadedSnap || !f.basePath) continue;
-    const fBase = loadBaseStamp(f.basePath);
-    const fRampPaths = f.rampartsPath
-      ? Array.isArray(f.rampartsPath)
-        ? f.rampartsPath
-        : [f.rampartsPath]
+  const stampFactionRoom = (
+    ownerId: string,
+    targetRoomName: string | undefined,
+    basePath: string,
+    rampartsPath: string | string[] | undefined,
+    seedKey: string,
+    allowSetEffective: boolean,
+  ) => {
+    const fBase = loadBaseStamp(basePath);
+    const fRampPaths = rampartsPath
+      ? Array.isArray(rampartsPath)
+        ? rampartsPath
+        : [rampartsPath]
       : [];
     const fOverlays = fRampPaths.map((rp) => loadRampartOverlay(rp));
-    const existingTarget = f.roomName && world.rooms[f.roomName]
-      ? f.roomName
+    const existingTarget = targetRoomName && world.rooms[targetRoomName]
+      ? targetRoomName
       : world.rooms[fBase.room]
         ? fBase.room
         : undefined;
     const existingBlueprint = existingTarget ? exportRoomBlueprint(world, existingTarget) : undefined;
-    const applied = applyBaseStampAndOverlays(pool, fBase, f.id, fOverlays, {
-      centerRoom: f.roomName,
+    const applied = applyBaseStampAndOverlays(pool, fBase, ownerId, fOverlays, {
+      centerRoom: targetRoomName,
       ...(existingBlueprint ? { existingBlueprint } : {}),
     });
     loadRoomBlueprint(world, applied.rooms[0], { clearExisting: true });
     pinnedRooms.add(applied.centerRoom);
     stampedRooms.add(applied.centerRoom);
     if (!existingBlueprint) {
-      record3x3Neighbors(applied.centerRoom, hashFactionSeed(spec.seed, f.id));
+      record3x3Neighbors(applied.centerRoom, hashFactionSeed(spec.seed, seedKey));
     }
-    if (applied.memory && !seededMemoryByFaction.has(f.id)) {
-      seededMemoryByFaction.set(f.id, applied.memory);
+    if (applied.creeps) {
+      for (const cr of applied.creeps) stampedCreeps.push({ ownerId, roomName: applied.centerRoom, creep: cr });
     }
-    if (applied.segments && world.factions[f.id]) {
+    if (applied.memory && !seededMemoryByFaction.has(ownerId)) {
+      seededMemoryByFaction.set(ownerId, applied.memory);
+    }
+    if (applied.segments && world.factions[ownerId]) {
       for (const [segId, val] of Object.entries(applied.segments)) {
         const key = Number(segId);
-        if (!(key in world.factions[f.id].segments)) {
-          world.factions[f.id].segments[key] = String(val);
+        if (!(key in world.factions[ownerId].segments)) {
+          world.factions[ownerId].segments[key] = String(val);
         }
       }
     }
     if (fBase.controllerProgress !== undefined) {
       for (const s of Object.values(world.structures)) {
-        if (s.pos.roomName === applied.centerRoom && s.structureType === "controller" && s.ownerId === f.id) {
+        if (s.pos.roomName === applied.centerRoom && s.structureType === "controller" && s.ownerId === ownerId) {
           s.progress = fBase.controllerProgress;
         }
       }
     }
-    if (!spec.base && !spec.mapId && spec.rooms.length === 0 && f.id === defenderId) {
+    if (allowSetEffective && !spec.base && !spec.mapId && spec.rooms.length === 0 && ownerId === defenderId) {
       effectiveRoomName = applied.centerRoom;
+    }
+  };
+
+  for (const f of spec.factions) {
+    if (loadedSnap) continue;
+    if (f.basePath) {
+      stampFactionRoom(f.id, f.roomName, f.basePath, f.rampartsPath, f.id, true);
+    }
+    if (f.rooms && f.rooms.length > 0) {
+      for (let ri = 0; ri < f.rooms.length; ri++) {
+        const rm = f.rooms[ri];
+        if (rm.basePath) {
+          stampFactionRoom(f.id, rm.roomName, rm.basePath, rm.rampartsPath, `${f.id}:${rm.roomName}`, ri === 0);
+        }
+        if (rm.rcl !== undefined) {
+          for (const s of Object.values(world.structures)) {
+            if (s.structureType === "controller" && s.pos.roomName === rm.roomName) {
+              s.ownerId = f.id;
+              s.level = rm.rcl;
+              s.progress = 0;
+              s.progressTotal = C.CONTROLLER_LEVELS[rm.rcl] ?? 0;
+              s.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[rm.rcl] ?? 20000;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -638,6 +715,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     const roomToSeat = new Map<string, string>();
     for (const f of spec.factions) {
       if (f.roomName && !roomToSeat.has(f.roomName)) roomToSeat.set(f.roomName, f.id);
+      for (const rm of f.rooms ?? []) {
+        if (rm.roomName && !roomToSeat.has(rm.roomName)) roomToSeat.set(rm.roomName, f.id);
+      }
     }
     let fallbackSelfSeat: string | undefined;
     for (const s of Object.values(world.structures)) {
@@ -681,6 +761,35 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     loadRoomBlueprint(world, nbBp, { clearExisting: true });
   }
 
+  // Disambiguate duplicate spawn names per owner so Game.spawns exposes all spawns across multi-room seats.
+  const spawnsByOwner = new Map<string, Map<string, number>>();
+  const spawnNamesUsed = new Map<string, Set<string>>();
+  for (const s of Object.values(world.structures)) {
+    if (s.structureType !== "spawn" || !s.ownerId || !s.name) continue;
+    let used = spawnNamesUsed.get(s.ownerId);
+    if (!used) {
+      used = new Set<string>();
+      spawnNamesUsed.set(s.ownerId, used);
+    }
+    let cntMap = spawnsByOwner.get(s.ownerId);
+    if (!cntMap) {
+      cntMap = new Map<string, number>();
+      spawnsByOwner.set(s.ownerId, cntMap);
+    }
+    if (!used.has(s.name)) {
+      used.add(s.name);
+      cntMap.set(s.name, 1);
+    } else {
+      let candidate = `${s.name}_${s.pos.roomName}`;
+      let suffix = 2;
+      while (used.has(candidate)) {
+        candidate = `${s.name}_${s.pos.roomName}_${suffix++}`;
+      }
+      s.name = candidate;
+      used.add(candidate);
+    }
+  }
+
   // Phase D: Verify no duplicate controllers and every exit tile faces a walkable tile.
   validateWorldIntegrity(world);
 
@@ -702,12 +811,22 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   }
 
   for (const f of spec.factions) {
-    if (f.safeModes === undefined) continue;
-    const sm = Math.max(0, Math.floor(f.safeModes));
-    for (const s of Object.values(world.structures)) {
-      if (s.structureType !== "controller" || s.ownerId !== f.id) continue;
-      if (f.roomName && s.pos.roomName !== f.roomName) continue;
-      s.safeModeAvailable = sm;
+    if (f.safeModes !== undefined) {
+      const sm = Math.max(0, Math.floor(f.safeModes));
+      for (const s of Object.values(world.structures)) {
+        if (s.structureType !== "controller" || s.ownerId !== f.id) continue;
+        if (f.roomName && (!f.rooms || f.rooms.length === 0) && s.pos.roomName !== f.roomName) continue;
+        s.safeModeAvailable = sm;
+      }
+    }
+    for (const rm of f.rooms ?? []) {
+      if (rm.safeModes === undefined) continue;
+      const sm = Math.max(0, Math.floor(rm.safeModes));
+      for (const s of Object.values(world.structures)) {
+        if (s.structureType === "controller" && s.ownerId === f.id && s.pos.roomName === rm.roomName) {
+          s.safeModeAvailable = sm;
+        }
+      }
     }
   }
   if (spec.safeModes !== undefined && defenderFaction?.safeModes === undefined) {
@@ -719,10 +838,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
   }
 
+  const warmupTicks = Math.max(0, Math.floor(spec.warmupTicks ?? 0));
+  const totalTicks = warmupTicks + spec.maxTicks;
   const scheduler = new EventScheduler({
     defaultRoomName: effectiveRoomName,
     events: spec.events,
     reinforcements: spec.reinforcements,
+    tickOffset: spec.fromState ? 0 : warmupTicks,
   });
 
   if (spec.supply) {
@@ -730,10 +852,16 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     scheduler.addIncomeFromSupply(defenderId, effectiveRoomName, spec.supply);
   }
   for (const f of spec.factions) {
-    if (!f.supply) continue;
-    const targetRoom = f.roomName ?? effectiveRoomName;
-    applyDefenderSupply(world, targetRoom, f.id, f.supply);
-    scheduler.addIncomeFromSupply(f.id, targetRoom, f.supply);
+    if (f.supply) {
+      const targetRoom = f.roomName ?? effectiveRoomName;
+      applyDefenderSupply(world, targetRoom, f.id, f.supply);
+      scheduler.addIncomeFromSupply(f.id, targetRoom, f.supply);
+    }
+    for (const rm of f.rooms ?? []) {
+      if (!rm.supply) continue;
+      applyDefenderSupply(world, rm.roomName, f.id, rm.supply);
+      scheduler.addIncomeFromSupply(f.id, rm.roomName, rm.supply);
+    }
   }
 
   const outsideCache = new Map<string, Uint8Array>();
@@ -784,6 +912,24 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     return { x, y };
   };
 
+  const mergeSeededCreepMem = (ownerId: string, creepName: string, mem: Record<string, any>) => {
+    const clonedCreepMem = JSON.parse(JSON.stringify(mem));
+    if (seededMemoryByFaction.has(ownerId)) {
+      const curMem = JSON.parse(JSON.stringify(seededMemoryByFaction.get(ownerId)!));
+      if (!curMem.creeps || typeof curMem.creeps !== "object" || Array.isArray(curMem.creeps)) {
+        curMem.creeps = {};
+      }
+      const prevCreepMem = curMem.creeps[creepName];
+      curMem.creeps[creepName] =
+        prevCreepMem && typeof prevCreepMem === "object" && !Array.isArray(prevCreepMem)
+          ? { ...clonedCreepMem, ...prevCreepMem }
+          : clonedCreepMem;
+      seededMemoryByFaction.set(ownerId, curMem);
+    } else {
+      mergeCreepMemoryIntoRaw(world, ownerId, creepName, clonedCreepMem, false);
+    }
+  };
+
   for (let ci = 0; ci < spec.creeps.length; ci++) {
     const cs = spec.creeps[ci];
     const body = expandBodySpec(cs.body, `creeps[${ci}].body`);
@@ -803,26 +949,48 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       spawned.ticksToLive = Math.floor(cs.ticksToLive);
     }
     if (cs.memory && typeof cs.memory === "object") {
-      const clonedCreepMem = JSON.parse(JSON.stringify(cs.memory));
-      if (seededMemoryByFaction.has(cs.ownerId)) {
-        const curMem = JSON.parse(JSON.stringify(seededMemoryByFaction.get(cs.ownerId)!));
-        if (!curMem.creeps || typeof curMem.creeps !== "object" || Array.isArray(curMem.creeps)) {
-          curMem.creeps = {};
-        }
-        const prevCreepMem = curMem.creeps[cs.name];
-        curMem.creeps[cs.name] =
-          prevCreepMem && typeof prevCreepMem === "object" && !Array.isArray(prevCreepMem)
-            ? { ...clonedCreepMem, ...prevCreepMem }
-            : clonedCreepMem;
-        seededMemoryByFaction.set(cs.ownerId, curMem);
-      } else {
-        mergeCreepMemoryIntoRaw(world, cs.ownerId, cs.name, clonedCreepMem, false);
-      }
+      mergeSeededCreepMem(cs.ownerId, cs.name, cs.memory);
     }
     const fac = world.factions[cs.ownerId];
     if (fac) {
       fac.ledger.bodyEnergyCost += calcBodyCost(body);
       fac.ledger.boostMineralCost += calcBoostCountCost(body, cs.boosts);
+      fac.ledger.creepsSpawned++;
+    }
+  }
+
+  // Spawn creeps attached to base stamps (Control 4).
+  const existingCreepNames = new Set(Object.values(world.creeps).map((c) => c.name));
+  for (let si = 0; si < stampedCreeps.length; si++) {
+    const { ownerId, roomName, creep } = stampedCreeps[si];
+    if (!world.rooms[roomName]) continue;
+    const body = expandBodySpec(creep.body, `stampedCreeps[${si}].body`);
+    let finalName = creep.name;
+    let suffix = 2;
+    while (existingCreepNames.has(finalName)) {
+      finalName = `${creep.name}_${suffix++}`;
+    }
+    existingCreepNames.add(finalName);
+    const spawned = spawnCreepRecord(world, {
+      name: finalName,
+      ownerId,
+      pos: { x: creep.x, y: creep.y, roomName },
+      body,
+      boosts: creep.boosts,
+    });
+    if (creep.ticksToLive !== undefined && Number.isFinite(creep.ticksToLive) && creep.ticksToLive >= 1) {
+      spawned.ticksToLive = Math.floor(creep.ticksToLive);
+    }
+    if (creep.store && typeof creep.store === "object") {
+      spawned.store = { ...creep.store };
+    }
+    if (creep.memory && typeof creep.memory === "object") {
+      mergeSeededCreepMem(ownerId, finalName, creep.memory);
+    }
+    const fac = world.factions[ownerId];
+    if (fac) {
+      fac.ledger.bodyEnergyCost += calcBodyCost(body);
+      fac.ledger.boostMineralCost += calcBoostCountCost(body, creep.boosts);
       fac.ledger.creepsSpawned++;
     }
   }
@@ -913,9 +1081,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     id: string;
     username: string;
     homeRoom?: string;
+    ownedRooms: Set<string>;
+    interiorMasks: Map<string, { mask: Uint8Array; hasInterior: boolean }>;
     interiorMask: Uint8Array | null;
     hasInterior: boolean;
     initialStructTypes: Map<string, string>;
+    trackedStructTypes: Map<string, string>;
+    firstLostTickByType: Record<string, number>;
     initialSpawns: number;
     initialRamparts: number;
     initialLineRampartIds: Set<string>;
@@ -927,8 +1099,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     initialTerminalIds: Set<string>;
     initialTowerIds: Set<string>;
     initialBodyCost: number;
-    initialSafeModeAvail: number;
-    prevSafeModeActive: boolean;
+    initialSafeModeAvailByRoom: Map<string, number>;
+    prevSafeModeActiveByRoom: Map<string, boolean>;
+    safeModesUsedByRoom: Map<string, number>;
     spawnsRemaining: number;
     rampartsRemaining: number;
     lowestRampartHits: number | null;
@@ -951,24 +1124,40 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
   const seatTrackers = new Map<string, SeatTracker>();
   for (const f of spec.factions) {
-    let homeRoom = f.roomName ?? (f.id === defenderId ? effectiveRoomName : undefined);
-    if (!homeRoom) {
-      for (const id in world.structures) {
-        const s = world.structures[id];
-        if (s.ownerId === f.id && s.structureType === "controller") {
-          homeRoom = s.pos.roomName;
-          break;
-        }
+    const ownedRooms = new Set<string>();
+    if (f.roomName) ownedRooms.add(f.roomName);
+    for (const rm of f.rooms ?? []) {
+      if (rm.roomName) ownedRooms.add(rm.roomName);
+    }
+    for (const id in world.structures) {
+      const s = world.structures[id];
+      if (s.ownerId === f.id && s.structureType === "controller") {
+        ownedRooms.add(s.pos.roomName);
       }
     }
-    const maskRes = homeRoom && world.rooms[homeRoom] ? computeInteriorMask(world, homeRoom, f.id) : { mask: null, hasInterior: false };
+    let homeRoom = f.roomName ?? f.rooms?.[0]?.roomName ?? (f.id === defenderId ? effectiveRoomName : undefined);
+    if (!homeRoom && ownedRooms.size > 0) {
+      homeRoom = Array.from(ownedRooms).sort()[0];
+    }
+    if (homeRoom && world.structures && Object.values(world.structures).some((s) => s.ownerId === f.id && s.structureType === "controller" && s.pos.roomName === homeRoom)) {
+      ownedRooms.add(homeRoom);
+    }
+    const interiorMasks = new Map<string, { mask: Uint8Array; hasInterior: boolean }>();
+    for (const rn of ownedRooms) {
+      if (world.rooms[rn]) interiorMasks.set(rn, computeInteriorMask(world, rn, f.id));
+    }
+    const homeMask = homeRoom ? interiorMasks.get(homeRoom) : undefined;
     seatTrackers.set(f.id, {
       id: f.id,
       username: f.username,
       homeRoom,
-      interiorMask: maskRes.mask,
-      hasInterior: maskRes.hasInterior,
+      ownedRooms,
+      interiorMasks,
+      interiorMask: homeMask?.mask ?? null,
+      hasInterior: homeMask?.hasInterior ?? false,
       initialStructTypes: new Map(),
+      trackedStructTypes: new Map(),
+      firstLostTickByType: {},
       initialSpawns: 0,
       initialRamparts: 0,
       initialLineRampartIds: new Set(),
@@ -980,8 +1169,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       initialTerminalIds: new Set(),
       initialTowerIds: new Set(),
       initialBodyCost: world.factions[f.id]?.ledger.bodyEnergyCost ?? 0,
-      initialSafeModeAvail: 0,
-      prevSafeModeActive: false,
+      initialSafeModeAvailByRoom: new Map(),
+      prevSafeModeActiveByRoom: new Map(),
+      safeModesUsedByRoom: new Map(),
       spawnsRemaining: 0,
       rampartsRemaining: 0,
       lowestRampartHits: null,
@@ -1009,14 +1199,17 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     const s = world.structures[id];
     if (s.structureType === "constructedWall") {
       for (const tr of seatTrackers.values()) {
-        if (tr.homeRoom && s.pos.roomName === tr.homeRoom) {
+        if (tr.ownedRooms.has(s.pos.roomName) || (tr.homeRoom && s.pos.roomName === tr.homeRoom)) {
           tr.initialBarrierIds.add(id);
+          tr.trackedStructTypes.set(id, s.structureType);
         }
       }
     }
     const tr = s.ownerId ? seatTrackers.get(s.ownerId) : undefined;
     if (!tr) continue;
     tr.initialStructTypes.set(id, s.structureType);
+    tr.trackedStructTypes.set(id, s.structureType);
+    const inTrackedRoom = tr.ownedRooms.size === 0 || tr.ownedRooms.has(s.pos.roomName) || (tr.homeRoom !== undefined && s.pos.roomName === tr.homeRoom);
     if (s.structureType === "spawn") {
       tr.initialSpawns++;
       tr.spawnsRemaining++;
@@ -1032,20 +1225,19 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       tr.initialCoreTypes.set(id, "terminal");
       tr.initialTerminalIds.add(id);
     } else if (s.structureType === "tower") {
-      if (!tr.homeRoom || s.pos.roomName === tr.homeRoom) {
-        tr.initialTowerIds.add(id);
-      }
+      if (inTrackedRoom) tr.initialTowerIds.add(id);
     } else if (s.structureType === "rampart") {
       tr.initialRamparts++;
       tr.rampartsRemaining++;
-      if (!tr.homeRoom || s.pos.roomName === tr.homeRoom) {
+      if (inTrackedRoom) {
         tr.initialLineRampartIds.add(id);
         tr.initialBarrierIds.add(id);
         if (s.isPublic) tr.anyRampartEverPublic = true;
       }
-    } else if (s.structureType === "controller" && (!tr.homeRoom || s.pos.roomName === tr.homeRoom)) {
-      tr.initialSafeModeAvail = s.safeModeAvailable ?? 0;
-      tr.prevSafeModeActive = (s.safeMode ?? 0) > 0;
+    } else if (s.structureType === "controller" && inTrackedRoom) {
+      tr.initialSafeModeAvailByRoom.set(s.pos.roomName, s.safeModeAvailable ?? 0);
+      tr.prevSafeModeActiveByRoom.set(s.pos.roomName, (s.safeMode ?? 0) > 0);
+      tr.safeModesUsedByRoom.set(s.pos.roomName, 0);
       if (tr.id === defenderId && s.pos.roomName === effectiveRoomName) {
         initialCtrlLevel = s.level ?? 0;
         initialCtrlDowngrade = s.ticksToDowngrade ?? 0;
@@ -1256,6 +1448,177 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     return false;
   };
 
+  // Control 8: Defender-room energy scalar summaries and optional periodic tile/energy sampling.
+  const sampleRooms: string[] =
+    spec.sample?.rooms && spec.sample.rooms.length > 0
+      ? spec.sample.rooms.slice()
+      : defTracker && defTracker.ownedRooms.size > 0
+        ? Array.from(defTracker.ownedRooms).sort()
+        : [effectiveRoomName];
+  const sampleRoomSet = new Set(sampleRooms);
+  const sampleEvery = spec.sample ? Math.max(1, Math.floor(spec.sample.every ?? 50)) : 50;
+  const sampleEnabled = Boolean(spec.sample);
+  const watchedTiles = (spec.sample?.tiles ?? []).map((t) => {
+    const rn = t.room ?? effectiveRoomName;
+    const key = t.label ?? `${rn}:${t.x},${t.y}`;
+    let autoBarrier = false;
+    if (!t.structureType) {
+      for (const id in world.structures) {
+        const s = world.structures[id];
+        if (
+          s.pos.roomName === rn &&
+          s.pos.x === t.x &&
+          s.pos.y === t.y &&
+          (s.structureType === "rampart" || s.structureType === "constructedWall")
+        ) {
+          autoBarrier = true;
+          break;
+        }
+      }
+    }
+    return { key, room: rn, x: t.x, y: t.y, structureType: t.structureType, autoBarrier };
+  });
+  const tileHitsMap: Record<string, TileSamplePoint[]> = {};
+  const firstTileLostTick: Record<string, number | null> = {};
+  const prevTileHits = new Map<string, number>();
+  const energyOverTime: Record<string, RoomEnergySamplePoint[]> = {};
+  let lastSampleTick = -1;
+  let finalStorageEnergy = 0;
+  let finalSpawnEnergy = 0;
+  let finalTowerEnergy = 0;
+  let minStorageEnergy: number | null = null;
+  let minSpawnEnergy: number | null = null;
+  let minTowerEnergy: number | null = null;
+
+  const getTileHits = (wt: { room: string; x: number; y: number; structureType?: string; autoBarrier?: boolean }): number => {
+    let barrierHits = -1;
+    let nonRoadHits = -1;
+    let roadHits = -1;
+    for (const id in world.structures) {
+      const s = world.structures[id];
+      if (s.pos.roomName !== wt.room || s.pos.x !== wt.x || s.pos.y !== wt.y) continue;
+      if (wt.structureType) {
+        if (s.structureType === wt.structureType && s.hits > nonRoadHits) {
+          nonRoadHits = s.hits;
+        }
+        continue;
+      }
+      if (s.structureType === "rampart" || s.structureType === "constructedWall") {
+        if (s.hits > barrierHits) barrierHits = s.hits;
+      } else if (s.structureType === "road") {
+        if (s.hits > roadHits) roadHits = s.hits;
+      } else if (s.hits > nonRoadHits) {
+        nonRoadHits = s.hits;
+      }
+    }
+    if (wt.structureType) return nonRoadHits >= 0 ? nonRoadHits : 0;
+    if (wt.autoBarrier) return barrierHits >= 0 ? barrierHits : 0;
+    return barrierHits >= 0 ? barrierHits : nonRoadHits >= 0 ? nonRoadHits : roadHits >= 0 ? roadHits : 0;
+  };
+
+  const computeRoomEnergyTotals = (rooms: Iterable<string>): {
+    byRoom: Record<string, { storage: number; terminal: number; spawns: number; extensions: number; towers: number; hasStorage: boolean; hasSpawn: boolean; hasTower: boolean }>;
+    totalStorage: number;
+    totalSpawn: number;
+    totalTower: number;
+    anyStorage: boolean;
+    anySpawn: boolean;
+    anyTower: boolean;
+  } => {
+    const byRoom: Record<string, { storage: number; terminal: number; spawns: number; extensions: number; towers: number; hasStorage: boolean; hasSpawn: boolean; hasTower: boolean }> = {};
+    for (const rn of rooms) {
+      byRoom[rn] = { storage: 0, terminal: 0, spawns: 0, extensions: 0, towers: 0, hasStorage: false, hasSpawn: false, hasTower: false };
+    }
+    let totalStorage = 0;
+    let totalSpawn = 0;
+    let totalTower = 0;
+    let anyStorage = false;
+    let anySpawn = false;
+    let anyTower = false;
+    for (const id in world.structures) {
+      const s = world.structures[id];
+      if (!sampleRoomSet.has(s.pos.roomName)) continue;
+      const bucket = byRoom[s.pos.roomName];
+      if (!bucket) continue;
+      const e = s.store?.energy ?? 0;
+      if (s.structureType === "storage") {
+        bucket.storage += e;
+        bucket.hasStorage = true;
+        totalStorage += e;
+        anyStorage = true;
+      } else if (s.structureType === "terminal") {
+        bucket.terminal += e;
+      } else if (s.structureType === "spawn") {
+        bucket.spawns += e;
+        bucket.hasSpawn = true;
+        totalSpawn += e;
+        anySpawn = true;
+      } else if (s.structureType === "extension") {
+        bucket.extensions += e;
+      } else if (s.structureType === "tower") {
+        bucket.towers += e;
+        bucket.hasTower = true;
+        totalTower += e;
+        anyTower = true;
+      }
+    }
+    return { byRoom, totalStorage, totalSpawn, totalTower, anyStorage, anySpawn, anyTower };
+  };
+
+  const updateEnergyScalarsAndSample = (sampleTick: number, forceSample: boolean): void => {
+    const totals = computeRoomEnergyTotals(sampleRooms);
+    finalStorageEnergy = totals.totalStorage;
+    finalSpawnEnergy = totals.totalSpawn;
+    finalTowerEnergy = totals.totalTower;
+    if (totals.anyStorage) {
+      minStorageEnergy = minStorageEnergy === null ? totals.totalStorage : Math.min(minStorageEnergy, totals.totalStorage);
+    }
+    if (totals.anySpawn) {
+      minSpawnEnergy = minSpawnEnergy === null ? totals.totalSpawn : Math.min(minSpawnEnergy, totals.totalSpawn);
+    }
+    if (totals.anyTower) {
+      minTowerEnergy = minTowerEnergy === null ? totals.totalTower : Math.min(minTowerEnergy, totals.totalTower);
+    }
+    if (!sampleEnabled) return;
+    for (const wt of watchedTiles) {
+      const hits = getTileHits(wt);
+      const prev = prevTileHits.get(wt.key);
+      if (prev !== undefined && prev > 0 && hits === 0 && firstTileLostTick[wt.key] === null) {
+        firstTileLostTick[wt.key] = sampleTick;
+      }
+      prevTileHits.set(wt.key, hits);
+    }
+    if (forceSample || (sampleTick > 0 && sampleTick % sampleEvery === 0)) {
+      if (sampleTick !== lastSampleTick) {
+        lastSampleTick = sampleTick;
+        for (const wt of watchedTiles) {
+          (tileHitsMap[wt.key] ??= []).push({ tick: sampleTick, hits: prevTileHits.get(wt.key) ?? getTileHits(wt) });
+        }
+        for (const rn of sampleRooms) {
+          const b = totals.byRoom[rn];
+          (energyOverTime[rn] ??= []).push({
+            tick: sampleTick,
+            storage: b.storage,
+            terminal: b.terminal,
+            spawns: b.spawns,
+            extensions: b.extensions,
+            towers: b.towers,
+          });
+        }
+      }
+    }
+  };
+
+  if (sampleEnabled) {
+    for (const wt of watchedTiles) {
+      tileHitsMap[wt.key] = [];
+      firstTileLostTick[wt.key] = null;
+      prevTileHits.set(wt.key, getTileHits(wt));
+    }
+    for (const rn of sampleRooms) energyOverTime[rn] = [];
+  }
+  updateEnergyScalarsAndSample(Math.max(0, world.time - 1), sampleEnabled);
+
   const afterTickBookkeeping = (t: number): boolean => {
     let blueAlive = 0;
     let greenAlive = 0;
@@ -1271,17 +1634,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       const isHostileToDef = !isFriendly(world, defenderId, c.ownerId) && !world.factions[c.ownerId]?.isNpc;
       if (isHostileToDef) {
         hostileAlive++;
-        if (c.pos.roomName === effectiveRoomName) hostileInDefRoom = true;
+        if (c.pos.roomName === effectiveRoomName || defTracker?.ownedRooms.has(c.pos.roomName)) hostileInDefRoom = true;
       }
       for (const tr of seatTrackers.values()) {
-        if (
-          tr.breachTick === null &&
-          tr.homeRoom &&
-          tr.interiorMask &&
-          c.pos.roomName === tr.homeRoom &&
-          !isFriendly(world, tr.id, c.ownerId) &&
-          tr.interiorMask[c.pos.y * 50 + c.pos.x] === 1
-        ) {
+        if (tr.breachTick !== null || isFriendly(world, tr.id, c.ownerId)) continue;
+        const maskEntry = tr.interiorMasks.get(c.pos.roomName);
+        if (maskEntry?.mask && maskEntry.mask[c.pos.y * 50 + c.pos.x] === 1) {
           breachedSeats.add(tr.id);
         }
       }
@@ -1292,17 +1650,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       if (!pc.pos || pc.ticksToLive <= 0) continue;
       if (!isFriendly(world, defenderId, pc.ownerId) && !world.factions[pc.ownerId]?.isNpc) {
         hostilePowerAlive++;
-        if (pc.pos.roomName === effectiveRoomName) hostileInDefRoom = true;
+        if (pc.pos.roomName === effectiveRoomName || defTracker?.ownedRooms.has(pc.pos.roomName)) hostileInDefRoom = true;
       }
       for (const tr of seatTrackers.values()) {
-        if (
-          tr.breachTick === null &&
-          tr.homeRoom &&
-          tr.interiorMask &&
-          pc.pos.roomName === tr.homeRoom &&
-          !isFriendly(world, tr.id, pc.ownerId) &&
-          tr.interiorMask[pc.pos.y * 50 + pc.pos.x] === 1
-        ) {
+        if (tr.breachTick !== null || isFriendly(world, tr.id, pc.ownerId)) continue;
+        const maskEntry = tr.interiorMasks.get(pc.pos.roomName);
+        if (maskEntry?.mask && maskEntry.mask[pc.pos.y * 50 + pc.pos.x] === 1) {
           breachedSeats.add(tr.id);
         }
       }
@@ -1322,10 +1675,17 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     let rclProg = 0;
     for (const id in world.structures) {
       const s = world.structures[id];
+      if (s.structureType === "constructedWall") {
+        for (const tr of seatTrackers.values()) {
+          if (tr.ownedRooms.has(s.pos.roomName)) tr.trackedStructTypes.set(id, s.structureType);
+        }
+      }
       if (!s.ownerId) continue;
       const tr = seatTrackers.get(s.ownerId);
       if (tr) {
+        tr.trackedStructTypes.set(id, s.structureType);
         const st = s.structureType;
+        const inTrackedRoom = tr.ownedRooms.size === 0 || tr.ownedRooms.has(s.pos.roomName) || (tr.homeRoom !== undefined && s.pos.roomName === tr.homeRoom);
         if (st === "spawn") {
           seatSpawns.set(tr.id, (seatSpawns.get(tr.id) ?? 0) + 1);
           if (tr.initialCoreIds.has(id)) seatCoreAlive.set(tr.id, (seatCoreAlive.get(tr.id) ?? 0) + 1);
@@ -1335,7 +1695,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           seatRamparts.set(tr.id, (seatRamparts.get(tr.id) ?? 0) + 1);
           const prevLow = seatLowRamp.get(tr.id) ?? Infinity;
           if (s.hits < prevLow) seatLowRamp.set(tr.id, s.hits);
-          if (!tr.homeRoom || s.pos.roomName === tr.homeRoom) {
+          if (inTrackedRoom) {
             if (s.isPublic) tr.anyRampartEverPublic = true;
             if (!tr.initialLineRampartIds.has(id)) {
               const prevBuilt = seatBuiltLowRamp.get(tr.id) ?? Infinity;
@@ -1345,23 +1705,46 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         } else if (st === "tower" && tr.id === defenderId) {
           towerEnergyTotal += s.store.energy ?? 0;
         } else if (st === "controller") {
+          if (!tr.ownedRooms.has(s.pos.roomName)) {
+            tr.ownedRooms.add(s.pos.roomName);
+            if (world.rooms[s.pos.roomName]) {
+              tr.interiorMasks.set(s.pos.roomName, computeInteriorMask(world, s.pos.roomName, tr.id));
+            }
+          }
           if (tr.id === defenderId && (s.level ?? 0) >= rcl) {
             rcl = s.level ?? 0;
             rclProg = s.progress ?? 0;
           }
-          if (!tr.homeRoom || s.pos.roomName === tr.homeRoom) {
-            const activeSm = (s.safeMode ?? 0) > 0;
-            if (activeSm) tr.safeModeTicks++;
-            if (activeSm && !tr.prevSafeModeActive) tr.safeModesUsed++;
-            tr.prevSafeModeActive = activeSm;
-            const availDelta = Math.max(0, tr.initialSafeModeAvail - (s.safeModeAvailable ?? 0));
-            if (availDelta > tr.safeModesUsed) tr.safeModesUsed = availDelta;
+          const rn = s.pos.roomName;
+          const activeSm = (s.safeMode ?? 0) > 0;
+          if (activeSm) tr.safeModeTicks++;
+          const prevActive = tr.prevSafeModeActiveByRoom.get(rn) ?? false;
+          let usedInRoom = tr.safeModesUsedByRoom.get(rn) ?? 0;
+          if (activeSm && !prevActive) usedInRoom++;
+          tr.prevSafeModeActiveByRoom.set(rn, activeSm);
+          if (!tr.initialSafeModeAvailByRoom.has(rn)) {
+            tr.initialSafeModeAvailByRoom.set(rn, s.safeModeAvailable ?? 0);
           }
+          const availDelta = Math.max(0, (tr.initialSafeModeAvailByRoom.get(rn) ?? 0) - (s.safeModeAvailable ?? 0));
+          if (availDelta > usedInRoom) usedInRoom = availDelta;
+          tr.safeModesUsedByRoom.set(rn, usedInRoom);
         }
       }
     }
 
     for (const tr of seatTrackers.values()) {
+      for (const [sid, stype] of tr.trackedStructTypes.entries()) {
+        if (!world.structures[sid]) {
+          tr.trackedStructTypes.delete(sid);
+          if (tr.firstLostTickByType[stype] === undefined) {
+            tr.firstLostTickByType[stype] = world.time;
+          }
+        }
+      }
+      let totalSmUsed = 0;
+      for (const u of tr.safeModesUsedByRoom.values()) totalSmUsed += u;
+      tr.safeModesUsed = totalSmUsed;
+
       tr.spawnsRemaining = seatSpawns.get(tr.id) ?? 0;
       tr.rampartsRemaining = seatRamparts.get(tr.id) ?? 0;
       if (tr.initialRamparts > 0) {
@@ -1438,7 +1821,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         let anyTowerStanding = false;
         for (const sid in world.structures) {
           const st = world.structures[sid];
-          if (st.ownerId === tr.id && st.structureType === "tower" && (!tr.homeRoom || st.pos.roomName === tr.homeRoom)) {
+          const inTracked = tr.ownedRooms.size === 0 || tr.ownedRooms.has(st.pos.roomName) || (tr.homeRoom !== undefined && st.pos.roomName === tr.homeRoom);
+          if (st.ownerId === tr.id && st.structureType === "tower" && inTracked) {
             anyTowerStanding = true;
             break;
           }
@@ -1452,6 +1836,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         tr.breachTick = world.time;
       }
     }
+
+    updateEnergyScalarsAndSample(world.time, false);
 
     const blueSpawns = defTracker?.spawnsRemaining ?? 0;
     const redSpawns = seatTrackers.get(primaryAttackerId)?.spawnsRemaining ?? 0;
@@ -1513,7 +1899,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       saveSnap(`tick${world.time}`);
     }
 
-    if (opts.onCameraFrame && (t % liveEvery === 0 || t === spec.maxTicks - 1)) {
+    if (opts.onCameraFrame && (t % liveEvery === 0 || t === totalTicks - 1)) {
       opts.onCameraFrame(
         extractCameraFrame(world, effectiveRoomName, {
           workerId,
@@ -1521,7 +1907,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           totalRuns,
           title: `Worker ${workerId}: you are BLUE, ${spec.name}`,
           subtitle: spec.subtitle,
-          maxTicks: spec.maxTicks,
+          maxTicks: totalTicks,
           hasAlly: spec.hasAlly,
         }),
       );
@@ -1561,6 +1947,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     if (spec.saveState?.tick !== undefined && !savedStatePath && world.time === spec.saveState.tick + 1) {
       captureAndSaveState();
     }
+
+    // Control 3: Suppress early-stop checks while warming up.
+    if (t < warmupTicks) return false;
 
     if (spec.endConditions?.stopAtRcl !== undefined && rcl >= spec.endConditions.stopAtRcl) {
       winner = defenderId;
@@ -1679,7 +2068,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       const watch = runTicksWithWatchdog({
         world,
         drivers,
-        maxTicks: spec.maxTicks,
+        maxTicks: totalTicks,
         watchdogMs,
         mode: execMode,
         onDriverTick: trackDefenderCpuSample,
@@ -1710,7 +2099,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       }
     } else {
       // Async path for isolated seats, --engine reference, or --shadow N differential verification
-      for (let t = 0; t < spec.maxTicks; t++) {
+      for (let t = 0; t < totalTicks; t++) {
         const evErrors = hasAsyncDriver
           ? await scheduler.processTickAsync(world, driversByFaction)
           : scheduler.processTick(world, driversByFaction);
@@ -1901,6 +2290,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       }
     }
 
+    updateEnergyScalarsAndSample(world.time, sampleEnabled);
+
     if (opts.snapshotsDir) {
       if (spec.goal === "defense") {
         saveSnap("end");
@@ -1977,6 +2368,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       seatId: f.id,
       username: f.username,
       ...(tr.homeRoom ? { roomName: tr.homeRoom } : {}),
+      ownedRooms: Array.from(tr.ownedRooms).sort(),
       rclReached: ctrl?.level ?? 0,
       rclProgress: ctrl?.progress ?? 0,
       energyHarvested: led?.energyHarvested ?? 0,
@@ -1985,6 +2377,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       mineralsHarvested: led?.mineralsHarvested ?? 0,
       structuresLost: Math.max(lostTotal, led?.structuresLost ?? 0),
       structuresLostByType: lostByType,
+      firstLostTickByType: { ...tr.firstLostTickByType },
       lowestRampartHits: tr.lowestRampartHits,
       rampartsInitial: tr.initialRamparts,
       rampartsRemaining: tr.rampartsRemaining,
@@ -2028,6 +2421,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     };
   }
   const structuresLostByType: Record<string, number> = seatStats[defenderId]?.structuresLostByType ?? {};
+  const firstLostTickByType: Record<string, number> = seatStats[defenderId]?.firstLostTickByType ?? {};
+  const matchSamples: MatchSamples | undefined = sampleEnabled
+    ? { every: sampleEvery, firstTileLostTick, tileHits: tileHitsMap, energyOverTime }
+    : undefined;
   const attackerLosses = Object.values(world.factions)
     .filter((f) => !f.isNpc && !isFriendly(world, defenderId, f.id))
     .reduce((acc, f) => acc + f.ledger.creepsLost, 0);
@@ -2271,6 +2668,15 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       terminalLostTick,
       lastTowerLostTick,
       structuresLostByType,
+      firstLostTickByType,
+      finalStorageEnergy,
+      finalSpawnEnergy,
+      finalTowerEnergy,
+      minStorageEnergy,
+      minSpawnEnergy,
+      minTowerEnergy,
+      ...(matchSamples ? { samples: matchSamples } : {}),
+      ...(warmupTicks > 0 ? { warmupTicks } : {}),
       lowestRampartHits: lastLowestRampartHits,
       lowestLineRampartHits: lastLowestLineRampartHits,
       lowestBuiltRampartHits: lastLowestBuiltRampartHits,
@@ -2318,6 +2724,15 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     terminalLostTick,
     lastTowerLostTick,
     structuresLostByType,
+    firstLostTickByType,
+    finalStorageEnergy,
+    finalSpawnEnergy,
+    finalTowerEnergy,
+    minStorageEnergy,
+    minSpawnEnergy,
+    minTowerEnergy,
+    ...(matchSamples ? { samples: matchSamples } : {}),
+    ...(warmupTicks > 0 ? { warmupTicks } : {}),
     lowestRampartHits: lastLowestRampartHits,
     lowestLineRampartHits: lastLowestLineRampartHits,
     lowestBuiltRampartHits: lastLowestBuiltRampartHits,

@@ -237,6 +237,30 @@ export interface ScenarioSaveStateSpec {
   tick?: number;
 }
 
+export interface SeatRoomSetupSpec {
+  roomName: string;
+  rcl?: number;
+  basePath?: string;
+  rampartsPath?: string | string[];
+  supply?: DefenderSupplySpec;
+  stock?: string | string[];
+  safeModes?: number;
+}
+
+export interface ScenarioSampleTileSpec {
+  room?: string;
+  x: number;
+  y: number;
+  label?: string;
+  structureType?: string;
+}
+
+export interface ScenarioSampleSpec {
+  every?: number;
+  tiles?: ScenarioSampleTileSpec[];
+  rooms?: string[];
+}
+
 export interface FactionControllerSpec {
   id: string;
   username: string;
@@ -246,10 +270,12 @@ export interface FactionControllerSpec {
   behavior?: ScriptedBehavior; // for kind === "scripted"
   weights?: Record<string, number>;
   initialMemory?: Record<string, any>;
+  initialMemoryFile?: string;
   cpuLimit?: number;
   cpuBucket?: number;
   globalResetAtTicks?: number[];
   roomName?: string;
+  rooms?: SeatRoomSetupSpec[];
   rcl?: number;
   basePath?: string;
   rampartsPath?: string | string[];
@@ -280,6 +306,7 @@ export interface ScenarioSpec {
   roomName: string;
   seed: number;
   maxTicks: number;
+  warmupTicks?: number;
   goal: ScenarioGoal;
   executionMode: ExecutionMode;
   engineMode?: EngineMode;
@@ -310,6 +337,7 @@ export interface ScenarioSpec {
   endConditions?: ScenarioEndConditions;
   stopOnCoreLost?: boolean;
   measures?: string[];
+  sample?: ScenarioSampleSpec;
   mirrorX?: boolean;
   safeModes?: number;
   consoleMaxLines?: number;

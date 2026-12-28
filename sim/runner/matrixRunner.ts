@@ -5,7 +5,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { SimDatabase } from "../db/database.ts";
+import { SimDatabase, mergeMultipleDatabases } from "../db/database.ts";
 import { extractMeasures, resolveScenarioSpec, validateMeasureNames, type ResolveScenarioOptions } from "../scenarios/loader.ts";
 import { validateMatrixConfig, validateScenarioSpecInput } from "../scenarios/validation.ts";
 import type { ScenarioSpec, ScenarioSpecInput } from "../scenarios/types.ts";
@@ -13,15 +13,21 @@ import type { ExecutionMode } from "../runtime/botDrivers.ts";
 import type { EngineMode } from "../scenarios/types.ts";
 import { defaultWorkerCount, runBatchWithPool } from "./pool.ts";
 
+export type MatrixAxisKind = "base" | "overlay" | "ramparts" | "state" | "fromState" | "bot" | "scenario";
+
 export interface MatrixAxisValue {
   label: string;
   value?: any;
   patch?: Record<string, any>;
+  file?: string | string[] | null;
 }
 
 export interface MatrixAxis {
   name: string;
   path?: string;
+  kind?: MatrixAxisKind;
+  seat?: string;
+  roomName?: string;
   values: Array<MatrixAxisValue | string | number | boolean | null>;
 }
 
@@ -43,6 +49,7 @@ export interface MatrixRunOptions {
   maxTicks?: number;
   outDir?: string;
   dbPath?: string;
+  resume?: boolean;
   resumeDb?: string;
   measures?: string[];
   groupBy?: string[];
@@ -88,6 +95,20 @@ export interface MatrixSummary {
   totalRuleDiffs: number;
 }
 
+export interface MatrixMergeSummary {
+  name: string;
+  dbPath: string;
+  inputDbs: string[];
+  experimentsCopied: number;
+  runsCopied: number;
+  duplicatesSkipped: number;
+  measures: string[];
+  groupBy: string[];
+  cells: MatrixCellSummary[];
+  rows: MatrixRowRecord[];
+  tableText: string;
+}
+
 function deepClone<T>(val: T): T {
   return JSON.parse(JSON.stringify(val));
 }
@@ -106,6 +127,125 @@ function deepMerge(target: Record<string, any>, patch: Record<string, any>): Rec
     }
   }
   return out;
+}
+
+function resolveAxisFilePath(p: string, baseDir?: string): string {
+  if (p.startsWith("opponent:")) return p;
+  if (baseDir && existsSync(resolve(baseDir, p))) return resolve(baseDir, p);
+  return resolve(p);
+}
+
+function ensureSeatEntry(specInput: Record<string, any>, seatId?: string): Record<string, any> {
+  const key = Array.isArray(specInput.factions) ? "factions" : Array.isArray(specInput.seats) ? "seats" : "factions";
+  if (!Array.isArray(specInput[key])) specInput[key] = [];
+  const list = specInput[key] as Array<Record<string, any>>;
+  if (!seatId) {
+    if (list.length === 0) {
+      const created = { id: "blue", username: "Blue", kind: "cjs" };
+      list.push(created);
+      return created;
+    }
+    return list[0];
+  }
+  const existing = list.find((s) => s && s.id === seatId);
+  if (existing) return existing;
+  const created = { id: seatId, username: seatId, kind: "cjs" };
+  list.push(created);
+  return created;
+}
+
+function applyFileAxis(
+  specInput: Record<string, any>,
+  axis: MatrixAxis,
+  val: MatrixAxisValue,
+  baseDir?: string,
+): Record<string, any> {
+  const kind = axis.kind!;
+  const rawFile = val.file !== undefined ? val.file : val.value;
+  if (kind === "scenario") {
+    if (typeof rawFile !== "string" || !rawFile.trim()) {
+      throw new Error(`Matrix axis '${axis.name}' (kind='scenario') value '${val.label}' requires a scenario file path`);
+    }
+    const filePath = resolveAxisFilePath(rawFile, baseDir);
+    if (!existsSync(filePath)) throw new Error(`Matrix scenario axis file not found: ${filePath}`);
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    const patch = Array.isArray(parsed) ? parsed[0] : parsed;
+    return deepMerge(specInput, patch);
+  }
+  if (kind === "state" || kind === "fromState") {
+    if (rawFile === null || rawFile === undefined || rawFile === "") {
+      delete specInput.fromState;
+    } else if (typeof rawFile === "string") {
+      specInput.fromState = resolveAxisFilePath(rawFile, baseDir);
+    } else {
+      throw new Error(`Matrix axis '${axis.name}' (kind='${kind}') value '${val.label}' expects a file path string or null`);
+    }
+    return specInput;
+  }
+  if (kind === "bot") {
+    if (typeof rawFile !== "string" || !rawFile.trim()) {
+      throw new Error(`Matrix axis '${axis.name}' (kind='bot') value '${val.label}' requires a bot bundle path`);
+    }
+    const seat = ensureSeatEntry(specInput, axis.seat);
+    seat.kind = "cjs";
+    seat.botPath = resolveAxisFilePath(rawFile, baseDir);
+    return specInput;
+  }
+  if (kind === "base") {
+    const resolvedPath =
+      rawFile === null || rawFile === undefined || rawFile === ""
+        ? null
+        : typeof rawFile === "string"
+          ? resolveAxisFilePath(rawFile, baseDir)
+          : (() => {
+              throw new Error(`Matrix axis '${axis.name}' (kind='base') value '${val.label}' expects a file path string or null`);
+            })();
+    if (axis.seat) {
+      const seat = ensureSeatEntry(specInput, axis.seat);
+      if (axis.roomName && Array.isArray(seat.rooms)) {
+        const rm = seat.rooms.find((r: any) => r && r.roomName === axis.roomName);
+        if (!rm) throw new Error(`Matrix axis '${axis.name}': seat '${axis.seat}' has no room '${axis.roomName}'`);
+        if (resolvedPath === null) delete rm.basePath;
+        else rm.basePath = resolvedPath;
+      } else {
+        if (resolvedPath === null) delete seat.basePath;
+        else seat.basePath = resolvedPath;
+      }
+    } else {
+      if (resolvedPath === null) delete specInput.base;
+      else specInput.base = resolvedPath;
+    }
+    return specInput;
+  }
+  if (kind === "overlay" || kind === "ramparts") {
+    const resolvedOverlay =
+      rawFile === null || rawFile === undefined || rawFile === ""
+        ? null
+        : Array.isArray(rawFile)
+          ? rawFile.map((p) => resolveAxisFilePath(String(p), baseDir))
+          : typeof rawFile === "string"
+            ? resolveAxisFilePath(rawFile, baseDir)
+            : (() => {
+                throw new Error(`Matrix axis '${axis.name}' (kind='${kind}') value '${val.label}' expects a path string, array of strings, or null`);
+              })();
+    if (axis.seat) {
+      const seat = ensureSeatEntry(specInput, axis.seat);
+      if (axis.roomName && Array.isArray(seat.rooms)) {
+        const rm = seat.rooms.find((r: any) => r && r.roomName === axis.roomName);
+        if (!rm) throw new Error(`Matrix axis '${axis.name}': seat '${axis.seat}' has no room '${axis.roomName}'`);
+        if (resolvedOverlay === null) delete rm.rampartsPath;
+        else rm.rampartsPath = resolvedOverlay;
+      } else {
+        if (resolvedOverlay === null) delete seat.rampartsPath;
+        else seat.rampartsPath = resolvedOverlay;
+      }
+    } else {
+      if (resolvedOverlay === null) delete specInput.ramparts;
+      else specInput.ramparts = resolvedOverlay;
+    }
+    return specInput;
+  }
+  return specInput;
 }
 
 /**
@@ -168,6 +308,21 @@ function median(vals: number[]): number {
   return s.length % 2 === 1 ? s[mid] : Number(((s[mid - 1] + s[mid]) / 2).toFixed(2));
 }
 
+function formatMeasureScalar(v: any): string {
+  if (Array.isArray(v)) {
+    if (v.length === 0) return "[]";
+    if (v.every((x) => x === null || typeof x === "string" || typeof x === "number" || typeof x === "boolean")) {
+      return v.join(",");
+    }
+    return `[${v.length} pts]`;
+  }
+  if (v && typeof v === "object") {
+    const s = JSON.stringify(v);
+    return s.length > 60 ? `${s.slice(0, 57)}...` : s;
+  }
+  return String(v);
+}
+
 function aggregateMeasure(vals: any[]): number | string | null {
   const present = vals.filter((v) => v !== undefined && v !== null);
   if (present.length === 0) return null;
@@ -176,7 +331,7 @@ function aggregateMeasure(vals: any[]): number | string | null {
   }
   const counts = new Map<string, number>();
   for (const v of present) {
-    const k = String(v);
+    const k = formatMeasureScalar(v);
     counts.set(k, (counts.get(k) ?? 0) + 1);
   }
   const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
@@ -278,6 +433,14 @@ function readMeasuresFromDbRow(row: any, measures: string[]): Record<string, any
     secondaryEntryReason: stats.secondaryEntryReason ?? row.secondary_entry_reason ?? null,
     controllerDowngradeDelta: stats.controllerDowngradeDelta ?? 0,
     controllerUpgradeBlocked: stats.controllerUpgradeBlocked ?? 0,
+    firstLostTickByType: stats.firstLostTickByType ?? {},
+    finalStorageEnergy: stats.finalStorageEnergy ?? 0,
+    finalSpawnEnergy: stats.finalSpawnEnergy ?? 0,
+    finalTowerEnergy: stats.finalTowerEnergy ?? 0,
+    minStorageEnergy: stats.minStorageEnergy ?? null,
+    minSpawnEnergy: stats.minSpawnEnergy ?? null,
+    minTowerEnergy: stats.minTowerEnergy ?? null,
+    samples: stats.samples ?? null,
   };
   let botErrs: any[] = [];
   try { botErrs = JSON.parse(row.bot_errors_json || "[]"); } catch { botErrs = []; }
@@ -315,6 +478,28 @@ export function formatGenericMatrixTable(summary: {
     lines.push("  " + r.map((v, i) => v.padEnd(widths[i])).join("  "));
   }
   return lines.join("\n");
+}
+
+function buildMatrixCells(rows: MatrixRowRecord[], groupBy: string[], measures: string[]): MatrixCellSummary[] {
+  const groups = new Map<string, MatrixRowRecord[]>();
+  for (const r of rows) {
+    const gk = groupBy.map((g) => `${g}=${r.axisValues[g] ?? "-"}`).join("|");
+    const list = groups.get(gk);
+    if (list) list.push(r);
+    else groups.set(gk, [r]);
+  }
+  return Array.from(groups.keys())
+    .sort()
+    .map((gk) => {
+      const grp = groups.get(gk)!;
+      const groupValues: Record<string, string> = {};
+      for (const g of groupBy) groupValues[g] = grp[0].axisValues[g] ?? "-";
+      const aggMeasures: Record<string, number | string | null> = {};
+      for (const m of measures) {
+        aggMeasures[m] = aggregateMeasure(grp.map((r) => r.measures[m]));
+      }
+      return { groupKey: gk, groupValues, runs: grp.length, measures: aggMeasures };
+    });
 }
 
 export async function runMatrix(
@@ -363,6 +548,7 @@ export async function runMatrix(
   const outDir = resolve(opts.outDir ?? "sim/data/matrix");
   mkdirSync(outDir, { recursive: true });
   const dbPath = resolve(opts.resumeDb ?? opts.dbPath ?? join(outDir, `${sanitizeSeg(cfg.name)}.sqlite`));
+  const shouldResume = Boolean(opts.resume || opts.resumeDb);
   const workers = Math.max(1, opts.workers ?? defaultWorkerCount());
   const measures = (opts.measures && opts.measures.length > 0)
     ? opts.measures
@@ -409,7 +595,9 @@ export async function runMatrix(
     for (const { axis, val } of combo) {
       axisValues[axis.name] = val.label;
       keyParts.push(`${axis.name}=${val.label}`);
-      if (axis.path && val.value !== undefined) {
+      if (axis.kind) {
+        specInput = applyFileAxis(specInput, axis, val, baseDir);
+      } else if (axis.path && val.value !== undefined) {
         setScenarioPath(specInput, axis.path, val.value);
       }
       if (val.patch) {
@@ -445,8 +633,8 @@ export async function runMatrix(
 
   const db = new SimDatabase(dbPath);
   try {
-    const completedKeys = opts.resumeDb ? db.getCompletedMatchKeys() : new Set<string>();
-    const pendingItems = opts.resumeDb
+    const completedKeys = shouldResume ? db.getCompletedMatchKeys() : new Set<string>();
+    const pendingItems = shouldResume
       ? planned.filter((p) => !completedKeys.has(p.matchKey))
       : planned;
     const skippedResumed = planned.length - pendingItems.length;
@@ -496,26 +684,7 @@ export async function runMatrix(
       };
     });
 
-    const groups = new Map<string, MatrixRowRecord[]>();
-    for (const r of rows) {
-      const gk = groupBy.map((g) => `${g}=${r.axisValues[g] ?? "-"}`).join("|");
-      const list = groups.get(gk);
-      if (list) list.push(r);
-      else groups.set(gk, [r]);
-    }
-    const cells: MatrixCellSummary[] = Array.from(groups.keys())
-      .sort()
-      .map((gk) => {
-        const grp = groups.get(gk)!;
-        const groupValues: Record<string, string> = {};
-        for (const g of groupBy) groupValues[g] = grp[0].axisValues[g] ?? "-";
-        const aggMeasures: Record<string, number | string | null> = {};
-        for (const m of measures) {
-          aggMeasures[m] = aggregateMeasure(grp.map((r) => r.measures[m]));
-        }
-        return { groupKey: gk, groupValues, runs: grp.length, measures: aggMeasures };
-      });
-
+    const cells = buildMatrixCells(rows, groupBy, measures);
     const totalBotErrors = batchOut.results.reduce((a, r) => a + r.botErrors.length, 0);
     const totalRuleDiffs = batchOut.results.reduce((a, r) => a + r.ruleDiffsCount, 0);
     const tableText = formatGenericMatrixTable({ name: cfg.name, groupBy, measures, cells });
@@ -537,6 +706,85 @@ export async function runMatrix(
     };
     db.finalizeExperiment(expId, summary);
     return summary;
+  } finally {
+    db.close();
+  }
+}
+
+export function runMatrixMerge(
+  dbPaths: string[],
+  opts: { outPath?: string; measures?: string[]; groupBy?: string[]; name?: string } = {},
+): MatrixMergeSummary {
+  if (dbPaths.length < 2) {
+    throw new Error("matrix merge requires at least two input SQLite database paths");
+  }
+  const absInputs = dbPaths.map((p) => resolve(p));
+  for (const p of absInputs) {
+    if (!existsSync(p)) {
+      throw new Error(`Input SQLite database not found: ${p}`);
+    }
+  }
+  const dest = resolve(opts.outPath ?? `sim/data/matrix/merged-${Date.now()}.sqlite`);
+  const merged = mergeMultipleDatabases(absInputs, dest);
+
+  const db = new SimDatabase(dest);
+  try {
+    let runRows = db.runRawReadOnlyQuery("SELECT * FROM runs WHERE match_key LIKE 'matrix|%' ORDER BY id ASC");
+    if (runRows.length === 0) {
+      runRows = db.runRawReadOnlyQuery("SELECT * FROM runs ORDER BY id ASC");
+    }
+    const exps = db.runRawReadOnlyQuery("SELECT * FROM experiments ORDER BY id ASC");
+    let inferredMeasures: string[] | undefined;
+    let inferredGroupBy: string[] | undefined;
+    let inferredName: string | undefined;
+    for (const e of exps) {
+      try {
+        const c = JSON.parse(e.config_json || "{}");
+        if (!inferredMeasures && Array.isArray(c.measures) && c.measures.length > 0) inferredMeasures = c.measures;
+        if (!inferredGroupBy && Array.isArray(c.groupBy) && c.groupBy.length > 0) inferredGroupBy = c.groupBy;
+        if (!inferredName && typeof c.matrix?.name === "string" && c.matrix.name) inferredName = c.matrix.name;
+      } catch {
+        // ignore invalid experiment config
+      }
+    }
+    const measures = (opts.measures && opts.measures.length > 0)
+      ? opts.measures
+      : (inferredMeasures ?? ["outcome", "winner", "ticksRun", "rclReached", "blueEnergyHarvested", "netEfficiencyScore"]);
+    validateMeasureNames(measures);
+
+    const seenAxes = new Set<string>();
+    const rows: MatrixRowRecord[] = runRows.map((r) => {
+      const av = parseMatchKeyAxes(r.match_key ?? "");
+      for (const k of Object.keys(av)) seenAxes.add(k);
+      let errCount = 0;
+      try { errCount = JSON.parse(r.bot_errors_json || "[]").length; } catch { errCount = 0; }
+      return {
+        matchKey: r.match_key ?? "",
+        axisValues: av,
+        measures: readMeasuresFromDbRow(r, measures),
+        botErrorsCount: errCount,
+        ruleDiffsCount: Number(r.rule_diffs_count ?? 0),
+      };
+    });
+    const groupBy = (opts.groupBy && opts.groupBy.length > 0)
+      ? opts.groupBy
+      : (inferredGroupBy ?? Array.from(seenAxes).filter((n) => n !== "seed"));
+    const name = opts.name ?? inferredName ?? "merged-matrix";
+    const cells = buildMatrixCells(rows, groupBy, measures);
+    const tableText = formatGenericMatrixTable({ name, groupBy, measures, cells });
+    return {
+      name,
+      dbPath: dest,
+      inputDbs: absInputs,
+      experimentsCopied: merged.experimentsCopied,
+      runsCopied: merged.runsCopied,
+      duplicatesSkipped: merged.duplicatesSkipped,
+      measures,
+      groupBy,
+      cells,
+      rows,
+      tableText,
+    };
   } finally {
     db.close();
   }

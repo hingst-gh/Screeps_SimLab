@@ -91,7 +91,7 @@ async function materializeRoomSpec(
   rs: ScenarioRoomSpec,
   defaultSeed: number,
   opts: ResolveScenarioOptions,
-): Promise<{ rooms: RoomBlueprint[]; centerRoom: string; mapIdLabel?: string; shapeTags?: string[] }> {
+): Promise<{ rooms: RoomBlueprint[]; centerRoom: string; mapIdLabel?: string; shapeTags?: string[]; memoryPath?: string }> {
   if (rs.kind === "generated") {
     const seed = rs.seed ?? defaultSeed;
     const center =
@@ -170,6 +170,7 @@ async function materializeRoomSpec(
       rooms: loaded.blueprints,
       centerRoom: loaded.centerRoom,
       mapIdLabel: loaded.manifest.mapId,
+      ...(loaded.memoryPath ? { memoryPath: loaded.memoryPath } : {}),
     };
   }
   const bp = rs.blueprint;
@@ -213,6 +214,18 @@ export async function resolveScenarioSpec(
         next.botPath = resolveScenarioPath(next.botPath, baseDir);
       }
     }
+    if (next.initialMemoryFile) {
+      const memPath = resolveScenarioPath(next.initialMemoryFile, baseDir);
+      if (!existsSync(memPath)) {
+        throw new Error(`initialMemoryFile not found for seat '${next.id}': ${memPath}`);
+      }
+      const parsedMem = JSON.parse(readFileSync(memPath, "utf8"));
+      if (!parsedMem || typeof parsedMem !== "object" || Array.isArray(parsedMem)) {
+        throw new Error(`initialMemoryFile for seat '${next.id}' must contain a JSON object: ${memPath}`);
+      }
+      next.initialMemoryFile = memPath;
+      next.initialMemory = { ...parsedMem, ...(next.initialMemory ?? {}) };
+    }
     if (next.basePath) next.basePath = resolveScenarioPath(next.basePath, baseDir);
     if (next.rampartsPath) {
       next.rampartsPath = Array.isArray(next.rampartsPath)
@@ -221,6 +234,21 @@ export async function resolveScenarioSpec(
     }
     if (next.stock || next.supply) {
       next.supply = resolveStockList(next.stock, next.supply);
+    }
+    if (next.rooms && next.rooms.length > 0) {
+      next.rooms = next.rooms.map((rm) => ({
+        ...rm,
+        ...(rm.basePath ? { basePath: resolveScenarioPath(rm.basePath, baseDir) } : {}),
+        ...(rm.rampartsPath
+          ? {
+              rampartsPath: Array.isArray(rm.rampartsPath)
+                ? rm.rampartsPath.map((rp) => resolveScenarioPath(rp, baseDir))
+                : resolveScenarioPath(rm.rampartsPath, baseDir),
+            }
+          : {}),
+        ...(rm.stock || rm.supply ? { supply: resolveStockList(rm.stock, rm.supply) } : {}),
+      }));
+      if (!next.roomName) next.roomName = next.rooms[0].roomName;
     }
     return next;
   });
@@ -245,6 +273,7 @@ export async function resolveScenarioSpec(
   let effectiveRoomName = raw.roomName ?? "";
   let mapIdLabel = raw.mapIdLabel;
   let shapeTags = raw.shapeTags ? [...raw.shapeTags] : undefined;
+  let importedMapMemoryPath: string | undefined;
 
   if (raw.roomSpecs && raw.roomSpecs.length > 0) {
     for (let i = 0; i < raw.roomSpecs.length; i++) {
@@ -253,6 +282,16 @@ export async function resolveScenarioSpec(
       if (i === 0 && !effectiveRoomName) effectiveRoomName = mat.centerRoom;
       if (i === 0 && !mapIdLabel && mat.mapIdLabel) mapIdLabel = mat.mapIdLabel;
       if (i === 0 && !shapeTags && mat.shapeTags) shapeTags = mat.shapeTags;
+      if (!importedMapMemoryPath && mat.memoryPath) importedMapMemoryPath = mat.memoryPath;
+    }
+  }
+  if (importedMapMemoryPath && existsSync(importedMapMemoryPath)) {
+    const targetSeat = factions.find((f) => f.id === "self") ?? factions.find((f) => f.id === "blue") ?? factions[0];
+    if (targetSeat && !targetSeat.initialMemoryFile && !targetSeat.initialMemory) {
+      const parsedMem = JSON.parse(readFileSync(importedMapMemoryPath, "utf8"));
+      if (parsedMem && typeof parsedMem === "object" && !Array.isArray(parsedMem)) {
+        targetSeat.initialMemory = parsedMem;
+      }
     }
   }
 
@@ -487,6 +526,8 @@ export async function resolveScenarioSpec(
     ...(raw.recordTo !== undefined ? { recordTo: raw.recordTo } : {}),
     ...(raw.recordEvery !== undefined ? { recordEvery: raw.recordEvery } : {}),
     ...(raw.recordRooms ? { recordRooms: raw.recordRooms.slice() } : {}),
+    ...(raw.warmupTicks !== undefined ? { warmupTicks: raw.warmupTicks } : {}),
+    ...(raw.sample ? { sample: JSON.parse(JSON.stringify(raw.sample)) } : {}),
     ...(supply ? { supply } : {}),
     ...(normalizedEvents ? { events: normalizedEvents } : {}),
     ...(normalizedReinforcements ? { reinforcements: normalizedReinforcements } : {}),

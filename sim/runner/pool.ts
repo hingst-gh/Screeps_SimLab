@@ -62,8 +62,9 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
     return { results, durationMs: 0, ratePerMin: 0 };
   }
 
-  const persistResult = (r: MatchResult): MatchResult & { runId?: number } => {
+  const persistResult = (r: MatchResult, jobId?: number): MatchResult & { runId?: number } => {
     if (!opts.db) return r;
+    const scenarioObj = jobId !== undefined ? opts.scenarios[jobId] : undefined;
     const runId = opts.db.insertRun({
       experiment_id: opts.experimentId,
       scenario_name: r.scenarioName,
@@ -149,6 +150,7 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
       console_results_json: JSON.stringify(r.consoleResults ?? []),
       bot_console_by_seat_json: JSON.stringify(r.botConsoleLogsBySeat ?? {}),
       seat_stats_json: JSON.stringify(r.seatStats ?? {}),
+      scenario_json: scenarioObj !== undefined ? JSON.stringify(scenarioObj) : null,
     });
     opts.db.insertTimeseriesBatch(runId, r.timeseries);
     if (r.ruleDiffs.length > 0) {
@@ -246,7 +248,7 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
         if (msg.type === "frame") {
           opts.onCameraFrame?.(msg.frame);
         } else if (msg.type === "done") {
-          const saved = persistResult(msg.result as MatchResult);
+          const saved = persistResult(msg.result as MatchResult, msg.jobId);
           results.push(saved);
           completed++;
 

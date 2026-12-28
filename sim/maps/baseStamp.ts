@@ -8,6 +8,7 @@ import type { BlueprintStructure, RoomBlueprint } from "./mapGenerator.ts";
 import { decodeTerrain } from "./mapGenerator.ts";
 import type { LoadedMapPool } from "./pool.ts";
 import { resolveMapFromPool } from "./pool.ts";
+import { expandBodySpec, type BodySpec } from "../scenarios/bodySpec.ts";
 
 export interface BaseStampStructureInput {
   type: string;
@@ -20,10 +21,22 @@ export interface BaseStampStructureInput {
   safeModeAvailable?: number;
 }
 
+export interface BaseStampCreepInput {
+  name: string;
+  x: number;
+  y: number;
+  body: BodySpec;
+  ticksToLive?: number;
+  store?: Record<string, number>;
+  boosts?: Record<string, string>;
+  memory?: Record<string, any>;
+}
+
 export interface BaseStampFile {
   room: string;
   rcl: number;
   structures: BaseStampStructureInput[];
+  creeps?: BaseStampCreepInput[];
   memory?: Record<string, any>;
   segments?: Record<string | number, string>;
   controllerProgress?: number;
@@ -52,6 +65,7 @@ export interface AppliedBaseResult {
   centerRoom: string;
   rcl: number;
   rooms: RoomBlueprint[];
+  creeps?: BaseStampCreepInput[];
   memory?: Record<string, any>;
   segments?: Record<string | number, string>;
   safeModes?: number;
@@ -67,7 +81,7 @@ function parseNonNegInt(val: unknown): number | undefined {
 }
 
 function validateCoord(x: unknown, y: unknown, label: string): void {
-  if (!Number.isInteger(x) || !Number.isInteger(y) || (x as number) < 1 || (x as number) > 48 || (y as number) < 1 || (y as number) > 48) {
+  if (!Number.isInteger(x) || !Number.isInteger(y) || (x as number) < 1 || (x as number) > 48 || (y as number) > 48 || (y as number) < 1) {
     throw new Error(`${label}: invalid coordinate (${String(x)}, ${String(y)}); expected integers in 1..48`);
   }
 }
@@ -105,6 +119,35 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
       ...(safeModeAvailable !== undefined ? { safeModeAvailable } : {}),
     };
   });
+  let creeps: BaseStampCreepInput[] | undefined;
+  if (raw.creeps !== undefined) {
+    if (!Array.isArray(raw.creeps)) {
+      throw new Error(`${sourceLabel}: 'creeps' must be an array`);
+    }
+    creeps = raw.creeps.map((c: any, idx: number) => {
+      if (!c || typeof c.name !== "string" || !c.name.trim()) {
+        throw new Error(`${sourceLabel}: creeps[${idx}] missing valid 'name'`);
+      }
+      if (!Number.isInteger(c.x) || !Number.isInteger(c.y) || c.x < 0 || c.x > 49 || c.y < 0 || c.y > 49) {
+        throw new Error(`${sourceLabel}: creeps[${idx}] (${c.name}) invalid coordinate (${String(c.x)}, ${String(c.y)}); expected integers in 0..49`);
+      }
+      const body = expandBodySpec(c.body, `${sourceLabel}.creeps[${idx}].body`);
+      const ttl =
+        c.ticksToLive !== undefined && Number.isFinite(c.ticksToLive) && c.ticksToLive >= 1
+          ? Math.floor(c.ticksToLive)
+          : undefined;
+      return {
+        name: c.name,
+        x: c.x,
+        y: c.y,
+        body,
+        ...(ttl !== undefined ? { ticksToLive: ttl } : {}),
+        ...(c.store && typeof c.store === "object" ? { store: { ...c.store } } : {}),
+        ...(c.boosts && typeof c.boosts === "object" ? { boosts: { ...c.boosts } } : {}),
+        ...(c.memory && typeof c.memory === "object" && !Array.isArray(c.memory) ? { memory: JSON.parse(JSON.stringify(c.memory)) } : {}),
+      };
+    });
+  }
   const ctrlRaw = raw.structures.find((s: any) => s && s.type === "controller");
   const safeModes =
     parseNonNegInt(raw.safeModes) ??
@@ -117,6 +160,7 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
     room: raw.room,
     rcl: raw.rcl,
     structures,
+    ...(creeps ? { creeps } : {}),
     memory: raw.memory && typeof raw.memory === "object" ? raw.memory : undefined,
     segments: raw.segments && typeof raw.segments === "object" ? raw.segments : undefined,
     controllerProgress: typeof raw.controllerProgress === "number" ? raw.controllerProgress : undefined,
@@ -346,6 +390,7 @@ export function applyBaseStampAndOverlays(
     centerRoom: resolvedCenterRoom,
     rcl: base.rcl,
     rooms: [centerBp, ...resolvedRooms.slice(1)],
+    ...(base.creeps ? { creeps: base.creeps } : {}),
     memory: base.memory,
     segments: base.segments,
     ...(base.safeModes !== undefined ? { safeModes: base.safeModes } : {}),

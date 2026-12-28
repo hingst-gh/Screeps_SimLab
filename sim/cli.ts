@@ -20,7 +20,7 @@ import { runApiReport } from "./tools/apiReport.ts";
 import { ensureOpponentCached, fetchAllOpponents, listOpponents } from "./tools/opponents.ts";
 import { listStockPresets, mergeDefenderSupply, parseIncomeFlag, parseStockFlag } from "./runner/events.ts";
 import { runSiegeMatrix, runSiegeMerge } from "./runner/siegeMatrix.ts";
-import { runMatrix } from "./runner/matrixRunner.ts";
+import { runMatrix, runMatrixMerge } from "./runner/matrixRunner.ts";
 import { loadScenarioFile, formatMeasuresList, getMeasuresCatalog, validateMeasureNames } from "./scenarios/loader.ts";
 import { findNearestName } from "./scenarios/validation.ts";
 import { addToOpponentPool, loadPoolManifest } from "./runner/opponentPool.ts";
@@ -55,6 +55,8 @@ const BOOLEAN_FLAGS = new Set([
   "holdout",
   "split-ramparts",
   "with-foreign",
+  "with-creeps",
+  "with-memory",
   "refresh",
 ]);
 
@@ -125,7 +127,7 @@ Usage:
                      [--seat name=path ...] [--base FILE] [--ramparts A,B,...]
                      [--maps POOL_JSON] [--terrain-dir DIR] [--offline] [--unsafe-opponents]
                      [--stock SPEC|PRESET] [--income closed|"remote: N every M ticks"] [--safe-modes N]
-                     [--from-state FILE] [--save-state FILE] [--save-state-tick N]
+                     [--from-state FILE] [--save-state FILE] [--save-state-tick N] [--warmup-ticks N]
                      [--stop-on-core-lost] [--measures a,b,c]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
@@ -134,10 +136,12 @@ Usage:
                      [--console-max-lines N] [--console-max-chars N] [--console-out FILE] [--quiet-ticks N]
                      [--record FILE] [--record-rooms A,B] [--record-from N] [--record-to N] [--record-every N] [--record-memory-path PATH]
                      [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
-  npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume DB]
+  npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume [DB]]
                      [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--offline] [--unsafe-opponents] [--fail-on-error] [--fail-on-diff] [--json]
+  npm run sim -- matrix merge <a.sqlite> <b.sqlite> [...] [--out merged.sqlite]
+                     [--measures a,b,c] [--group-by a,b] [--name LABEL] [--json]
   npm run siege -- [--profile routine|full] [--base FILE] [--ramparts A,B,...] [--attacks A,B,...]
                    [--pool DIR] [--maps POOL_JSON] [--terrain-dir DIR] [--map-ids A,B] [--holdout]
                    [--bot PATH | --candidate PATH --prev PATH] [--boost-tier 0..3] [--size N]
@@ -163,11 +167,12 @@ Usage:
   npm run sim -- snapshot-base --bot <path> [--ticks 1000] [--room W1N1] [--seed 42] [--out FILE] [--json]
   npm run sim -- import-room <roomName> [--shard shard3] [--server https://screeps.com]
                      [--neutral-id ID] [--out-dir DIR] [--out-base FILE] [--out-ramparts FILE]
-                     [--out-terrain FILE] [--split-ramparts] [--overlay-name NAME] [--offline] [--json]
+                     [--out-terrain FILE] [--out-memory FILE] [--split-ramparts] [--overlay-name NAME]
+                     [--with-creeps] [--with-memory] [--offline] [--json]
                      (Auth token is read strictly from SCREEPS_TOKEN env var; never pass --token.)
   npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--server https://screeps.com]
                      [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N]
-                     [--split-ramparts] [--with-foreign] [--refresh] [--offline] [--json]
+                     [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--refresh] [--offline] [--json]
 
 Stock presets: ${listStockPresets().join(", ")} (aliases: rcl8, rcl8-t3)
 Suites: ${BUILTIN_SUITES.map((s) => s.name).join(", ")}
@@ -436,6 +441,37 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "matrix") {
+    const sub = positional[1];
+    if (sub === "merge") {
+      validateFlags(
+        "matrix merge",
+        flags,
+        new Set(["out", "measures", "group-by", "name", "json", "help"]),
+      );
+      const inputs = positional.slice(2);
+      if (inputs.length < 2) {
+        throw new Error(
+          "Usage: npm run sim -- matrix merge <a.sqlite> <b.sqlite> [...] [--out merged.sqlite] [--measures a,b,c] [--group-by a,b] [--name LABEL] [--json]",
+        );
+      }
+      const splitCsv = (key: string): string[] | undefined => {
+        const vals = (multiFlags[key] ?? []).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
+        return vals.length > 0 ? vals : undefined;
+      };
+      const merged = runMatrixMerge(inputs, {
+        outPath: strFlag(flags, "out"),
+        measures: splitCsv("measures"),
+        groupBy: splitCsv("group-by"),
+        name: strFlag(flags, "name"),
+      });
+      outputJsonOrTable(
+        asJson,
+        merged,
+        `Merged ${inputs.length} databases -> ${merged.dbPath} (runsCopied=${merged.runsCopied}, duplicatesSkipped=${merged.duplicatesSkipped})\n${merged.tableText}`,
+      );
+      return;
+    }
+
     validateFlags(
       "matrix",
       flags,
@@ -444,9 +480,17 @@ async function main(): Promise<void> {
         "mode", "engine", "shadow", "offline", "unsafe-opponents", "fail-on-error", "fail-on-diff", "json", "help",
       ]),
     );
-    const cfgPath = positional[1];
+    let cfgPath = sub;
+    let resumeFlag = flags.resume === true;
+    let resumeDb = strFlag(flags, "resume");
+    // Support `--resume <cfg.json>` when bare `--resume` precedes the config path.
+    if (!cfgPath && typeof resumeDb === "string" && resumeDb.endsWith(".json")) {
+      cfgPath = resumeDb;
+      resumeDb = undefined;
+      resumeFlag = true;
+    }
     if (!cfgPath) {
-      throw new Error("Usage: npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume DB] [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR] [--json]");
+      throw new Error("Usage: npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume [DB]] [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR] [--json]");
     }
     const splitCsv = (key: string): string[] | undefined => {
       const vals = (multiFlags[key] ?? []).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
@@ -459,7 +503,8 @@ async function main(): Promise<void> {
       maxTicks: numFlag(flags, "ticks"),
       outDir: strFlag(flags, "out"),
       dbPath: strFlag(flags, "db"),
-      resumeDb: strFlag(flags, "resume"),
+      resume: resumeFlag,
+      resumeDb,
       measures: splitCsv("measures"),
       groupBy: splitCsv("group-by"),
       emitScenariosDir: strFlag(flags, "emit-scenarios"),
@@ -552,7 +597,7 @@ async function main(): Promise<void> {
       new Set([
         "bot", "opponent", "seat", "base", "ramparts", "maps", "terrain-dir", "offline",
         "unsafe-opponents", "stock", "income", "safe-modes", "from-state", "save-state",
-        "save-state-tick", "stop-on-core-lost", "measures", "mode", "engine", "shadow",
+        "save-state-tick", "warmup-ticks", "stop-on-core-lost", "measures", "mode", "engine", "shadow",
         "cpu", "watchdog-ms", "fail-on-error", "fail-on-diff", "workers", "ticks", "limit",
         "seed", "live", "port", "snapshot-every", "snapshots-dir", "console-max-lines",
         "console-max-chars", "console-out", "quiet-ticks", "record", "record-rooms",
@@ -571,6 +616,10 @@ async function main(): Promise<void> {
     const failOnDiff = Boolean(flags["fail-on-diff"]);
     const workers = numFlag(flags, "workers") ?? defaultWorkerCount();
     const maxTicks = numFlag(flags, "ticks");
+    const warmupTicksFlag = numFlag(flags, "warmup-ticks");
+    if (warmupTicksFlag !== undefined && (!Number.isInteger(warmupTicksFlag) || warmupTicksFlag < 0)) {
+      throw new Error(`Invalid --warmup-ticks '${warmupTicksFlag}' (expected non-negative integer)`);
+    }
     const limit = numFlag(flags, "limit");
     const seed = numFlag(flags, "seed");
     const botPath = strFlag(flags, "bot");
@@ -696,6 +745,7 @@ async function main(): Promise<void> {
       }
       const next: ScenarioSpec = {
         ...sc,
+        ...(warmupTicksFlag !== undefined ? { warmupTicks: warmupTicksFlag } : {}),
         ...(baseFlag ? { base: baseFlag } : {}),
         ...(rampartsFlag.length > 0 ? { ramparts: rampartsFlag } : {}),
         ...(mapsFlag ? { mapPoolPath: mapsFlag } : {}),
@@ -1133,20 +1183,22 @@ async function main(): Promise<void> {
       flags,
       new Set([
         "shard", "server", "neutral-id", "out-dir", "out-base", "out-ramparts",
-        "out-terrain", "split-ramparts", "overlay-name", "offline", "json", "help",
+        "out-terrain", "out-memory", "split-ramparts", "overlay-name",
+        "with-creeps", "with-memory", "offline", "json", "help",
       ]),
     );
     const roomName = positional[1];
     if (!roomName) {
       throw new Error(
-        "Usage: npm run sim -- import-room <roomName> [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--out-base FILE] [--out-ramparts FILE] [--out-terrain FILE] [--split-ramparts] [--overlay-name NAME] [--offline] [--json]",
+        "Usage: npm run sim -- import-room <roomName> [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--out-base FILE] [--out-ramparts FILE] [--out-terrain FILE] [--out-memory FILE] [--split-ramparts] [--overlay-name NAME] [--with-creeps] [--with-memory] [--offline] [--json]",
       );
     }
     const outBasePath = strFlag(flags, "out-base");
     const outRampartsPath = strFlag(flags, "out-ramparts");
     const outTerrainPath = strFlag(flags, "out-terrain");
+    const outMemoryPath = strFlag(flags, "out-memory");
     const outDirFlag = strFlag(flags, "out-dir");
-    const outDir = outDirFlag ?? (!outBasePath && !outRampartsPath && !outTerrainPath ? resolve(".sim-cache/imported") : undefined);
+    const outDir = outDirFlag ?? (!outBasePath && !outRampartsPath && !outTerrainPath && !outMemoryPath ? resolve(".sim-cache/imported") : undefined);
     const res = await importRoomFromScreeps({
       roomName,
       shard: strFlag(flags, "shard"),
@@ -1158,6 +1210,9 @@ async function main(): Promise<void> {
       outBasePath,
       outRampartsPath,
       outTerrainPath,
+      outMemoryPath,
+      withCreeps: Boolean(flags["with-creeps"]),
+      withMemory: Boolean(flags["with-memory"]),
       offline: Boolean(flags.offline),
     });
     outputJsonOrTable(asJson, {
@@ -1170,11 +1225,14 @@ async function main(): Promise<void> {
       minerals: res.blueprint.minerals.length,
       structures: res.blueprint.structures.length,
       baseStructures: res.baseStamp.structures.length,
+      baseCreeps: res.baseStamp.creeps?.length ?? 0,
+      hasMemory: Boolean(res.memory),
       overlayStructures: res.rampartOverlay?.structures.length ?? 0,
       stockSummary: res.stockSummary,
       outBasePath: res.outBasePath ?? null,
       outTerrainPath: res.outTerrainPath ?? null,
       outRampartsPath: res.outRampartsPath ?? null,
+      outMemoryPath: res.outMemoryPath ?? null,
       cachePath: res.cachePath,
       fromCache: res.fromCache,
     });
@@ -1190,13 +1248,13 @@ async function main(): Promise<void> {
       flags,
       new Set([
         "size", "shard", "server", "neutral-id", "out-dir", "api-cache-dir",
-        "rate-ms", "split-ramparts", "with-foreign", "refresh", "offline", "json", "help",
+        "rate-ms", "split-ramparts", "with-foreign", "with-creeps", "with-memory", "refresh", "offline", "json", "help",
       ]),
     );
     const center = positional[1];
     if (!center) {
       throw new Error(
-        "Usage: npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N] [--split-ramparts] [--with-foreign] [--refresh] [--offline] [--json]",
+        "Usage: npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N] [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--refresh] [--offline] [--json]",
       );
     }
     const res = await importMapFromScreeps({
@@ -1210,6 +1268,8 @@ async function main(): Promise<void> {
       rateMs: numFlag(flags, "rate-ms"),
       splitRamparts: flags["split-ramparts"] === false ? false : true,
       withForeign: Boolean(flags["with-foreign"]),
+      withCreeps: Boolean(flags["with-creeps"]),
+      withMemory: Boolean(flags["with-memory"]),
       refresh: Boolean(flags.refresh),
       offline: Boolean(flags.offline),
     });
@@ -1224,6 +1284,8 @@ async function main(): Promise<void> {
         selfRooms: res.manifest.selfRooms,
         foreignOwners: res.manifest.foreignOwners,
         withForeign: res.manifest.withForeign,
+        withCreeps: Boolean(flags["with-creeps"]),
+        memoryPath: res.memoryPath ?? null,
         outDir: res.outDir,
         manifestPath: res.manifestPath,
         apiCacheDir: res.apiCacheDir,

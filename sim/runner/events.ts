@@ -757,8 +757,10 @@ export class EventScheduler {
     events?: ScriptedEvent[];
     incomeRules?: IncomeRuleState[];
     reinforcements?: WaveReinforcementSpec[];
+    tickOffset?: number;
   }) {
     this.defaultRoomName = opts.defaultRoomName;
+    const offset = opts.tickOffset && opts.tickOffset > 0 ? Math.floor(opts.tickOffset) : 0;
     if (opts.incomeRules) {
       this.incomeRules = opts.incomeRules.map((r) => ({ ...r }));
     }
@@ -769,24 +771,33 @@ export class EventScheduler {
         waveUnitEnergy,
         wavesSent: 0,
         spentEnergy: r.initialCommittedEnergy ?? 0,
-        nextWaveTick: Math.max(1, Math.floor(r.startTick)),
+        nextWaveTick: Math.max(1, Math.floor(r.startTick)) + offset,
         exhausted: false,
         currentTargetIdx: 0,
         lastTargetBarriers: null,
       });
     }
-    for (const ev of opts.events ?? []) {
-      if (ev.kind === "spawn_wave" && ev.repeatEvery !== undefined && ev.repeatEvery >= 1) {
-        const startTick = Math.max(1, Math.floor(ev.tick));
+    for (const rawEv of opts.events ?? []) {
+      const shiftedTick = Math.max(1, Math.floor(rawEv.tick)) + offset;
+      if (rawEv.kind === "spawn_wave" && rawEv.repeatEvery !== undefined && rawEv.repeatEvery >= 1) {
+        const ev: Extract<ScriptedEvent, { kind: "spawn_wave" }> =
+          offset > 0
+            ? {
+                ...rawEv,
+                tick: shiftedTick,
+                ...(rawEv.untilTick !== undefined ? { untilTick: rawEv.untilTick + offset } : {}),
+              }
+            : rawEv;
         this.repeatingWaves.push({
           ev,
-          nextTick: startTick,
+          nextTick: shiftedTick,
           wavesSent: 0,
           exhausted: false,
         });
-        if (startTick > this.maxWaveTick) this.maxWaveTick = startTick;
+        if (shiftedTick > this.maxWaveTick) this.maxWaveTick = shiftedTick;
         continue;
       }
+      const ev = offset > 0 ? ({ ...rawEv, tick: shiftedTick } as ScriptedEvent) : rawEv;
       if (
         (ev.kind === "spawn_wave" || ev.kind === "spawn_power_creep" || ev.kind === "spawn_nuke") &&
         ev.tick > this.maxWaveTick

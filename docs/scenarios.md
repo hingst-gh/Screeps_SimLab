@@ -9,7 +9,7 @@
 npm run sim -- measures [--json]
 
 # Run a single scenario JSON (or JSON array of scenarios)
-npm run sim -- run path/to/scenario.json [--ticks N] [--seed N] [--mode auto|vm|fast] [--console-out FILE] [--record FILE --record-every N] [--json]
+npm run sim -- run path/to/scenario.json [--ticks N] [--warmup-ticks N] [--seed N] [--mode auto|vm|fast] [--console-out FILE] [--record FILE --record-every N] [--json]
 
 # Save whole world state at a specific tick (or end of match if --save-state-tick is omitted)
 npm run sim -- run economy --bot path/to/main.js --ticks 2000 --save-state sim/snapshots/t2000.json
@@ -17,15 +17,18 @@ npm run sim -- run economy --bot path/to/main.js --ticks 2000 --save-state sim/s
 # Resume / branch from a saved world state with any bot, events, or extra seats
 npm run sim -- run path/to/branch.json --from-state sim/snapshots/t2000.json --ticks 3000
 
-# Generic cross-product matrix across any ScenarioSpec fields
-npm run sim -- matrix path/to/matrix.json --workers 4 --measures rclReached,blueEnergyHarvested
+# Generic cross-product matrix across ScenarioSpec fields or whole files, with --resume support
+npm run sim -- matrix path/to/matrix.json --workers 4 --db out.sqlite --resume [--measures rclReached,blueEnergyHarvested]
 
-# Import a live room into base stamp + terrain + optional rampart overlay
+# Merge two or more matrix SQLite databases into one deduplicated DB (preserving scenario_json)
+npm run sim -- matrix merge part1.sqlite part2.sqlite --out merged.sqlite [--measures a,b] [--group-by x,y]
+
+# Import a live room into base stamp + terrain + optional rampart overlay, creeps, and memory (cache only)
 # Auth token is read ONLY from SCREEPS_TOKEN; never pass --token on the CLI.
-SCREEPS_TOKEN=... npm run sim -- import-room W1N1 --shard shard3 --split-ramparts --neutral-id imported-01
+SCREEPS_TOKEN=... npm run sim -- import-room W1N1 --shard shard3 --split-ramparts --with-creeps --with-memory --neutral-id imported-01
 
 # Import a neutral N×N map section (odd size 1..9, default 5) into .sim-cache/maps/<neutralId>
-SCREEPS_TOKEN=... npm run sim -- import-map W1N1 --size 5 --shard shard3 --split-ramparts --with-foreign
+SCREEPS_TOKEN=... npm run sim -- import-map W1N1 --size 5 --shard shard3 --split-ramparts --with-foreign --with-creeps --with-memory
 ```
 
 ## Schema Overview
@@ -41,6 +44,7 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `roomName` | `string` | Primary room name (inferred from first room when omitted). |
 | `seed` | `number` | Deterministic PRNG seed (default `100`). |
 | `maxTicks` | `number` | Tick cap (default `endConditions.maxTicks ?? 1000`). When resuming with `fromState`, `maxTicks` counts ticks run from the resume point. |
+| `warmupTicks` | `number` | Optional ticks seats play alone before `events` and `reinforcements` begin (short form of save/resume so stamped bases can staff themselves). Shifts scheduled event ticks by `+warmupTicks`, runs `warmupTicks + maxTicks` ticks total, and suppresses early-stop checks during warmup. |
 | `executionMode` | `"auto" \| "vm" \| "fast"` | `"auto"` uses `fast` for 1 CJS seat, `vm` for 2+ CJS seats or any `opponent:` seat. |
 | `engineMode` | `"fast" \| "reference"` | Fast resolver (default) or `@screeps/engine@4.4.4` referee. |
 | `cpuMode` | `"model" \| "wall"` | CPU accounting mode (default `"model"`). |
@@ -49,13 +53,13 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `enableDecay` | `boolean` | Enable structure/rampart decay (default `false`). |
 | `roomSpecs` | `ScenarioRoomSpec[]` | Declarative rooms: `generated`, `terrain-file`, `pool`, `import`, `map`, or `blueprint`. |
 | `rooms` | `RoomBlueprint[]` | Pre-encoded room blueprints (used directly by generated/compiled scenarios). |
-| `base` | `string` | Path to a `BaseStampFile` JSON (requires `pool` map id inside `base.room`). |
+| `base` | `string` | Path to a `BaseStampFile` JSON (requires `pool` map id inside `base.room`). Supports an optional `creeps` array (`name`, `x`, `y`, `body` as `BodySpec`, `boosts`, `memory`, `ticksToLive`, `store`) populated by `--with-creeps` on import or authored directly so bases start staffed. |
 | `ramparts` | `string \| string[]` | One or more `RampartOverlayFile` JSON paths layered onto `base`. |
 | `mapId` | `string` | Map pool entry id (when not using `base` or `roomSpecs`). |
 | `mapPoolPath` | `string` | Custom map pool manifest path (default `sim/maps/pool.json`). |
 | `terrainDir` | `string` | Directory containing `*-terrain.json` files merged into the map pool. |
 | `mirrorX` | `boolean` | Mirror room terrain and structures horizontally across X. |
-| `factions` / `seats` | `FactionControllerSpec[]` | Any number of seats (`id`, `username`, `kind`, `botPath`, `behavior`, `roomName`, `rcl`, `basePath`, `rampartsPath`, `stock`, `supply`, `safeModes`, `initialMemory`, `initialSegments`, `cpuLimit`, `cpuBucket`, `gcl`, `gpl`, `allyIds`, `weights`, `globalResetAtTicks`). `botPath` supports `"opponent:<name>"` which fetches into an ignored cache and runs inside OS-isolated containment. |
+| `factions` / `seats` | `FactionControllerSpec[]` | Any number of seats (`id`, `username`, `kind`, `botPath`, `behavior`, `roomName`, `rooms`, `rcl`, `basePath`, `rampartsPath`, `stock`, `supply`, `safeModes`, `initialMemory`, `initialMemoryFile`, `initialSegments`, `cpuLimit`, `cpuBucket`, `gcl`, `gpl`, `allyIds`, `weights`, `globalResetAtTicks`). `rooms` is an optional array of `{ roomName, rcl?, basePath?, rampartsPath?, stock?, supply?, safeModes? }` allowing one bot seat to own multiple rooms (duplicate spawn names across stamped rooms are disambiguated automatically). `initialMemoryFile` loads JSON Memory from disk (merged beneath `initialMemory`); `kind: "map"` auto-loads imported `memory.json` from the ignored cache for the primary/self seat when unset. `botPath` supports `"opponent:<name>"` which fetches into an ignored cache and runs inside OS-isolated containment. |
 | `creeps` | `CreepSpawnSpec[]` | Creeps already alive at tick 1 (`name`, `ownerId`, `roomName`, `x`, `y`, `body`, `boosts`, `memory`, `ticksToLive`, `roleHint`). `body` accepts either a part list (e.g. `["move","attack"]`) or a part-count map (e.g. `{"tough":10,"ranged_attack":15,"heal":15,"move":10}`) expanded in canonical Screeps order. |
 | `stock` | `string \| string[]` | Preset name (`rcl8-boosted`, `rcl8-t2`, `rcl8-t1`, `rcl8-unboosted`, `rcl6-boosted`; aliases `rcl8`, `rcl8-t3`) and/or `key=value` overrides (e.g. `"rcl8-boosted,storage.energy=800000"`). |
 | `supply` | `DefenderSupplySpec` | Explicit `storage`, `terminal`, `towers`, `spawns`, `extensions`, `labs`, and `income` (`closed` or `remote`). |
@@ -71,7 +75,8 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `recordEvery` | `number` | Record every Nth eligible tick (anchored at the first eligible tick; integer >= 1). |
 | `recordRooms` | `string[]` | Restrict recorded frames to these room names. |
 | `endConditions` | `ScenarioEndConditions` | `{ maxTicks, stopOnCoreLost, stopOnAllSpawnsLost, stopOnRaidersEliminated, stopOnAttackersWithdrew, quietTicks, stopAtRcl, disableEarlyStop }`. |
-| `measures` | `string[]` | Validated metric names (or dotted paths like `seatStats.blue.structuresLost`, `seatStats.blue.rclReached`, `stateHash`, `roomsLoaded`, `roomsLoadedNames`) extracted into `measuredValues` and matrix summaries. Run `npm run sim -- measures` for the full list. |
+| `sample` | `{ every?, tiles?, rooms? }` | Optional periodic sampling into `samples`: `every` (default `50`), `tiles` (`[{ room?, x, y, label?, structureType? }]`), and `rooms` (defaults to defender's owned rooms). Tracks `samples.firstTileLostTick.<key>`, `samples.tileHits.<key>` (array of `{ tick, hits }`), and `samples.energyOverTime.<room>` (array of `{ tick, storage, terminal, spawns, extensions, towers }`). When `structureType` is omitted on a tile with a rampart or wall at tick 0, barrier hits are tracked exclusively so roads underneath do not mask destruction. |
+| `measures` | `string[]` | Validated metric names (or dotted paths like `seatStats.blue.structuresLost`, `seatStats.blue.ownedRooms`, `seatStats.blue.firstLostTickByType.rampart`, `firstLostTickByType.rampart`, `samples.firstTileLostTick.<key>`, `samples.tileHits.<key>`, `samples.energyOverTime.<room>`, `finalStorageEnergy`, `finalSpawnEnergy`, `finalTowerEnergy`, `minStorageEnergy`, `minSpawnEnergy`, `minTowerEnergy`, `stateHash`, `roomsLoaded`, `roomsLoadedNames`) extracted into `measuredValues` and matrix summaries. Run `npm run sim -- measures` for the full list. |
 
 Note on console output: `--json` writes only JSON to stdout in both `fast` and `vm` modes. Per-seat bot logs are returned in `topRuns[].botConsoleBySeat`, event console logs in `topRuns[].consoleResults[].logs`, and `--console-out FILE` writes all console output to a file (JSON when ending in `.json`, otherwise line-formatted text).
 
@@ -483,9 +488,61 @@ Both seats own complete stamped bases on adjacent rooms of the same map (`W2N2` 
 }
 ```
 
+### 8. One Bot Owning Two Rooms
+
+One CJS seat owns two stamped rooms via `seats[].rooms[]`, each with its own base stamp, rampart overlay, and stock. Duplicate spawn names across rooms (e.g. `Spawn1` in both stamps) are disambiguated automatically so both spawns appear in `Game.spawns`, and `seatStats.<seat>.ownedRooms` lists both rooms.
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "example-one-bot-two-rooms",
+  "goal": "economy",
+  "seed": 505,
+  "seats": [
+    {
+      "id": "blue",
+      "username": "MultiRoomBlue",
+      "kind": "cjs",
+      "botPath": "sim/bots/starter-eco/main.js",
+      "rooms": [
+        {
+          "roomName": "W2N2",
+          "rcl": 6,
+          "basePath": "sim/maps/examples/rcl6-sample-base.json",
+          "rampartsPath": "sim/maps/examples/rcl6-sample-ramparts.json",
+          "stock": "rcl6-boosted"
+        },
+        {
+          "roomName": "W3N2",
+          "rcl": 6,
+          "basePath": "sim/maps/examples/rcl6-sample-base.json",
+          "stock": "rcl6-boosted"
+        }
+      ]
+    }
+  ],
+  "endConditions": {
+    "maxTicks": 300
+  },
+  "measures": [
+    "outcome",
+    "ticksRun",
+    "roomsLoaded",
+    "seatStats.blue.ownedRooms",
+    "seatStats.blue.energyHarvested",
+    "finalStorageEnergy",
+    "firstLostTickByType"
+  ]
+}
+```
+
 ## Generic `matrix` Example
 
 `npm run sim -- matrix path/to/matrix.json` computes the Cartesian product of arbitrary `axes` over a `baseScenario` (inline object or file path). Axis `path` supports both numeric indices (`factions.0.botPath`) and seat-id lookup (`factions.blue.botPath`).
+
+File-swapping axes set `kind` to `"base"`, `"overlay"` (alias `"ramparts"`), `"state"` (alias `"fromState"`), `"bot"`, or `"scenario"`, with optional `seat` and `roomName` selectors and value entries `{ "label": "...", "file": "path/to/file" }` (pass `"file": null` to omit an optional base, overlay, or state).
+
+Each executed cell is persisted to SQLite (`--db PATH`) with its full resolved scenario JSON stored in `runs.scenario_json`. Pass bare `--resume` (or `--resume DB`) to skip cells that already finished in the DB, and combine partial DBs with `npm run sim -- matrix merge <db1> <db2> [...] --out merged.sqlite` (deduplicated, preserving `scenario_json`).
 
 ```json
 {
@@ -506,6 +563,48 @@ Both seats own complete stamped bases on adjacent rooms of the same map (`W2N2` 
     { "name": "seed", "path": "seed", "values": [100, 101] }
   ],
   "measures": ["ticksRun", "rclReached", "blueEnergyHarvested", "netEfficiencyScore"]
+}
+```
+
+File-swapping matrix example:
+
+```json
+{
+  "name": "swap-files-example",
+  "baseScenario": {
+    "name": "swap-base",
+    "goal": "defense",
+    "maxTicks": 200,
+    "seats": [
+      { "id": "blue", "username": "Blue", "kind": "scripted", "behavior": "tower_only", "roomName": "W2N2", "rcl": 6, "stock": "rcl6-boosted" }
+    ]
+  },
+  "axes": [
+    {
+      "name": "base",
+      "kind": "base",
+      "values": [
+        { "label": "sample", "file": "sim/maps/examples/rcl6-sample-base.json" }
+      ]
+    },
+    {
+      "name": "overlay",
+      "kind": "overlay",
+      "values": [
+        { "label": "none", "file": null },
+        { "label": "sample-ramparts", "file": "sim/maps/examples/rcl6-sample-ramparts.json" }
+      ]
+    },
+    {
+      "name": "bot",
+      "kind": "bot",
+      "seat": "blue",
+      "values": [
+        { "label": "starter", "file": "sim/bots/starter-eco/main.js" }
+      ]
+    }
+  ],
+  "measures": ["ticksRun", "finalStorageEnergy", "finalTowerEnergy", "minTowerEnergy"]
 }
 ```
 

@@ -82,6 +82,14 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "secondaryEntryReason", aliases: ["secondary_entry_reason"], path: "secondaryEntryReason", description: "Reason string for the second entry in dual-squad plans." },
   { name: "controllerDowngradeDelta", aliases: ["controller_downgrade_delta"], path: "controllerDowngradeDelta", description: "Extra controller downgrade timer lost beyond natural tick decay." },
   { name: "controllerUpgradeBlocked", aliases: ["controller_upgrade_blocked"], path: "controllerUpgradeBlocked", description: "Remaining controller upgradeBlocked ticks at match end." },
+  { name: "firstLostTickByType", aliases: ["first_lost_tick_by_type"], path: "firstLostTickByType", description: "Map of structure type to first tick one owned by the primary seat was destroyed." },
+  { name: "finalStorageEnergy", aliases: ["final_storage_energy"], path: "finalStorageEnergy", description: "Total energy in sampled defender room storage structures at match end." },
+  { name: "finalSpawnEnergy", aliases: ["final_spawn_energy"], path: "finalSpawnEnergy", description: "Total energy in sampled defender room spawn structures at match end." },
+  { name: "finalTowerEnergy", aliases: ["final_tower_energy"], path: "finalTowerEnergy", description: "Total energy in sampled defender room tower structures at match end." },
+  { name: "minStorageEnergy", aliases: ["min_storage_energy"], path: "minStorageEnergy", description: "Minimum total storage energy observed across sampled defender rooms (null if none)." },
+  { name: "minSpawnEnergy", aliases: ["min_spawn_energy"], path: "minSpawnEnergy", description: "Minimum total spawn energy observed across sampled defender rooms (null if none)." },
+  { name: "minTowerEnergy", aliases: ["min_tower_energy"], path: "minTowerEnergy", description: "Minimum total tower energy observed across sampled defender rooms (null if none)." },
+  { name: "samples", path: "samples", description: "Periodic tile hit, tile loss tick, and room energy time-series samples (when spec.sample is set)." },
 ];
 
 export const KNOWN_MEASURES: Record<string, string> = {};
@@ -96,6 +104,7 @@ export const SEAT_MEASURE_FIELDS: ReadonlyArray<SeatMeasureField> = [
   { field: "seatId", description: "Seat faction id." },
   { field: "username", description: "Seat username." },
   { field: "roomName", description: "Seat primary home room name." },
+  { field: "ownedRooms", description: "Sorted list of rooms owned by this seat." },
   { field: "rclReached", description: "Highest controller level reached by this seat." },
   { field: "rclProgress", description: "Controller progress at this seat's highest RCL." },
   { field: "energyHarvested", description: "Total energy harvested by this seat." },
@@ -121,6 +130,7 @@ export const SEAT_MEASURE_FIELDS: ReadonlyArray<SeatMeasureField> = [
   { field: "creepsExpired", description: "Creeps lost to old age (TTL expiry) for this seat." },
   { field: "creepsRecycled", description: "Creeps recycled or withdrawn (suicide / recycleCreep) for this seat." },
   { field: "structuresLost", description: "Total structures lost by this seat." },
+  { field: "firstLostTickByType", description: "Map of structure type to first tick one owned by this seat was destroyed." },
   { field: "lowestRampartHits", description: "Lowest hits across this seat's ramparts (0 if any lost)." },
   { field: "rampartsInitial", description: "Initial rampart count owned by this seat." },
   { field: "rampartsRemaining", description: "Remaining rampart count owned by this seat." },
@@ -148,6 +158,7 @@ export const SEAT_MEASURE_FIELDS: ReadonlyArray<SeatMeasureField> = [
 const SEAT_FIELD_SET = new Set(SEAT_MEASURE_FIELDS.map((s) => s.field));
 const ATTACKER_SUPPLY_FIELDS = new Set(["energy", "bodyEnergy", "boostEnergy", "wavesSpawned", "creepsSpawned"]);
 const DEFENDER_CPU_FIELDS = new Set(["avgModel", "maxModel", "avgWall", "maxWall"]);
+const SAMPLE_SECTIONS = new Set(["firstTileLostTick", "tileHits", "energyOverTime"]);
 
 function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): void {
   if (!key) {
@@ -166,7 +177,7 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
   if (parts[0] === "seatStats") {
     if (parts.length < 3 || !parts[1] || !parts[2]) {
       throw new Error(
-        `Invalid measure '${key}'. Expected 'seatStats.<seat>.<field>' or 'seatStats.<seat>.structuresLostByType.<type>'.`,
+        `Invalid measure '${key}'. Expected 'seatStats.<seat>.<field>', 'seatStats.<seat>.structuresLostByType.<type>', or 'seatStats.<seat>.firstLostTickByType.<type>'.`,
       );
     }
     const seatId = parts[1];
@@ -177,7 +188,7 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
       );
     }
     const field = parts[2];
-    if (field === "structuresLostByType" && parts.length === 4 && parts[3]) return;
+    if ((field === "structuresLostByType" || field === "firstLostTickByType") && parts.length === 4 && parts[3]) return;
     if (parts.length === 3 && SEAT_FIELD_SET.has(field)) return;
     const nearestField = findNearestName(field, SEAT_FIELD_SET);
     throw new Error(
@@ -202,8 +213,17 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
     );
   }
 
-  if (parts[0] === "structuresLostByType" && parts.length === 2 && parts[1]) {
+  if ((parts[0] === "structuresLostByType" || parts[0] === "firstLostTickByType") && parts.length === 2 && parts[1]) {
     return;
+  }
+
+  if (parts[0] === "samples") {
+    if (parts.length === 2 && SAMPLE_SECTIONS.has(parts[1])) return;
+    if (parts.length >= 3 && SAMPLE_SECTIONS.has(parts[1]) && parts.slice(2).join(".")) return;
+    const nearest = findNearestName(parts[1] ?? "", SAMPLE_SECTIONS);
+    throw new Error(
+      `Unknown measure '${key}'.${nearest ? ` Did you mean 'samples.${nearest}'?` : " Expected samples.<firstTileLostTick|tileHits|energyOverTime>[.<key>]."}`,
+    );
   }
 
   const nearestRoot = findNearestName(parts[0], [
@@ -212,6 +232,8 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
     "attackerSupplyCost",
     "defenderCpu",
     "structuresLostByType",
+    "firstLostTickByType",
+    "samples",
   ]);
   throw new Error(
     `Unknown measure '${key}'.${nearestRoot ? ` Did you mean '${nearestRoot}'?` : ""} Run 'npm run sim -- measures' to list valid names.`,
@@ -233,6 +255,11 @@ function getDotMetric(root: any, path: string): any {
   let cur: any = root;
   for (let i = 0; i < parts.length; i++) {
     if (cur == null || typeof cur !== "object") return undefined;
+    // Support keys that themselves contain dots (e.g. "samples.tileHits.W2N2:25,25" or custom labels).
+    if (!(parts[i] in cur) && i < parts.length - 1) {
+      const rest = parts.slice(i).join(".");
+      if (rest in cur) return cur[rest];
+    }
     cur = cur[parts[i]];
   }
   return cur;
@@ -268,7 +295,12 @@ export function getMeasuresCatalog(): {
     })),
     nestedPatterns: [
       { pattern: "seatStats.<seat>.structuresLostByType.<type>", description: "Count of structures of <type> lost by <seat>." },
+      { pattern: "seatStats.<seat>.firstLostTickByType.<type>", description: "First tick a structure of <type> owned by <seat> was lost." },
       { pattern: "structuresLostByType.<type>", description: "Count of structures of <type> lost by the primary seat." },
+      { pattern: "firstLostTickByType.<type>", description: "First tick a structure of <type> owned by the primary seat was lost." },
+      { pattern: "samples.firstTileLostTick.<tileKey>", description: "First tick a watched tile lost its structure (label or room:x,y)." },
+      { pattern: "samples.tileHits.<tileKey>", description: "Array of {tick, hits} samples for a watched tile." },
+      { pattern: "samples.energyOverTime.<roomName>", description: "Array of {tick, storage, terminal, spawns, extensions, towers} energy samples." },
       { pattern: "attackerSupplyCost.<energy|bodyEnergy|boostEnergy|wavesSpawned|creepsSpawned>", description: "Wave/nuke attacker supply totals." },
       { pattern: "attackerSupplyCost.compounds.<resource>", description: "Compound amount used by scripted waves/nukes." },
       { pattern: "defenderCpu.<avgModel|maxModel|avgWall|maxWall>", description: "Primary defender seat CPU summary stats." },

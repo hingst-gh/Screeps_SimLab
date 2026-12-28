@@ -4,8 +4,9 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { classifyRoomType } from "../engine/coords.ts";
-import type { BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
+import type { BaseStampCreepInput, BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
 import type { BlueprintStructure, RoomBlueprint } from "./mapGenerator.ts";
 import type { TerrainFileData } from "./pool.ts";
 import type { DefenderSupplySpec } from "../scenarios/types.ts";
@@ -49,6 +50,9 @@ export interface ImportRoomOptions {
   outBasePath?: string;
   outRampartsPath?: string;
   outTerrainPath?: string;
+  outMemoryPath?: string;
+  withCreeps?: boolean;
+  withMemory?: boolean;
   offline?: boolean;
   fetchImpl?: typeof fetch;
 }
@@ -58,12 +62,14 @@ export interface ImportRoomResult {
   terrainFile: TerrainFileData;
   baseStamp: BaseStampFile;
   rampartOverlay?: RampartOverlayFile;
+  memory?: Record<string, any>;
   stockSummary: DefenderSupplySpec;
   cachePath: string;
   fromCache: boolean;
   outBasePath?: string;
   outRampartsPath?: string;
   outTerrainPath?: string;
+  outMemoryPath?: string;
 }
 
 const IMPORTABLE_STRUCTURES = new Set([
@@ -127,11 +133,112 @@ export function normalizeStore(o: any): Record<string, number> | undefined {
   return Object.keys(store).length > 0 ? store : undefined;
 }
 
+function sanitizeCreepNameForNeutralMap(rawName: string, roomNameMap?: Map<string, string>): string {
+  if (!roomNameMap || roomNameMap.size === 0) return rawName;
+  let out = rawName;
+  for (const [realRn, neutralRn] of roomNameMap.entries()) {
+    if (realRn && neutralRn && realRn !== neutralRn && out.includes(realRn)) {
+      out = out.split(realRn).join(neutralRn);
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts live (non-spawning) creeps from Screeps API room objects into BaseStampCreepInput entries,
+ * rewriting any real room names inside creep names using `roomNameMap` so neutral exports stay clean.
+ */
+export function extractBaseStampCreeps(
+  objects: any[],
+  opts?: { ownerUserId?: string; gameTime?: number; roomNameMap?: Map<string, string> },
+): BaseStampCreepInput[] {
+  const out: BaseStampCreepInput[] = [];
+  const usedNames = new Set<string>();
+  for (const o of objects ?? []) {
+    if (!o || o.type !== "creep" || o.spawning) continue;
+    if (opts?.ownerUserId && o.user && o.user !== opts.ownerUserId) continue;
+    if (opts?.ownerUserId && !o.user) continue;
+    if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+
+    let bodyParts: string[] = [];
+    const boosts: Record<string, string> = {};
+    if (Array.isArray(o.body)) {
+      for (const bp of o.body) {
+        if (typeof bp === "string") {
+          bodyParts.push(bp);
+        } else if (bp && typeof bp.type === "string") {
+          bodyParts.push(bp.type);
+          if (typeof bp.boost === "string" && bp.boost) {
+            boosts[bp.type] = bp.boost;
+          }
+        }
+      }
+    }
+    if (bodyParts.length === 0 || bodyParts.length > 50) continue;
+
+    let baseName = typeof o.name === "string" && o.name.trim() ? o.name.trim() : `creep_${out.length + 1}`;
+    baseName = sanitizeCreepNameForNeutralMap(baseName, opts?.roomNameMap);
+    let finalName = baseName;
+    let suffix = 2;
+    while (usedNames.has(finalName)) {
+      finalName = `${baseName}_${suffix++}`;
+    }
+    usedNames.add(finalName);
+
+    let ttl: number | undefined;
+    if (typeof o.ticksToLive === "number" && Number.isFinite(o.ticksToLive) && o.ticksToLive >= 1) {
+      ttl = Math.floor(o.ticksToLive);
+    } else if (
+      typeof o.ageTime === "number" &&
+      typeof opts?.gameTime === "number" &&
+      Number.isFinite(o.ageTime - opts.gameTime)
+    ) {
+      ttl = Math.max(1, Math.floor(o.ageTime - opts.gameTime));
+    }
+
+    const store = normalizeStore(o);
+    out.push({
+      name: finalName,
+      x: o.x,
+      y: o.y,
+      body: bodyParts,
+      ...(ttl !== undefined ? { ticksToLive: ttl } : {}),
+      ...(store ? { store } : {}),
+      ...(Object.keys(boosts).length > 0 ? { boosts } : {}),
+      ...(o.memory && typeof o.memory === "object" && !Array.isArray(o.memory) ? { memory: JSON.parse(JSON.stringify(o.memory)) } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Decodes Screeps `/api/user/memory` response `data` field (`"gz:<base64>"`, raw JSON string, or object).
+ */
+export function decodeScreepsMemoryPayload(data: unknown): Record<string, any> {
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    return data as Record<string, any>;
+  }
+  if (typeof data !== "string") {
+    throw new Error("Invalid Screeps memory payload: expected string or JSON object");
+  }
+  const trimmed = data.trim();
+  if (!trimmed) return {};
+  const jsonText = trimmed.startsWith("gz:")
+    ? gunzipSync(Buffer.from(trimmed.slice(3), "base64")).toString("utf8")
+    : trimmed;
+  const parsed = JSON.parse(jsonText);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Decoded Screeps memory payload is not a JSON object");
+  }
+  return parsed as Record<string, any>;
+}
+
 function buildOutputs(
   raw: RawCachedRoom,
   opts: ImportRoomOptions,
   cachePath: string,
   fromCache: boolean,
+  importedMemory?: Record<string, any>,
 ): ImportRoomResult {
   const mapId = opts.neutralId?.trim() || raw.roomName;
   const sources: RoomBlueprint["sources"] = [];
@@ -271,6 +378,15 @@ function buildOutputs(
     room: mapId,
     rcl,
     structures: baseStructures,
+    ...(opts.withCreeps
+      ? {
+          creeps: extractBaseStampCreeps(raw.objects ?? [], {
+            ownerUserId: controllerOwnerId,
+            roomNameMap: opts.neutralId ? new Map([[raw.roomName, mapId]]) : undefined,
+          }),
+        }
+      : {}),
+    ...(importedMemory !== undefined ? { memory: importedMemory } : {}),
     ...(safeModes !== undefined ? { safeModes } : {}),
     ...(controllerProgress !== undefined ? { controllerProgress } : {}),
     meta,
@@ -302,6 +418,17 @@ function buildOutputs(
         ? resolve(opts.outRampartsPath)
         : join(resolve(opts.outDir!), `${mapId}-ramparts.json`)
       : undefined;
+  const outMemoryPath =
+    importedMemory !== undefined && (opts.outMemoryPath || opts.outDir)
+      ? opts.outMemoryPath
+        ? resolve(opts.outMemoryPath)
+        : join(resolve(opts.outDir!), `${mapId}-memory.json`)
+      : undefined;
+
+  if (importedMemory !== undefined) {
+    if (outMemoryPath) assertIgnoredCachePath(outMemoryPath, "imported memory");
+    if (outBasePath) assertIgnoredCachePath(outBasePath, "base stamp containing imported memory");
+  }
 
   const writeJson = (target: string, data: unknown) => {
     const dir = dirname(target);
@@ -312,18 +439,21 @@ function buildOutputs(
   if (outBasePath) writeJson(outBasePath, baseStamp);
   if (outTerrainPath) writeJson(outTerrainPath, terrainFile);
   if (outRampartsPath && rampartOverlay) writeJson(outRampartsPath, rampartOverlay);
+  if (outMemoryPath && importedMemory !== undefined) writeJson(outMemoryPath, importedMemory);
 
   return {
     blueprint,
     terrainFile,
     baseStamp,
     ...(rampartOverlay ? { rampartOverlay } : {}),
+    ...(importedMemory !== undefined ? { memory: importedMemory } : {}),
     stockSummary,
     cachePath,
     fromCache,
     ...(outBasePath ? { outBasePath } : {}),
     ...(outRampartsPath ? { outRampartsPath } : {}),
     ...(outTerrainPath ? { outTerrainPath } : {}),
+    ...(outMemoryPath ? { outMemoryPath } : {}),
   };
 }
 
@@ -332,7 +462,15 @@ export async function importRoomFromScreeps(opts: ImportRoomOptions): Promise<Im
   const serverUrl = (opts.serverUrl ?? "https://screeps.com").replace(/\/+$/, "");
   const cacheDir = opts.cacheDir ? resolve(opts.cacheDir) : resolve("sim/maps/cache");
   const cachePath = resolve(cacheDir, `${shard}_${opts.roomName}.json`);
+  const memoryCachePath = resolve(cacheDir, `${shard}_memory.json`);
   const fetchFn = opts.fetchImpl ?? fetch;
+
+  if (opts.withMemory) {
+    assertIgnoredCachePath(cacheDir, "API memory cache");
+    if (opts.outMemoryPath) assertIgnoredCachePath(opts.outMemoryPath, "imported memory");
+    if (opts.outDir) assertIgnoredCachePath(opts.outDir, "imported room output containing memory");
+    if (opts.outBasePath) assertIgnoredCachePath(opts.outBasePath, "base stamp containing memory");
+  }
 
   if (!existsSync(cacheDir)) mkdirSync(cacheDir, { recursive: true });
 
@@ -372,17 +510,47 @@ export async function importRoomFromScreeps(opts: ImportRoomOptions): Promise<Im
     return null;
   };
 
+  const loadMemoryCache = (): Record<string, any> | undefined => {
+    if (!existsSync(memoryCachePath)) return undefined;
+    const parsed = JSON.parse(readFileSync(memoryCachePath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+  };
+
+  // Strictly read API token from process.env.SCREEPS_TOKEN; never log, return, or persist it.
+  const token = process.env.SCREEPS_TOKEN?.trim();
+  const headers: Record<string, string> = token ? { "X-Token": token } : {};
+
+  const fetchOrLoadMemory = async (): Promise<Record<string, any> | undefined> => {
+    if (!opts.withMemory) return undefined;
+    if (opts.offline) {
+      const mem = loadMemoryCache();
+      if (!mem) {
+        throw new Error(`Offline mode: no cached account memory found at ${memoryCachePath}`);
+      }
+      return mem;
+    }
+    const memUrl = `${serverUrl}/api/user/memory?shard=${encodeURIComponent(shard)}`;
+    const memRes = await fetchFn(memUrl, { headers });
+    if (!memRes.ok) {
+      const cachedMem = loadMemoryCache();
+      if (cachedMem) return cachedMem;
+      throw new Error(`HTTP ${memRes.status} fetching /api/user/memory`);
+    }
+    const memJson = await memRes.json();
+    const decoded = decodeScreepsMemoryPayload(memJson?.data ?? memJson);
+    writeFileSync(memoryCachePath, JSON.stringify(decoded, null, 2), "utf8");
+    return decoded;
+  };
+
   if (opts.offline) {
     const cached = loadCache();
     if (!cached) {
       throw new Error(`Offline mode: no cached room payload found at ${cachePath}`);
     }
-    return buildOutputs(cached, opts, cachePath, true);
+    const mem = opts.withMemory ? await fetchOrLoadMemory() : undefined;
+    return buildOutputs(cached, opts, cachePath, true, mem);
   }
 
-  // Strictly read API token from process.env.SCREEPS_TOKEN; never log, return, or persist it.
-  const token = process.env.SCREEPS_TOKEN?.trim();
-  const headers: Record<string, string> = token ? { "X-Token": token } : {};
   const terrainUrl = `${serverUrl}/api/game/room-terrain?room=${encodeURIComponent(opts.roomName)}&encoded=1&shard=${encodeURIComponent(shard)}`;
 
   try {
@@ -408,6 +576,7 @@ export async function importRoomFromScreeps(opts: ImportRoomOptions): Promise<Im
       // Terrain alone is still usable if room-objects endpoint fails or requires auth.
     }
 
+    const importedMemory = await fetchOrLoadMemory();
     const raw: RawCachedRoom = {
       roomName: opts.roomName,
       shard,
@@ -415,11 +584,12 @@ export async function importRoomFromScreeps(opts: ImportRoomOptions): Promise<Im
       objects,
     };
     writeFileSync(cachePath, JSON.stringify(raw, null, 2), "utf8");
-    return buildOutputs(raw, opts, cachePath, false);
+    return buildOutputs(raw, opts, cachePath, false, importedMemory);
   } catch (err: any) {
     const cached = loadCache();
     if (cached) {
-      return buildOutputs(cached, opts, cachePath, true);
+      const mem = opts.withMemory ? loadMemoryCache() : undefined;
+      return buildOutputs(cached, opts, cachePath, true, mem);
     }
     throw new Error(
       `Failed to import ${opts.roomName} (${shard}) from ${serverUrl}: ${err?.message ?? err}. No local cache at ${cachePath}.`,

@@ -103,6 +103,7 @@ export interface RunInsert {
   console_results_json?: string;
   bot_console_by_seat_json?: string;
   seat_stats_json?: string;
+  scenario_json?: string | null;
 }
 
 const ALLOWED_SORT_COLS = new Set([
@@ -260,6 +261,7 @@ export class SimDatabase {
         console_results_json TEXT NOT NULL DEFAULT '[]',
         bot_console_by_seat_json TEXT NOT NULL DEFAULT '{}',
         seat_stats_json TEXT NOT NULL DEFAULT '{}',
+        scenario_json TEXT,
         FOREIGN KEY (experiment_id) REFERENCES experiments(id)
       );
 
@@ -359,6 +361,7 @@ export class SimDatabase {
       ["console_results_json", "TEXT NOT NULL DEFAULT '[]'"],
       ["bot_console_by_seat_json", "TEXT NOT NULL DEFAULT '{}'"],
       ["seat_stats_json", "TEXT NOT NULL DEFAULT '{}'"],
+      ["scenario_json", "TEXT"],
     ];
     for (const [col, spec] of additions) {
       if (!existingCols.has(col)) {
@@ -422,7 +425,7 @@ export class SimDatabase {
         lowest_line_rampart_hits, lowest_built_rampart_hits, entry_rank, entry_x, entry_y, entry_reason,
         secondary_entry_rank, secondary_entry_x, secondary_entry_y, secondary_entry_reason,
         first_core_lost_type, spawn_lost_tick, all_spawns_lost_tick, storage_lost_tick, terminal_lost_tick, last_tower_lost_tick,
-        console_results_json, bot_console_by_seat_json, seat_stats_json
+        console_results_json, bot_console_by_seat_json, seat_stats_json, scenario_json
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
@@ -442,7 +445,7 @@ export class SimDatabase {
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?
+        ?, ?, ?, ?
       )
     `);
     const res = stmt.run(
@@ -468,6 +471,7 @@ export class SimDatabase {
       run.first_core_lost_type ?? null, run.spawn_lost_tick ?? null, run.all_spawns_lost_tick ?? null,
       run.storage_lost_tick ?? null, run.terminal_lost_tick ?? null, run.last_tower_lost_tick ?? null,
       run.console_results_json ?? "[]", run.bot_console_by_seat_json ?? "{}", run.seat_stats_json ?? "{}",
+      run.scenario_json ?? null,
     );
     return Number(res.lastInsertRowid);
   }
@@ -671,14 +675,15 @@ export class SimDatabase {
   }
 }
 
-export function mergeDatabases(
-  aPath: string,
-  bPath: string,
+export function mergeMultipleDatabases(
+  inPaths: string[],
   outPath: string,
 ): { outPath: string; experimentsCopied: number; runsCopied: number; duplicatesSkipped: number } {
+  if (inPaths.length === 0) {
+    throw new Error("mergeMultipleDatabases requires at least one input database path");
+  }
   const dst = new SimDatabase(outPath);
-  const srcA = new SimDatabase(aPath);
-  const srcB = new SimDatabase(bPath);
+  const srcs = inPaths.map((p) => new SimDatabase(p));
   const seenKeys = dst.getCompletedMatchKeys();
   let experimentsCopied = 0;
   let runsCopied = 0;
@@ -720,6 +725,7 @@ export function mergeDatabases(
       const newRunId = dst.insertRun({
         ...r,
         experiment_id: newExpId,
+        scenario_json: r.scenario_json ?? null,
       });
       if (r.match_key) seenKeys.add(r.match_key);
       runsCopied++;
@@ -766,12 +772,18 @@ export function mergeDatabases(
   };
 
   try {
-    copyFrom(srcA);
-    copyFrom(srcB);
+    for (const src of srcs) copyFrom(src);
     return { outPath, experimentsCopied, runsCopied, duplicatesSkipped };
   } finally {
-    srcA.close();
-    srcB.close();
+    for (const src of srcs) src.close();
     dst.close();
   }
+}
+
+export function mergeDatabases(
+  aPath: string,
+  bPath: string,
+  outPath: string,
+): { outPath: string; experimentsCopied: number; runsCopied: number; duplicatesSkipped: number } {
+  return mergeMultipleDatabases([aPath, bPath], outPath);
 }

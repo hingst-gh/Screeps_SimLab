@@ -98,6 +98,7 @@ const SCENARIO_TOP_KEYS = new Set([
   "endConditions",
   "stopOnCoreLost",
   "measures",
+  "sample",
   "mirrorX",
   "safeModes",
   "consoleMaxLines",
@@ -113,6 +114,7 @@ const SCENARIO_TOP_KEYS = new Set([
   "offline",
   "disableEarlyStop",
   "unsafeOpponents",
+  "warmupTicks",
   "matchKey",
   "mapIdLabel",
   "shapeTags",
@@ -136,10 +138,12 @@ const FACTION_KEYS = new Set([
   "behavior",
   "weights",
   "initialMemory",
+  "initialMemoryFile",
   "cpuLimit",
   "cpuBucket",
   "globalResetAtTicks",
   "roomName",
+  "rooms",
   "rcl",
   "basePath",
   "rampartsPath",
@@ -152,6 +156,19 @@ const FACTION_KEYS = new Set([
   "recordMemoryPath",
   "isOpponent",
 ]);
+
+const FACTION_ROOM_KEYS = new Set([
+  "roomName",
+  "rcl",
+  "basePath",
+  "rampartsPath",
+  "supply",
+  "stock",
+  "safeModes",
+]);
+
+const SAMPLE_KEYS = new Set(["every", "tiles", "rooms"]);
+const SAMPLE_TILE_KEYS = new Set(["room", "x", "y", "label", "structureType"]);
 
 const CREEP_KEYS = new Set([
   "name",
@@ -335,8 +352,9 @@ const MATRIX_TOP_KEYS = new Set([
   "engineMode",
   "shadowEvery",
 ]);
-const MATRIX_AXIS_KEYS = new Set(["name", "path", "values"]);
-const MATRIX_AXIS_VALUE_KEYS = new Set(["label", "value", "patch"]);
+const MATRIX_AXIS_KINDS = new Set(["base", "overlay", "ramparts", "state", "fromState", "bot", "scenario"]);
+const MATRIX_AXIS_KEYS = new Set(["name", "path", "kind", "seat", "roomName", "values"]);
+const MATRIX_AXIS_VALUE_KEYS = new Set(["label", "value", "patch", "file"]);
 
 function validateSupply(supply: unknown, path: string): void {
   if (!isPlainObject(supply)) {
@@ -458,6 +476,22 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
       if (!isPlainObject(f)) throw new Error(`Expected object at '${fp}'`);
       assertKnownKeys(f, FACTION_KEYS, fp);
       if (f.supply !== undefined) validateSupply(f.supply, `${fp}.supply`);
+      if (f.rooms !== undefined) {
+        if (!Array.isArray(f.rooms)) throw new Error(`Expected array at '${fp}.rooms'`);
+        for (let j = 0; j < f.rooms.length; j++) {
+          const rm = f.rooms[j];
+          const rp = `${fp}.rooms[${j}]`;
+          if (!isPlainObject(rm)) throw new Error(`Expected object at '${rp}'`);
+          assertKnownKeys(rm, FACTION_ROOM_KEYS, rp);
+          if (typeof rm.roomName !== "string" || !rm.roomName.trim()) {
+            throw new Error(`Invalid '${rp}.roomName': expected non-empty room name string`);
+          }
+          if (rm.supply !== undefined) validateSupply(rm.supply, `${rp}.supply`);
+        }
+      }
+      if (f.initialMemoryFile !== undefined && (typeof f.initialMemoryFile !== "string" || !f.initialMemoryFile.trim())) {
+        throw new Error(`Invalid '${fp}.initialMemoryFile': expected non-empty path string`);
+      }
     }
   }
 
@@ -635,6 +669,35 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
       throw new Error(`Invalid '${p("recordEvery")}': '${String(raw.recordEvery)}' (expected integer >= 1)`);
     }
   }
+
+  if (raw.warmupTicks !== undefined) {
+    if (!Number.isInteger(raw.warmupTicks) || raw.warmupTicks < 0) {
+      throw new Error(`Invalid '${p("warmupTicks")}': '${String(raw.warmupTicks)}' (expected integer >= 0)`);
+    }
+  }
+
+  if (raw.sample !== undefined) {
+    if (!isPlainObject(raw.sample)) throw new Error(`Expected object at '${p("sample")}'`);
+    assertKnownKeys(raw.sample, SAMPLE_KEYS, p("sample"));
+    if (raw.sample.every !== undefined && (!Number.isInteger(raw.sample.every) || raw.sample.every < 1)) {
+      throw new Error(`Invalid '${p("sample.every")}': '${String(raw.sample.every)}' (expected integer >= 1)`);
+    }
+    if (raw.sample.rooms !== undefined && (!Array.isArray(raw.sample.rooms) || !raw.sample.rooms.every((r: any) => typeof r === "string" && r.trim()))) {
+      throw new Error(`Invalid '${p("sample.rooms")}': expected array of non-empty room name strings`);
+    }
+    if (raw.sample.tiles !== undefined) {
+      if (!Array.isArray(raw.sample.tiles)) throw new Error(`Expected array at '${p("sample.tiles")}'`);
+      for (let i = 0; i < raw.sample.tiles.length; i++) {
+        const tile = raw.sample.tiles[i];
+        const tp = `${p("sample.tiles")}[${i}]`;
+        if (!isPlainObject(tile)) throw new Error(`Expected object at '${tp}'`);
+        assertKnownKeys(tile, SAMPLE_TILE_KEYS, tp);
+        if (!Number.isInteger(tile.x) || tile.x < 0 || tile.x > 49 || !Number.isInteger(tile.y) || tile.y < 0 || tile.y > 49) {
+          throw new Error(`Invalid '${tp}' coordinates (${String(tile.x)}, ${String(tile.y)}): expected integers in 0..49`);
+        }
+      }
+    }
+  }
 }
 
 export function validateMatrixConfig(raw: unknown, rootPath = "matrix"): void {
@@ -655,6 +718,14 @@ export function validateMatrixConfig(raw: unknown, rootPath = "matrix"): void {
       const ap = `${p("axes")}[${i}]`;
       if (!isPlainObject(axis)) throw new Error(`Expected object at '${ap}'`);
       assertKnownKeys(axis, MATRIX_AXIS_KEYS, ap);
+      if (axis.kind !== undefined) {
+        if (typeof axis.kind !== "string" || !MATRIX_AXIS_KINDS.has(axis.kind)) {
+          const nearest = typeof axis.kind === "string" ? findNearestName(axis.kind, MATRIX_AXIS_KINDS) : null;
+          throw new Error(
+            `Unknown field value '${ap}.kind': '${String(axis.kind)}'.${nearest ? ` Did you mean '${nearest}'?` : ` Expected one of: ${Array.from(MATRIX_AXIS_KINDS).join(", ")}`}`,
+          );
+        }
+      }
       if (Array.isArray(axis.values)) {
         for (let j = 0; j < axis.values.length; j++) {
           const val = axis.values[j];
