@@ -2,7 +2,7 @@
 // sustained reinforcements, safeMode control, weak-point targeting, calibration rows,
 // identical-overlay diagnostics, holdout split, mirroring/seat swap, resume, merge, and summary tables.
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import { SimDatabase, mergeDatabases } from "../db/database.ts";
@@ -58,6 +58,9 @@ export interface SiegeMatrixOptions {
   size?: number;
   waves?: WavesSpec | string | number;
   safeModes?: number;
+  entryRank?: 1 | 2 | 3 | "all";
+  stopOnCoreLost?: boolean;
+  emitScenariosDir?: string;
   noCalibrationRow?: boolean;
   poolPath?: string;
   mapPoolPath?: string;
@@ -107,6 +110,12 @@ export interface MatrixRow {
   firstRampartLostTick: number | null;
   firstLineRampartLostTick: number | null;
   coreLostTick: number | null;
+  firstCoreLostType?: string | null;
+  spawnLostTick?: number | null;
+  allSpawnsLostTick?: number | null;
+  storageLostTick?: number | null;
+  terminalLostTick?: number | null;
+  lastTowerLostTick?: number | null;
   lowestRampartHits: number | null;
   lowestLineRampartHits: number | null;
   lowestBuiltRampartHits: number | null;
@@ -121,9 +130,14 @@ export interface MatrixRow {
   attackerEnergyCost: number;
   defenderCpuAvg: number;
   defenderCpuMax: number;
+  entryRank?: number | null;
   entryX: number | null;
   entryY: number | null;
   entryReason: string | null;
+  secondaryEntryRank?: number | null;
+  secondaryEntryX?: number | null;
+  secondaryEntryY?: number | null;
+  secondaryEntryReason?: string | null;
   netEfficiencyScore: number;
   ticksRun: number;
   botErrorsCount: number;
@@ -137,6 +151,7 @@ export interface VariantAttackCell {
   held: number;
   breachedSurvived: number;
   medianBreachTick: number | null;
+  medianCoreLostTick?: number | null;
   medianWaves: number;
   medianSafeModeTicks: number;
   medianTowerEnergy: number;
@@ -149,6 +164,19 @@ export interface VariantAttackCell {
   entrySummary: string;
   medianScore: number;
   calibrationWarning?: boolean;
+}
+
+export interface RankBreakdownRow {
+  variant: string;
+  attack: string;
+  entryRank: number;
+  entrySummary: string;
+  runs: number;
+  held: number;
+  medianBreachTick: number | null;
+  medianCoreLostTick: number | null;
+  medianStructuresLost: number;
+  medianScore: number;
 }
 
 export interface ShapeTagRow {
@@ -185,6 +213,7 @@ export interface SiegeMatrixSummary {
   invalidSpawnInsideCount: number;
   invalidSpawnInsideRows: MatrixRow[];
   recordedReplays: string[];
+  emittedScenarios?: string[];
   estimate: {
     matches: number;
     totalTicks: number;
@@ -193,6 +222,7 @@ export interface SiegeMatrixSummary {
   };
   calibration: CalibrationRowResult[];
   cells: VariantAttackCell[];
+  rankRows?: RankBreakdownRow[];
   shapeTags: ShapeTagRow[];
   holdoutSplit: {
     tuning: { runs: number; held: number; breachedSurvived: number; medianScore: number };
@@ -261,16 +291,18 @@ function matchesRecordPattern(
   variant: string,
   attack: string,
   seed: number,
+  entryRank?: number | null,
 ): boolean {
   const parts = pattern.split(":");
-  if (parts.length !== 3) {
-    throw new Error(`Invalid --record-match pattern '${pattern}' (expected <variant>:<attack>:<seed>)`);
+  if (parts.length !== 3 && parts.length !== 4) {
+    throw new Error(`Invalid --record-match pattern '${pattern}' (expected <variant>:<attack>:<seed>[:<rank>])`);
   }
-  const [pVar, pAtk, pSeed] = parts.map((s) => s.trim());
+  const [pVar, pAtk, pSeed, pRank] = parts.map((s) => s.trim());
   const okVar = pVar === "*" || pVar === variant;
   const okAtk = pAtk === "*" || pAtk === attack;
   const okSeed = pSeed === "*" || pSeed === String(seed);
-  return okVar && okAtk && okSeed;
+  const okRank = pRank === undefined || pRank === "*" || pRank === String(entryRank ?? 1);
+  return okVar && okAtk && okSeed && okRank;
 }
 
 function sanitizeFileSegment(raw: string): string {
@@ -305,6 +337,12 @@ function rowFromDb(r: any): MatrixRow {
     firstRampartLostTick: r.first_rampart_lost_tick ?? null,
     firstLineRampartLostTick: r.first_line_rampart_lost_tick ?? r.first_rampart_lost_tick ?? null,
     coreLostTick: r.core_lost_tick ?? null,
+    firstCoreLostType: r.first_core_lost_type ?? null,
+    spawnLostTick: r.spawn_lost_tick ?? null,
+    allSpawnsLostTick: r.all_spawns_lost_tick ?? null,
+    storageLostTick: r.storage_lost_tick ?? null,
+    terminalLostTick: r.terminal_lost_tick ?? null,
+    lastTowerLostTick: r.last_tower_lost_tick ?? null,
     lowestRampartHits: r.lowest_rampart_hits ?? null,
     lowestLineRampartHits: r.lowest_line_rampart_hits ?? null,
     lowestBuiltRampartHits: r.lowest_built_rampart_hits ?? null,
@@ -319,9 +357,14 @@ function rowFromDb(r: any): MatrixRow {
     attackerEnergyCost: Number(attCost.energy ?? 0),
     defenderCpuAvg: Number(r.defender_cpu_avg ?? 0),
     defenderCpuMax: Number(r.defender_cpu_max ?? 0),
+    entryRank: r.entry_rank ?? null,
     entryX: r.entry_x ?? null,
     entryY: r.entry_y ?? null,
     entryReason: r.entry_reason ?? null,
+    secondaryEntryRank: r.secondary_entry_rank ?? null,
+    secondaryEntryX: r.secondary_entry_x ?? null,
+    secondaryEntryY: r.secondary_entry_y ?? null,
+    secondaryEntryReason: r.secondary_entry_reason ?? null,
     netEfficiencyScore: Number(r.net_efficiency_score ?? 0),
     ticksRun: Number(r.ticks_run ?? 0),
     botErrorsCount: errCount,
@@ -342,6 +385,7 @@ export function formatMatrixTable(
     singleMapId?: string | null;
     singleMapTags?: string[];
     recordedReplays?: string[];
+    rankRows?: RankBreakdownRow[];
   },
 ): string {
   const failedCal = new Set<string>();
@@ -369,14 +413,25 @@ export function formatMatrixTable(
 
   lines.push("Variant x Attack (median over seeds):");
   lines.push(
-    `  ${"Variant".padEnd(16)} ${"Attack".padEnd(17)} ${"Held".padEnd(13)} ${"BrchSurv".padEnd(9)} ${"Breach".padEnd(7)} ${"Waves".padEnd(6)} ${"SMTicks".padEnd(8)} ${"TowerE".padEnd(8)} ${"RepE".padEnd(8)} ${"LineLow".padEnd(10)} ${"BotLow".padEnd(10)} ${"Lost".padEnd(5)} ${"AtkCost".padEnd(9)} ${"Entry".padEnd(9)} Score`,
+    `  ${"Variant".padEnd(16)} ${"Attack".padEnd(17)} ${"Held".padEnd(13)} ${"BrchSurv".padEnd(9)} ${"Breach".padEnd(7)} ${"CoreLost".padEnd(8)} ${"Waves".padEnd(6)} ${"SMTicks".padEnd(8)} ${"TowerE".padEnd(8)} ${"RepE".padEnd(8)} ${"LineLow".padEnd(10)} ${"BotLow".padEnd(10)} ${"Lost".padEnd(5)} ${"AtkCost".padEnd(9)} ${"Entry".padEnd(9)} Score`,
   );
   for (const c of cells) {
     const heldCol = failedCal.has(c.attack) || c.calibrationWarning ? "WARN:cal_fail" : `${c.held}/${c.runs}`;
     const brchSurvCol = `${c.breachedSurvived}/${c.runs}`;
     lines.push(
-      `  ${c.variant.slice(0, 16).padEnd(16)} ${c.attack.slice(0, 17).padEnd(17)} ${heldCol.padEnd(13)} ${brchSurvCol.padEnd(9)} ${String(c.medianBreachTick ?? "-").padEnd(7)} ${String(c.medianWaves).padEnd(6)} ${String(c.medianSafeModeTicks).padEnd(8)} ${String(c.medianTowerEnergy).padEnd(8)} ${String(c.medianRepairEnergy).padEnd(8)} ${String(c.medianLowestLineRampartHits ?? "-").padEnd(10)} ${String(c.medianLowestBuiltRampartHits ?? "-").padEnd(10)} ${String(c.medianStructuresLost).padEnd(5)} ${String(c.medianAttackerCost).padEnd(9)} ${c.entrySummary.slice(0, 9).padEnd(9)} ${c.medianScore}`,
+      `  ${c.variant.slice(0, 16).padEnd(16)} ${c.attack.slice(0, 17).padEnd(17)} ${heldCol.padEnd(13)} ${brchSurvCol.padEnd(9)} ${String(c.medianBreachTick ?? "-").padEnd(7)} ${String(c.medianCoreLostTick ?? "-").padEnd(8)} ${String(c.medianWaves).padEnd(6)} ${String(c.medianSafeModeTicks).padEnd(8)} ${String(c.medianTowerEnergy).padEnd(8)} ${String(c.medianRepairEnergy).padEnd(8)} ${String(c.medianLowestLineRampartHits ?? "-").padEnd(10)} ${String(c.medianLowestBuiltRampartHits ?? "-").padEnd(10)} ${String(c.medianStructuresLost).padEnd(5)} ${String(c.medianAttackerCost).padEnd(9)} ${c.entrySummary.slice(0, 9).padEnd(9)} ${c.medianScore}`,
     );
+  }
+  if (meta?.rankRows && meta.rankRows.length > 0) {
+    lines.push("\nPer Entry Rank:");
+    lines.push(
+      `  ${"Variant".padEnd(16)} ${"Attack".padEnd(17)} ${"Rank".padEnd(5)} ${"Entry".padEnd(9)} ${"Held".padEnd(7)} ${"Breach".padEnd(7)} ${"CoreLost".padEnd(8)} ${"Lost".padEnd(5)} Score`,
+    );
+    for (const rr of meta.rankRows) {
+      lines.push(
+        `  ${rr.variant.slice(0, 16).padEnd(16)} ${rr.attack.slice(0, 17).padEnd(17)} ${String(rr.entryRank).padEnd(5)} ${rr.entrySummary.slice(0, 9).padEnd(9)} ${`${rr.held}/${rr.runs}`.padEnd(7)} ${String(rr.medianBreachTick ?? "-").padEnd(7)} ${String(rr.medianCoreLostTick ?? "-").padEnd(8)} ${String(rr.medianStructuresLost).padEnd(5)} ${rr.medianScore}`,
+      );
+    }
   }
   if (shapeRows.length > 0) {
     const mapNote = meta?.singleMapId
@@ -619,6 +674,18 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
   const allPlannedKeys: string[] = [];
   const overlayRoomBps = new Map<string, RoomBlueprint>();
 
+  const entryRankOpt = opts.entryRank ?? "all";
+  const stopOnCoreLost = Boolean(opts.stopOnCoreLost);
+  const hashStartOff = (seed: number, planName: string): number => {
+    const s = `${seed}:${planName}:start`;
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return 30 + ((h >>> 0) % 211);
+  };
+
   for (const variant of variants) {
     for (const attack of selectedAttacks) {
       for (const mapEntry of selectedMaps) {
@@ -628,22 +695,6 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
           const variantsSwap = opts.swapSeats && attack.kind !== "attack-plan" ? [false, true] : [false];
           for (const mirrored of variantsMirror) {
             for (const swapped of variantsSwap) {
-              const keyParts = [
-                variant.label,
-                attack.name,
-                mapEntry.id,
-                `s${seed}`,
-                `t${ticks}`,
-                `bt${boostTier}`,
-                `sz${size}`,
-                `w${wavesTag}`,
-                `sm${safeModes ?? "def"}`,
-              ];
-              if (mirrored) keyParts.push("mirror");
-              if (swapped) keyParts.push("swap");
-              const matchKey = keyParts.join("|");
-              allPlannedKeys.push(matchKey);
-
               let rooms: RoomBlueprint[];
               let centerRoom: string;
               if (baseStamp && baseStamp.room === mapEntry.id) {
@@ -680,94 +731,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                     ...(safeModes !== undefined ? { safeModes } : {}),
                   };
 
-              let attackerFaction: FactionControllerSpec;
-              let events: ScenarioSpec["events"] = [];
-              let reinforcements: ScenarioSpec["reinforcements"] = undefined;
-              let entryX: number | undefined;
-              let entryY: number | undefined;
-              let entryReason: string | undefined;
-
-              if (attack.kind === "attack-plan") {
-                const planName = attack.target as AttackPlanName;
-                const weakPoints = analyzeWeakPoints(rooms[0], {
-                  defenderId,
-                  planName,
-                  maxCandidates: 3,
-                  seed,
-                });
-                const wp = weakPoints[0];
-                const altWp = weakPoints.find((cand) => cand.side !== wp.side) ?? weakPoints[1] ?? wp;
-                const nukePos = planName === "nuke-squad" ? pickNukeTarget(rooms[0], defenderId) : undefined;
-                const startTick = 1 + (seedIdx === 0 ? 0 : (seed * 17) % 13);
-                const positions =
-                  planName === "ranged-quad"
-                    ? (wp.quadSpawnPositions.length >= 4 * size
-                        ? wp.quadSpawnPositions.slice(0, 4 * size)
-                        : wp.spawnPositions)
-                    : wp.spawnPositions;
-                const basePlanOpts = {
-                  planName,
-                  targetRoom: centerRoom,
-                  ownerId: swapped ? "blue" : "red",
-                  boostTier,
-                  size,
-                  startTick,
-                  entrySide: wp.side,
-                  secondaryEntrySide: altWp.side,
-                  positions,
-                  ...(planName === "dual-squad" ? { secondaryPositions: altWp.spawnPositions } : {}),
-                  ...(nukePos ? { nukePos: { x: nukePos.x, y: nukePos.y } } : {}),
-                  targetPos: { x: wp.x, y: wp.y },
-                  standPos: { x: wp.standX, y: wp.standY },
-                  ...(planName === "dual-squad"
-                    ? {
-                        secondaryTargetPos: { x: altWp.x, y: altWp.y },
-                        secondaryStandPos: { x: altWp.standX, y: altWp.standY },
-                      }
-                    : {}),
-                  entryReason: wp.reason,
-                  respectSafeMode: true,
-                  rankedTargets: weakPoints,
-                  stageInNeighbor: rooms.length > 1,
-                  escortBreacher: planName === "controller-attack" && !wp.reason.startsWith("exposed_controller"),
-                };
-                const effectiveWavesMode: WavesSpec =
-                  wavesSpec ?? {
-                    kind: "budget",
-                    energy: buildAttackPlan(basePlanOpts).defaultBudgetEnergy,
-                  };
-                const plan = buildAttackPlan({
-                  ...basePlanOpts,
-                  wavesMode: effectiveWavesMode,
-                });
-                attackerFaction = {
-                  id: swapped ? "blue" : "red",
-                  username: attack.name,
-                  kind: "cjs",
-                  botPath: plan.bundlePath,
-                  initialMemory: plan.initialMemory,
-                };
-                events = plan.events;
-                reinforcements = plan.reinforcement ? [plan.reinforcement] : undefined;
-                entryX = wp.x;
-                entryY = wp.y;
-                entryReason = wp.reason;
-              } else {
-                const isOpp = attack.kind === "opponent" || attack.target.startsWith("opponent:");
-                const oppBundle = isOpp ? cachedOpponentBundles.get(attack.name)! : resolve(attack.target);
-                attackerFaction = {
-                  id: swapped ? "blue" : "red",
-                  username: attack.name,
-                  kind: "cjs",
-                  botPath: oppBundle,
-                  isOpponent: isOpp,
-                };
-              }
-
               const isHoldout = Boolean(mapEntry.holdout || attack.holdout);
-              const factions = swapped ? [attackerFaction, defenderFaction] : [defenderFaction, attackerFaction];
-              const useVm = factions.filter((f) => f.kind === "cjs").length >= 2 || factions.some((f) => f.isOpponent);
-
               const centerStructs = rooms[0]?.structures ?? [];
               const hasType = (st: string) => centerStructs.some((s) => s.structureType === st);
               const scenarioSupply: DefenderSupplySpec | undefined = opts.supply ?? (
@@ -782,39 +746,242 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
                   : undefined
               );
 
-              scenarios.push({
-                name: `${variant.label}_${attack.name}_${mapEntry.id}`,
-                suite: "siege",
-                variantLabel: `${variant.label} vs ${attack.name}`,
-                subtitle: `${mapEntry.id} | tier ${boostTier} | sz ${size} | w=${wavesTag} | seed ${seed}${mirrored ? " | mirror" : ""}${swapped ? " | swap" : ""}`,
-                roomName: centerRoom,
-                seed,
-                maxTicks: ticks,
-                goal: "defense",
-                executionMode: useVm ? "vm" : "fast",
-                engineMode: "fast",
-                shadowEvery: opts.shadowEvery,
-                enableDecay: false,
-                rooms,
-                factions,
-                creeps: [],
-                events,
-                reinforcements,
-                supply: scenarioSupply,
-                ...(safeModes !== undefined ? { safeModes } : {}),
-                unsafeOpponents: opts.unsafeOpponents,
-                matchKey,
-                mapIdLabel: mapEntry.id,
-                shapeTags: [...mapEntry.tags],
-                isHoldout,
-                ...(entryX !== undefined ? { entryX } : {}),
-                ...(entryY !== undefined ? { entryY } : {}),
-                ...(entryReason !== undefined ? { entryReason } : {}),
-              });
+              if (attack.kind === "attack-plan") {
+                const planName = attack.target as AttackPlanName;
+                const weakPoints = analyzeWeakPoints(rooms[0], {
+                  defenderId,
+                  planName,
+                  maxCandidates: 3,
+                  seed,
+                });
+                const nukePos = planName === "nuke-squad" ? pickNukeTarget(rooms[0], defenderId) : undefined;
+                const startTick = seedIdx === 0 ? 1 : 1 + Math.min(Math.floor(ticks * 0.08), hashStartOff(seed, planName));
+
+                const rankPairs: Array<{ primaryIdx: number; secondaryIdx: number }> = [];
+                if (entryRankOpt === "all") {
+                  if (planName === "dual-squad" && weakPoints.length >= 2) {
+                    const seenUnordered = new Set<string>();
+                    for (let idx = 0; idx < weakPoints.length; idx++) {
+                      let secIdx = weakPoints.findIndex((c, i) => i !== idx && c.side !== weakPoints[idx].side);
+                      if (secIdx < 0) secIdx = (idx + 1) % weakPoints.length;
+                      const pKey = `${Math.min(idx, secIdx)}:${Math.max(idx, secIdx)}`;
+                      if (seenUnordered.has(pKey)) continue;
+                      seenUnordered.add(pKey);
+                      rankPairs.push({ primaryIdx: idx, secondaryIdx: secIdx });
+                    }
+                  } else {
+                    for (let idx = 0; idx < weakPoints.length; idx++) {
+                      rankPairs.push({ primaryIdx: idx, secondaryIdx: -1 });
+                    }
+                  }
+                } else {
+                  const clampedIdx = Math.max(0, Math.min(weakPoints.length - 1, entryRankOpt - 1));
+                  if (planName === "dual-squad") {
+                    let secIdx = weakPoints.findIndex((c, i) => i !== clampedIdx && c.side !== weakPoints[clampedIdx].side);
+                    if (secIdx < 0) secIdx = weakPoints.length > 1 ? (clampedIdx === 0 ? 1 : 0) : clampedIdx;
+                    rankPairs.push({ primaryIdx: clampedIdx, secondaryIdx: secIdx });
+                  } else {
+                    rankPairs.push({ primaryIdx: clampedIdx, secondaryIdx: -1 });
+                  }
+                }
+
+                for (const pair of rankPairs) {
+                  const actualRank = pair.primaryIdx + 1;
+                  const wp = weakPoints[pair.primaryIdx];
+                  const altWp = pair.secondaryIdx >= 0
+                    ? weakPoints[pair.secondaryIdx]
+                    : (weakPoints.find((cand, i) => i !== pair.primaryIdx && cand.side !== wp.side) ?? weakPoints[0]);
+                  const altRank = weakPoints.indexOf(altWp) + 1;
+                  const rotated = [
+                    wp,
+                    ...weakPoints.slice(0, pair.primaryIdx),
+                    ...weakPoints.slice(pair.primaryIdx + 1),
+                  ];
+
+                  const keyParts = [
+                    variant.label,
+                    attack.name,
+                    mapEntry.id,
+                    `s${seed}`,
+                    `t${ticks}`,
+                    `bt${boostTier}`,
+                    `sz${size}`,
+                    `w${wavesTag}`,
+                    `sm${safeModes ?? "def"}`,
+                    `r${actualRank}`,
+                  ];
+                  if (stopOnCoreLost) keyParts.push("sc1");
+                  if (mirrored) keyParts.push("mirror");
+                  if (swapped) keyParts.push("swap");
+                  const matchKey = keyParts.join("|");
+                  allPlannedKeys.push(matchKey);
+
+                  const positions =
+                    planName === "ranged-quad"
+                      ? (wp.quadSpawnPositions.length >= 4 * size
+                          ? wp.quadSpawnPositions.slice(0, 4 * size)
+                          : wp.spawnPositions)
+                      : wp.spawnPositions;
+                  const basePlanOpts = {
+                    planName,
+                    targetRoom: centerRoom,
+                    ownerId: swapped ? "blue" : "red",
+                    boostTier,
+                    size,
+                    seed,
+                    startTick,
+                    entrySide: wp.side,
+                    secondaryEntrySide: altWp.side,
+                    positions,
+                    ...(planName === "dual-squad" ? { secondaryPositions: altWp.spawnPositions } : {}),
+                    ...(nukePos ? { nukePos: { x: nukePos.x, y: nukePos.y } } : {}),
+                    targetPos: { x: wp.x, y: wp.y },
+                    standPos: { x: wp.standX, y: wp.standY },
+                    ...(planName === "dual-squad"
+                      ? {
+                          secondaryTargetPos: { x: altWp.x, y: altWp.y },
+                          secondaryStandPos: { x: altWp.standX, y: altWp.standY },
+                        }
+                      : {}),
+                    entryReason: wp.reason,
+                    respectSafeMode: true,
+                    rankedTargets: rotated,
+                    stageInNeighbor: rooms.length > 1,
+                    escortBreacher: planName === "controller-attack" && !wp.reason.startsWith("exposed_controller"),
+                  };
+                  const effectiveWavesMode: WavesSpec =
+                    wavesSpec ?? {
+                      kind: "budget",
+                      energy: buildAttackPlan(basePlanOpts).defaultBudgetEnergy,
+                    };
+                  const plan = buildAttackPlan({
+                    ...basePlanOpts,
+                    wavesMode: effectiveWavesMode,
+                  });
+                  const attackerFaction: FactionControllerSpec = {
+                    id: swapped ? "blue" : "red",
+                    username: attack.name,
+                    kind: "cjs",
+                    botPath: plan.bundlePath,
+                    initialMemory: plan.initialMemory,
+                  };
+                  const factions = swapped ? [attackerFaction, defenderFaction] : [defenderFaction, attackerFaction];
+                  const useVm = factions.filter((f) => f.kind === "cjs").length >= 2 || factions.some((f) => f.isOpponent);
+
+                  scenarios.push({
+                    name: `${variant.label}_${attack.name}_${mapEntry.id}`,
+                    suite: "siege",
+                    variantLabel: `${variant.label} vs ${attack.name}`,
+                    subtitle: `${mapEntry.id} | r${actualRank} | tier ${boostTier} | sz ${size} | w=${wavesTag} | seed ${seed}${mirrored ? " | mirror" : ""}${swapped ? " | swap" : ""}`,
+                    roomName: centerRoom,
+                    seed,
+                    maxTicks: ticks,
+                    goal: "defense",
+                    executionMode: useVm ? "vm" : "fast",
+                    engineMode: "fast",
+                    shadowEvery: opts.shadowEvery,
+                    enableDecay: false,
+                    rooms,
+                    factions,
+                    creeps: [],
+                    events: plan.events,
+                    reinforcements: plan.reinforcement ? [plan.reinforcement] : undefined,
+                    supply: scenarioSupply,
+                    stopOnCoreLost,
+                    ...(safeModes !== undefined ? { safeModes } : {}),
+                    unsafeOpponents: opts.unsafeOpponents,
+                    matchKey,
+                    mapIdLabel: mapEntry.id,
+                    shapeTags: [...mapEntry.tags],
+                    isHoldout,
+                    entryRank: actualRank,
+                    entryX: wp.x,
+                    entryY: wp.y,
+                    entryReason: wp.reason,
+                    ...(planName === "dual-squad"
+                      ? {
+                          secondaryEntryRank: altRank,
+                          secondaryEntryX: altWp.x,
+                          secondaryEntryY: altWp.y,
+                          secondaryEntryReason: altWp.reason,
+                        }
+                      : {}),
+                  });
+                }
+              } else {
+                const keyParts = [
+                  variant.label,
+                  attack.name,
+                  mapEntry.id,
+                  `s${seed}`,
+                  `t${ticks}`,
+                  `bt${boostTier}`,
+                  `sz${size}`,
+                  `w${wavesTag}`,
+                  `sm${safeModes ?? "def"}`,
+                ];
+                if (stopOnCoreLost) keyParts.push("sc1");
+                if (mirrored) keyParts.push("mirror");
+                if (swapped) keyParts.push("swap");
+                const matchKey = keyParts.join("|");
+                allPlannedKeys.push(matchKey);
+
+                const isOpp = attack.kind === "opponent" || attack.target.startsWith("opponent:");
+                const oppBundle = isOpp ? cachedOpponentBundles.get(attack.name)! : resolve(attack.target);
+                const attackerFaction: FactionControllerSpec = {
+                  id: swapped ? "blue" : "red",
+                  username: attack.name,
+                  kind: "cjs",
+                  botPath: oppBundle,
+                  isOpponent: isOpp,
+                };
+                const factions = swapped ? [attackerFaction, defenderFaction] : [defenderFaction, attackerFaction];
+                const useVm = factions.filter((f) => f.kind === "cjs").length >= 2 || factions.some((f) => f.isOpponent);
+
+                scenarios.push({
+                  name: `${variant.label}_${attack.name}_${mapEntry.id}`,
+                  suite: "siege",
+                  variantLabel: `${variant.label} vs ${attack.name}`,
+                  subtitle: `${mapEntry.id} | tier ${boostTier} | sz ${size} | w=${wavesTag} | seed ${seed}${mirrored ? " | mirror" : ""}${swapped ? " | swap" : ""}`,
+                  roomName: centerRoom,
+                  seed,
+                  maxTicks: ticks,
+                  goal: "defense",
+                  executionMode: useVm ? "vm" : "fast",
+                  engineMode: "fast",
+                  shadowEvery: opts.shadowEvery,
+                  enableDecay: false,
+                  rooms,
+                  factions,
+                  creeps: [],
+                  events: [],
+                  supply: scenarioSupply,
+                  stopOnCoreLost,
+                  ...(safeModes !== undefined ? { safeModes } : {}),
+                  unsafeOpponents: opts.unsafeOpponents,
+                  matchKey,
+                  mapIdLabel: mapEntry.id,
+                  shapeTags: [...mapEntry.tags],
+                  isHoldout,
+                });
+              }
             }
           }
         }
       }
+    }
+  }
+
+  const emittedScenarios: string[] = [];
+  if (opts.emitScenariosDir) {
+    const emitDir = resolve(opts.emitScenariosDir);
+    mkdirSync(emitDir, { recursive: true });
+    for (let i = 0; i < scenarios.length; i++) {
+      const sp = scenarios[i];
+      const fname = `${String(i + 1).padStart(3, "0")}_${sanitizeFileSegment(sp.matchKey ?? sp.name)}.json`;
+      const outPath = join(emitDir, fname);
+      writeFileSync(outPath, JSON.stringify({ schemaVersion: 1, ...sp }, null, 2), "utf8");
+      emittedScenarios.push(outPath);
     }
   }
 
@@ -874,6 +1041,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         executionMode: "fast",
         engineMode: "fast",
         enableDecay: false,
+        stopOnCoreLost: true,
         rooms: calRooms,
         factions: [
           { id: "blue", username: "TowerOnly", kind: "scripted", behavior: "tower_only", safeModes: 0 },
@@ -884,6 +1052,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         reinforcements: plan.reinforcement ? [plan.reinforcement] : undefined,
         supply: { towers: "full", spawns: "full", income: { kind: "closed" } },
         safeModes: 0,
+        entryRank: 1,
         entryX: wp.x,
         entryY: wp.y,
         entryReason: wp.reason,
@@ -918,9 +1087,16 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
 
   const recordPatterns = (opts.recordMatch ?? []).flatMap((p) => p.split(",")).map((s) => s.trim()).filter(Boolean);
   for (const pat of recordPatterns) {
-    if (pat.split(":").length !== 3) {
-      throw new Error(`Invalid --record-match pattern '${pat}' (expected <variant>:<attack>:<seed>)`);
+    const plen = pat.split(":").length;
+    if (plen !== 3 && plen !== 4) {
+      throw new Error(`Invalid --record-match pattern '${pat}' (expected <variant>:<attack>:<seed>[:<rank>])`);
     }
+  }
+  const rankCountByKey = new Map<string, number>();
+  for (const sp of scenarios) {
+    const [vl = "", al = ""] = sp.variantLabel.split(" vs ");
+    const rk = `${vl}||${al}||${sp.mapIdLabel ?? sp.roomName}||${sp.seed}`;
+    rankCountByKey.set(rk, (rankCountByKey.get(rk) ?? 0) + 1);
   }
   const recordDirAbs = opts.recordDir ? resolve(opts.recordDir) : undefined;
   if (recordDirAbs) mkdirSync(recordDirAbs, { recursive: true });
@@ -966,6 +1142,8 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         size,
         waves: wavesTag,
         safeModes: safeModes ?? null,
+        entryRank: entryRankOpt,
+        stopOnCoreLost,
         includeHoldout,
         seeds,
       },
@@ -977,14 +1155,20 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
             const [variantLabel = "", attackLabel = ""] = spec.variantLabel.split(" vs ");
             if (recordPatterns.length > 0) {
               const matched = recordPatterns.some((pat) =>
-                matchesRecordPattern(pat, variantLabel, attackLabel, spec.seed),
+                matchesRecordPattern(pat, variantLabel, attackLabel, spec.seed, spec.entryRank),
               );
               if (!matched) return undefined;
             }
+            const rk = `${variantLabel}||${attackLabel}||${spec.mapIdLabel ?? spec.roomName}||${spec.seed}`;
+            const multiRank = (rankCountByKey.get(rk) ?? 1) > 1;
+            const rankSuffix =
+              spec.entryRank !== undefined && (multiRank || spec.entryRank > 1)
+                ? `__r${spec.entryRank}`
+                : "";
             if (recordDirAbs) {
               const file = join(
                 recordDirAbs,
-                `${sanitizeFileSegment(variantLabel)}__${sanitizeFileSegment(attackLabel)}__${sanitizeFileSegment(spec.mapIdLabel ?? spec.roomName)}__s${spec.seed}.jsonl`,
+                `${sanitizeFileSegment(variantLabel)}__${sanitizeFileSegment(attackLabel)}__${sanitizeFileSegment(spec.mapIdLabel ?? spec.roomName)}__s${spec.seed}${rankSuffix}.jsonl`,
               );
               return { path: file };
             }
@@ -995,7 +1179,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
               const basePath = resolve(opts.recordPath);
               const stem = basePath.endsWith(".jsonl") ? basePath.slice(0, -6) : basePath;
               return {
-                path: `${stem}.${sanitizeFileSegment(variantLabel)}__${sanitizeFileSegment(attackLabel)}__s${spec.seed}.jsonl`,
+                path: `${stem}.${sanitizeFileSegment(variantLabel)}__${sanitizeFileSegment(attackLabel)}__s${spec.seed}${rankSuffix}.jsonl`,
               };
             }
             return undefined;
@@ -1049,6 +1233,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
           held: grp.filter(isHeldRow).length,
           breachedSurvived: grp.filter(isBreachedSurvivedRow).length,
           medianBreachTick: medianNullable(grp.map((g) => g.breachTick)),
+          medianCoreLostTick: medianNullable(grp.map((g) => g.coreLostTick)),
           medianWaves: median(grp.map((g) => g.wavesSpawned)),
           medianSafeModeTicks: median(grp.map((g) => g.safeModeTicks)),
           medianTowerEnergy: median(grp.map((g) => g.blueTowerEnergy)),
@@ -1063,6 +1248,42 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
           ...(failedCalAttacks.has(attack) ? { calibrationWarning: true } : {}),
         };
       });
+
+    const distinctRanks = new Set(rows.map((r) => r.entryRank).filter((x): x is number => x !== null && x !== undefined));
+    const rankRows: RankBreakdownRow[] = [];
+    if (distinctRanks.size > 1) {
+      const rankGroups = new Map<string, MatrixRow[]>();
+      for (const r of rows) {
+        if (r.entryRank === null || r.entryRank === undefined) continue;
+        const k = `${r.defenderLabel}||${r.attackName}||${String(r.entryRank).padStart(2, "0")}`;
+        const list = rankGroups.get(k);
+        if (list) list.push(r);
+        else rankGroups.set(k, [r]);
+      }
+      for (const k of Array.from(rankGroups.keys()).sort()) {
+        const [variant, attack, rankStr] = k.split("||");
+        const grp = rankGroups.get(k)!;
+        const uniqueEntries = Array.from(
+          new Set(
+            grp
+              .filter((g) => g.entryX !== null && g.entryY !== null)
+              .map((g) => `${g.entryX},${g.entryY}`),
+          ),
+        );
+        rankRows.push({
+          variant,
+          attack,
+          entryRank: Number(rankStr),
+          entrySummary: uniqueEntries.length === 0 ? "-" : uniqueEntries.length === 1 ? uniqueEntries[0] : `${uniqueEntries.length}pts`,
+          runs: grp.length,
+          held: grp.filter(isHeldRow).length,
+          medianBreachTick: medianNullable(grp.map((g) => g.breachTick)),
+          medianCoreLostTick: medianNullable(grp.map((g) => g.coreLostTick)),
+          medianStructuresLost: median(grp.map((g) => g.blueStructuresLost)),
+          medianScore: median(grp.map((g) => g.netEfficiencyScore)),
+        });
+      }
+    }
 
     // Identical-overlay diagnostic (Point 4.4)
     const comparisonNotes: string[] = [];
@@ -1082,7 +1303,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         const sig = vCells
           .map(
             (c) =>
-              `${c.attack}:${c.held}/${c.breachedSurvived}/${c.runs}:${c.medianBreachTick}:${c.medianWaves}:${c.medianTowerEnergy}:${c.medianRepairEnergy}:${c.medianLowestLineRampartHits}:${c.medianLowestBuiltRampartHits}:${c.medianStructuresLost}:${c.medianAttackerCost}:${c.medianScore}`,
+              `${c.attack}:${c.held}/${c.breachedSurvived}/${c.runs}:${c.medianBreachTick}:${c.medianCoreLostTick}:${c.medianWaves}:${c.medianTowerEnergy}:${c.medianRepairEnergy}:${c.medianLowestLineRampartHits}:${c.medianLowestBuiltRampartHits}:${c.medianStructuresLost}:${c.medianAttackerCost}:${c.medianScore}`,
           )
           .join(";");
         sigByVariant.set(v.label, sig);
@@ -1168,7 +1389,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
     if (opts.candidatePath && opts.prevPath) {
       const byTuple = new Map<string, { cand?: MatrixRow; prev?: MatrixRow }>();
       for (const r of rows) {
-        const tk = `${r.attackName}|${r.mapId}|${r.seed}`;
+        const tk = `${r.attackName}|${r.mapId}|${r.seed}|r${r.entryRank ?? 1}`;
         const slot = byTuple.get(tk) ?? {};
         if (r.defenderLabel === "candidate") slot.cand = r;
         else if (r.defenderLabel === "prev") slot.prev = r;
@@ -1208,6 +1429,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
         singleMapId,
         singleMapTags,
         recordedReplays,
+        ...(rankRows.length > 0 ? { rankRows } : {}),
       },
     );
 
@@ -1222,6 +1444,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
       invalidSpawnInsideCount: invalidSpawnInsideRows.length,
       invalidSpawnInsideRows,
       recordedReplays,
+      ...(emittedScenarios.length > 0 ? { emittedScenarios } : {}),
       estimate: {
         matches: pendingScenarios.length,
         totalTicks: pendingScenarios.length * ticks,
@@ -1230,6 +1453,7 @@ export async function runSiegeMatrix(opts: SiegeMatrixOptions): Promise<SiegeMat
       },
       calibration,
       cells,
+      ...(rankRows.length > 0 ? { rankRows } : {}),
       shapeTags,
       holdoutSplit,
       comparisonNotes,

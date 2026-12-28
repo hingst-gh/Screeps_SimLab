@@ -500,6 +500,7 @@ export async function resolveScenarioSpec(
       rankedTargets: rotated,
       stageInNeighbor: ap.stageInNeighbor ?? rooms.length > 1,
       escortBreacher: ap.planName === "controller-attack" && !wp.reason.startsWith("exposed_controller"),
+      seed: planSeed,
     });
     const attIdx = factions.findIndex((f) => f.id === ownerId);
     const attSpec: FactionControllerSpec = {

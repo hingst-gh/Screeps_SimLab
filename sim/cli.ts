@@ -312,6 +312,14 @@ async function main(): Promise<void> {
     let supply = undefined;
     for (const rawStock of stockFlags) supply = parseStockFlag(rawStock, supply);
     if (incomeFlag !== undefined) supply = { ...(supply ?? {}), income: parseIncomeFlag(incomeFlag) };
+    const rawEntryRank = strFlag(flags, "entry-rank");
+    let entryRank: 1 | 2 | 3 | "all" | undefined;
+    if (rawEntryRank !== undefined) {
+      const low = rawEntryRank.trim().toLowerCase();
+      if (low === "all") entryRank = "all";
+      else if (low === "1" || low === "2" || low === "3") entryRank = Number(low) as 1 | 2 | 3;
+      else throw new Error(`Invalid --entry-rank '${rawEntryRank}' (expected 1, 2, 3, or all)`);
+    }
     const summary = await runSiegeMatrix({
       profile: strFlag(flags, "profile"),
       profilesFile: strFlag(flags, "profiles-file"),
@@ -322,6 +330,9 @@ async function main(): Promise<void> {
       size: numFlag(flags, "size"),
       waves: strFlag(flags, "waves"),
       safeModes: numFlag(flags, "safe-modes"),
+      entryRank,
+      stopOnCoreLost: Boolean(flags["stop-on-core-lost"]),
+      emitScenariosDir: strFlag(flags, "emit-scenarios"),
       noCalibrationRow: Boolean(flags["no-calibration-row"]),
       poolPath: strFlag(flags, "pool"),
       mapPoolPath: strFlag(flags, "maps"),

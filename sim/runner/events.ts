@@ -648,23 +648,35 @@ function getEdgeCandidates(
   return { inner: sortByDist(inner), border: sortByDist(border) };
 }
 
-function measureTargetBarriers(
+function snapshotTargetBarriers(
   world: WorldState,
   roomName: string,
   targetPos: { x: number; y: number },
-): { count: number; minHits: number } {
-  let count = 0;
-  let minHits = Infinity;
+): Array<{ id: string; hits: number }> {
+  const out: Array<{ id: string; hits: number }> = [];
   for (const s of Object.values(world.structures)) {
     if (s.pos.roomName !== roomName) continue;
     if (s.structureType !== "rampart" && s.structureType !== "constructedWall") continue;
     if (s.hits <= 0) continue;
     if (Math.max(Math.abs(s.pos.x - targetPos.x), Math.abs(s.pos.y - targetPos.y)) <= 2) {
-      count++;
-      if (s.hits < minHits) minHits = s.hits;
+      out.push({ id: s.id, hits: s.hits });
     }
   }
-  return { count, minHits: count > 0 ? minHits : 0 };
+  return out;
+}
+
+function hasMadeBarrierProgress(
+  world: WorldState,
+  prevBarriers: Array<{ id: string; hits: number }>,
+): boolean {
+  if (prevBarriers.length === 0) return true;
+  for (let i = 0; i < prevBarriers.length; i++) {
+    const prev = prevBarriers[i];
+    const cur = world.structures[prev.id];
+    if (!cur) return true;
+    if (cur.hits <= prev.hits - Math.max(500_000, prev.hits * 0.15)) return true;
+  }
+  return false;
 }
 
 interface QueuedWaveCreep {
@@ -701,8 +713,7 @@ interface ReinforcementRuleState {
   nextWaveTick: number;
   exhausted: boolean;
   currentTargetIdx: number;
-  lastTargetBarrierCount: number | null;
-  lastTargetMinHits: number | null;
+  lastTargetBarriers: Array<{ id: string; hits: number }> | null;
 }
 
 export class EventScheduler {
@@ -748,8 +759,7 @@ export class EventScheduler {
         nextWaveTick: Math.max(1, Math.floor(r.startTick)),
         exhausted: false,
         currentTargetIdx: 0,
-        lastTargetBarrierCount: null,
-        lastTargetMinHits: null,
+        lastTargetBarriers: null,
       });
     }
     for (const ev of opts.events ?? []) {
@@ -1379,16 +1389,9 @@ export class EventScheduler {
 
       const alts = r.alternateTargets;
       if (state.wavesSent > 0 && alts && alts.length > 1) {
-        const prevTarget = alts[state.currentTargetIdx];
-        const curBar = measureTargetBarriers(world, checkRoom, prevTarget.targetPos);
-        const baseCount = state.lastTargetBarrierCount;
-        const baseHits = state.lastTargetMinHits;
         const madeProgress =
-          baseCount === null ||
-          baseHits === null ||
-          baseCount === 0 ||
-          curBar.count < baseCount ||
-          curBar.minHits <= baseHits - Math.max(500_000, baseHits * 0.15);
+          state.lastTargetBarriers === null ||
+          hasMadeBarrierProgress(world, state.lastTargetBarriers);
         if (!madeProgress) {
           state.currentTargetIdx = (state.currentTargetIdx + 1) % alts.length;
         }
@@ -1446,9 +1449,7 @@ export class EventScheduler {
       }
 
       if (active) {
-        const snap = measureTargetBarriers(world, checkRoom, active.targetPos);
-        state.lastTargetBarrierCount = snap.count;
-        state.lastTargetMinHits = snap.minHits;
+        state.lastTargetBarriers = snapshotTargetBarriers(world, checkRoom, active.targetPos);
       }
 
       const waveEnergy = waveBodyEnergy + waveBoostEnergy;

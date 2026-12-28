@@ -79,6 +79,7 @@ function getSecondaryTargetInfo(name, plan) {
   var idx = m ? Number(m[1]) : 0;
   if (plan.targets && plan.targets.length > 0 && plan.targets[idx]) {
     var prim = plan.targets[idx];
+    if (prim.secondaryTarget) return prim.secondaryTarget;
     for (var i = 0; i < plan.targets.length; i++) {
       if (plan.targets[i].side !== prim.side) return plan.targets[i];
     }
@@ -98,10 +99,11 @@ function isWalkableStruct(s) {
   return false;
 }
 
-function buildGeom(room, side) {
+function buildGeom(room, side, targetOrder) {
+  var orderKey = Array.isArray(targetOrder) && targetOrder.length >= 4 ? targetOrder.join(",") : "default";
   var structs = room.find(FIND_STRUCTURES);
   var gc = geomCacheBySide[side];
-  if (gc && gc.roomName === room.name && gc.structCount === structs.length && Game.time - gc.tick < 25) {
+  if (gc && gc.roomName === room.name && gc.orderKey === orderKey && gc.structCount === structs.length && Game.time - gc.tick < 25) {
     return gc;
   }
   var terrain = room.getTerrain();
@@ -193,8 +195,12 @@ function buildGeom(room, side) {
     }
     return false;
   };
+  var coreOrder = Array.isArray(targetOrder) && targetOrder.length >= 4
+    ? targetOrder
+    : [STRUCTURE_SPAWN, STRUCTURE_TOWER, STRUCTURE_STORAGE, STRUCTURE_TERMINAL];
   var prio = function (t) {
-    return t === STRUCTURE_SPAWN ? 0 : t === STRUCTURE_TOWER ? 1 : t === STRUCTURE_STORAGE ? 2 : t === STRUCTURE_TERMINAL ? 3 : 4;
+    var idx = coreOrder.indexOf(t);
+    return idx >= 0 ? idx : 4;
   };
   var reachableCores = [], reachableOthers = [], reachableBarriers = [];
   for (var ci = 0; ci < cores.length; ci++) {
@@ -211,7 +217,7 @@ function buildGeom(room, side) {
     if (hasStand(barriers[bi].pos.x, barriers[bi].pos.y)) reachableBarriers.push(barriers[bi]);
   }
   distCache = Object.create(null);
-  gc = { roomName: room.name, side: side, structCount: structs.length, tick: Game.time, standable: standable, outside: outside, distToExit: distToExit, reachableCores: reachableCores, reachableOthers: reachableOthers, reachableBarriers: reachableBarriers };
+  gc = { roomName: room.name, side: side, orderKey: orderKey, corePrio: prio, structCount: structs.length, tick: Game.time, standable: standable, outside: outside, distToExit: distToExit, reachableCores: reachableCores, reachableOthers: reachableOthers, reachableBarriers: reachableBarriers };
   geomCacheBySide[side] = gc;
   return gc;
 }
@@ -367,27 +373,28 @@ function runSquad(tag, squad, targetRoom, targetRoomName, side, targetPos, thres
     else hc.heal(hc);
   }
 
-  var geom = targetRoom ? buildGeom(targetRoom, side) : null;
+  var leadCreep = fighters[0] || squad[0];
+  var bestWaveNum = -1;
+  var wavePool = fighters.length > 0 ? fighters : squad;
+  for (var wli = 0; wli < wavePool.length; wli++) {
+    var wm = wavePool[wli].name.match(/_w(\d+)/);
+    var wn = wm ? Number(wm[1]) : 0;
+    if (wn >= bestWaveNum) {
+      bestWaveNum = wn;
+      leadCreep = wavePool[wli];
+    }
+  }
+  var leadInfo = infoFn(leadCreep.name, plan);
+  var leadSide = leadInfo.side || side;
+  var geom = targetRoom ? buildGeom(targetRoom, leadSide, plan.targetOrder) : null;
   var moveExit = function (cr, exitSide) {
-    var pOut = exitDirForSide(exitSide || side);
-    if (exitSide === side && geom && stepByDistField(cr, geom, geom.distToExit, occupied)) return;
+    var pOut = exitDirForSide(exitSide || leadSide);
+    if (geom && exitSide === geom.side && stepByDistField(cr, geom, geom.distToExit, occupied)) return;
     cr.move(pOut);
   };
 
   var targetOrder = [];
   if (geom) {
-    var leadCreep = fighters[0] || squad[0];
-    var bestWaveNum = -1;
-    var wavePool = fighters.length > 0 ? fighters : squad;
-    for (var wli = 0; wli < wavePool.length; wli++) {
-      var wm = wavePool[wli].name.match(/_w(\d+)/);
-      var wn = wm ? Number(wm[1]) : 0;
-      if (wn >= bestWaveNum) {
-        bestWaveNum = wn;
-        leadCreep = wavePool[wli];
-      }
-    }
-    var leadInfo = infoFn(leadCreep.name, plan);
     var refPos = (leadInfo.x !== null && leadInfo.y !== null)
       ? leadInfo
       : (targetPos || (leadCreep && leadCreep.room.name === targetRoomName ? leadCreep.pos : { x: 25, y: 25 }));
@@ -449,12 +456,20 @@ function runSquad(tag, squad, targetRoom, targetRoomName, side, targetPos, thres
             else if (fg.getActiveBodyparts(WORK) > 0) fg.dismantle(asgn.target);
           } else {
             var near = fg.pos.findInRange(FIND_STRUCTURES, 1);
+            var bestNearSt = null;
+            var bestNearPr = 99;
             for (var ni = 0; ni < near.length; ni++) {
-              if (!near[ni].my && near[ni].hits > 0 && near[ni].structureType !== STRUCTURE_CONTROLLER) {
-                if (fg.getActiveBodyparts(ATTACK) > 0) fg.attack(near[ni]);
-                else if (fg.getActiveBodyparts(WORK) > 0) fg.dismantle(near[ni]);
-                break;
+              var nst = near[ni];
+              if (nst.my || !(nst.hits > 0) || nst.structureType === STRUCTURE_CONTROLLER) continue;
+              var npr = geom ? geom.corePrio(nst.structureType) : 4;
+              if (!bestNearSt || npr < bestNearPr || (npr === bestNearPr && nst.hits < bestNearSt.hits)) {
+                bestNearSt = nst;
+                bestNearPr = npr;
               }
+            }
+            if (bestNearSt) {
+              if (fg.getActiveBodyparts(ATTACK) > 0) fg.attack(bestNearSt);
+              else if (fg.getActiveBodyparts(WORK) > 0) fg.dismantle(bestNearSt);
             }
           }
           if (asgn.slot && (fg.pos.x !== asgn.slot.x || fg.pos.y !== asgn.slot.y) && fg.fatigue === 0 && geom) {

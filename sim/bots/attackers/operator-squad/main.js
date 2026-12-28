@@ -83,9 +83,11 @@ function isWalkableStruct(s) {
   return false;
 }
 
-function buildGeom(room, side) {
+function buildGeom(room, side, targetOrder) {
+  var orderKey = Array.isArray(targetOrder) && targetOrder.length >= 4 ? targetOrder.join(",") : "default";
   var structs = room.find(FIND_STRUCTURES);
   if (geomCache && geomCache.roomName === room.name && geomCache.side === side &&
+      geomCache.orderKey === orderKey &&
       geomCache.structCount === structs.length && Game.time - geomCache.tick < 25) {
     return geomCache;
   }
@@ -178,8 +180,12 @@ function buildGeom(room, side) {
     }
     return false;
   };
+  var coreOrder = Array.isArray(targetOrder) && targetOrder.length >= 4
+    ? targetOrder
+    : [STRUCTURE_SPAWN, STRUCTURE_TOWER, STRUCTURE_STORAGE, STRUCTURE_TERMINAL];
   var prio = function (t) {
-    return t === STRUCTURE_SPAWN ? 0 : t === STRUCTURE_TOWER ? 1 : t === STRUCTURE_STORAGE ? 2 : t === STRUCTURE_TERMINAL ? 3 : 4;
+    var idx = coreOrder.indexOf(t);
+    return idx >= 0 ? idx : 4;
   };
   var reachableCores = [], reachableOthers = [], reachableBarriers = [];
   for (var ci = 0; ci < cores.length; ci++) {
@@ -196,7 +202,7 @@ function buildGeom(room, side) {
     if (hasStand(barriers[bi].pos.x, barriers[bi].pos.y)) reachableBarriers.push(barriers[bi]);
   }
   distCache = Object.create(null);
-  geomCache = { roomName: room.name, side: side, structCount: structs.length, tick: Game.time, standable: standable, outside: outside, distToExit: distToExit, reachableCores: reachableCores, reachableOthers: reachableOthers, reachableBarriers: reachableBarriers, hasStand: hasStand };
+  geomCache = { roomName: room.name, side: side, orderKey: orderKey, corePrio: prio, structCount: structs.length, tick: Game.time, standable: standable, outside: outside, distToExit: distToExit, reachableCores: reachableCores, reachableOthers: reachableOthers, reachableBarriers: reachableBarriers, hasStand: hasStand };
   return geomCache;
 }
 
@@ -329,7 +335,23 @@ module.exports.loop = function () {
   fighters.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
   healers.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
 
-  var geom = targetRoom ? buildGeom(targetRoom, side) : null;
+  var leadPool = fighters.length > 0 ? fighters : all;
+  var leadInfo = leadPool.length > 0 ? getTargetInfo(leadPool[0].name, plan) : { x: null, y: null, side: side };
+  if (leadPool.length > 0) {
+    var leadCreep = leadPool[0];
+    var bestWaveNum = -1;
+    for (var wli = 0; wli < leadPool.length; wli++) {
+      var wm = leadPool[wli].name.match(/_w(\d+)/);
+      var wn = wm ? Number(wm[1]) : 0;
+      if (wn >= bestWaveNum) {
+        bestWaveNum = wn;
+        leadCreep = leadPool[wli];
+      }
+    }
+    leadInfo = getTargetInfo(leadCreep.name, plan);
+  }
+  var leadSide = leadInfo.side || side;
+  var geom = targetRoom ? buildGeom(targetRoom, leadSide, plan.targetOrder) : null;
   var occupied = new Uint8Array(2500);
   if (targetRoom) {
     var roomCreeps = targetRoom.find(FIND_CREEPS);
@@ -337,9 +359,10 @@ module.exports.loop = function () {
     var roomPcs = targetRoom.find(FIND_POWER_CREEPS);
     for (var op = 0; op < roomPcs.length; op++) occupied[roomPcs[op].pos.y * 50 + roomPcs[op].pos.x] = 1;
   }
-  var moveExit = function (cr) {
-    if (geom && !stepByDistField(cr, geom, geom.distToExit, occupied)) cr.move(outDir);
-    else if (!geom) cr.move(outDir);
+  var moveExit = function (cr, exitSide) {
+    var pOut = exitDirForSide(exitSide || leadSide);
+    if (geom && (!exitSide || exitSide === geom.side) && stepByDistField(cr, geom, geom.distToExit, occupied)) return;
+    cr.move(pOut);
   };
 
   // PowerCreep logic: hold in staging if controller is walled & not yet power-enabled; disrupt towers/spawns once open.
@@ -444,7 +467,6 @@ module.exports.loop = function () {
       for (var rci = 0; rci < geom.reachableCores.length; rci++) targetOrder.push(geom.reachableCores[rci].obj);
       for (var roi = 0; roi < geom.reachableOthers.length; roi++) targetOrder.push(geom.reachableOthers[roi].obj);
     } else if (geom.reachableBarriers.length > 0) {
-      var leadInfo = getTargetInfo(fighters[0] ? fighters[0].name : all[0].name, plan);
       var ref = (leadInfo.x !== null && leadInfo.y !== null) ? leadInfo : (plan.targetPos || null);
       var primary = geom.reachableBarriers[0];
       if (ref) {
@@ -493,7 +515,7 @@ module.exports.loop = function () {
     var pSide = pRef ? (getTargetInfo(pRef.name, plan).side || side) : side;
     if (fg) {
       if (isRet) {
-        if (fg.room.name === targetRoomName) moveExit(fg);
+        if (fg.room.name === targetRoomName) moveExit(fg, pSide);
         else stepRetreatStaging(fg, pSide, qi * 2);
       } else if (fg.room.name !== targetRoomName || isOnBorder(fg.pos)) {
         stepEnterTarget(fg, targetRoomName, pSide, geom, occupied, qi * 2);
@@ -505,12 +527,20 @@ module.exports.loop = function () {
             else if (fg.getActiveBodyparts(WORK) > 0) fg.dismantle(asgn.target);
           } else {
             var near = fg.pos.findInRange(FIND_STRUCTURES, 1);
+            var bestNearSt = null;
+            var bestNearPr = 99;
             for (var ni = 0; ni < near.length; ni++) {
-              if (!near[ni].my && near[ni].hits > 0 && near[ni].structureType !== STRUCTURE_CONTROLLER) {
-                if (fg.getActiveBodyparts(ATTACK) > 0) fg.attack(near[ni]);
-                else if (fg.getActiveBodyparts(WORK) > 0) fg.dismantle(near[ni]);
-                break;
+              var nst = near[ni];
+              if (nst.my || !(nst.hits > 0) || nst.structureType === STRUCTURE_CONTROLLER) continue;
+              var npr = geom ? geom.corePrio(nst.structureType) : 4;
+              if (!bestNearSt || npr < bestNearPr || (npr === bestNearPr && nst.hits < bestNearSt.hits)) {
+                bestNearSt = nst;
+                bestNearPr = npr;
               }
+            }
+            if (bestNearSt) {
+              if (fg.getActiveBodyparts(ATTACK) > 0) fg.attack(bestNearSt);
+              else if (fg.getActiveBodyparts(WORK) > 0) fg.dismantle(bestNearSt);
             }
           }
           if (asgn.slot && (fg.pos.x !== asgn.slot.x || fg.pos.y !== asgn.slot.y) && fg.fatigue === 0 && geom) {
@@ -524,7 +554,7 @@ module.exports.loop = function () {
     }
     if (hl) {
       if (isRet) {
-        if (hl.room.name === targetRoomName) moveExit(hl);
+        if (hl.room.name === targetRoomName) moveExit(hl, pSide);
         else stepRetreatStaging(hl, pSide, qi * 2 + 1);
       } else if (hl.room.name !== targetRoomName || isOnBorder(hl.pos)) {
         stepEnterTarget(hl, targetRoomName, pSide, geom, occupied, qi * 2 + 1);

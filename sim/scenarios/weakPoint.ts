@@ -690,14 +690,30 @@ export function analyzeWeakPoints(
     selected.push(exp);
   }
 
+  const usedSides = new Set<EntrySide>();
   const usedStretches = new Set<number>();
+  for (const s of selected) usedSides.add(s.cand.side);
+
+  // Pass 1: pick the best outer barrier per distinct side so ranks cover different sides first.
   for (const ob of outerBarriers) {
     if (selected.length >= maxCandidates) break;
-    if (usedStretches.has(ob.stretchId)) continue;
+    if (usedSides.has(ob.cand.side)) continue;
+    usedSides.add(ob.cand.side);
     usedStretches.add(ob.stretchId);
     const { spawnPositions, quadSpawnPositions } = computeSpawnPositions(geom, ob.cand.side, ob.cand.standX, ob.cand.standY);
     selected.push({ cand: { ...ob.cand, spawnPositions, quadSpawnPositions, reason: "" } });
   }
+  // Pass 2: fill remaining slots from distinct 8-connected stretches.
+  if (selected.length < maxCandidates) {
+    for (const ob of outerBarriers) {
+      if (selected.length >= maxCandidates) break;
+      if (usedStretches.has(ob.stretchId)) continue;
+      usedStretches.add(ob.stretchId);
+      const { spawnPositions, quadSpawnPositions } = computeSpawnPositions(geom, ob.cand.side, ob.cand.standX, ob.cand.standY);
+      selected.push({ cand: { ...ob.cand, spawnPositions, quadSpawnPositions, reason: "" } });
+    }
+  }
+  // Pass 3: fill remaining slots with tiles far enough apart (>= 6 Chebyshev).
   if (selected.length < maxCandidates) {
     for (const ob of outerBarriers) {
       if (selected.length >= maxCandidates) break;
@@ -712,6 +728,38 @@ export function analyzeWeakPoints(
 
   if (selected.length === 0) {
     return [buildFallbackCandidate(geom, roomBp)];
+  }
+
+  // Deterministic seed tie-breaking strictly within clusters of near-equal outer candidates
+  // (hits within 5%, score within 0.35, towerDps within 150) while leaving strongly weaker spots first.
+  if (tieSeed !== 0 && selected.length > 1) {
+    const startIdx = Math.min(selected.length, exposedCandidates.length);
+    const isNearEqual = (a: WeakPointCandidate, b: WeakPointCandidate): boolean => {
+      const hitsTol = Math.max(1000, Math.min(a.hits, b.hits) * 0.05);
+      return (
+        Math.abs(a.hits - b.hits) <= hitsTol &&
+        Math.abs(a.score - b.score) <= 0.35 &&
+        Math.abs(a.towerDps - b.towerDps) <= 150
+      );
+    };
+    let i = startIdx;
+    while (i < selected.length) {
+      let j = i + 1;
+      while (j < selected.length && isNearEqual(selected[i].cand, selected[j].cand)) {
+        j++;
+      }
+      if (j - i > 1) {
+        const slice = selected.slice(i, j);
+        slice.sort(
+          (a, b) =>
+            tieHash(tieSeed, a.cand.x, a.cand.y) - tieHash(tieSeed, b.cand.x, b.cand.y) ||
+            a.cand.y - b.cand.y ||
+            a.cand.x - b.cand.x,
+        );
+        for (let k = 0; k < slice.length; k++) selected[i + k] = slice[k];
+      }
+      i = j;
+    }
   }
 
   return selected.map((entry, idx) => ({

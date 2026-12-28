@@ -124,6 +124,12 @@ export interface SeatSiegeStats {
   spawnsInitial: number;
   spawnsRemaining: number;
   coreLostTick: number | null;
+  firstCoreLostType?: string | null;
+  spawnLostTick?: number | null;
+  allSpawnsLostTick?: number | null;
+  storageLostTick?: number | null;
+  terminalLostTick?: number | null;
+  lastTowerLostTick?: number | null;
   breachTick: number | null;
 }
 
@@ -192,6 +198,12 @@ export interface MatchResult {
   recordPath?: string;
   breachTick?: number | null;
   coreLostTick?: number | null;
+  firstCoreLostType?: string | null;
+  spawnLostTick?: number | null;
+  allSpawnsLostTick?: number | null;
+  storageLostTick?: number | null;
+  terminalLostTick?: number | null;
+  lastTowerLostTick?: number | null;
   structuresLostByType?: Record<string, number>;
   lowestRampartHits?: number | null;
   lowestLineRampartHits?: number | null;
@@ -209,9 +221,14 @@ export interface MatchResult {
   firstLineRampartLostTick?: number | null;
   invalidSpawnInside?: boolean;
   invalidSpawnInsideDetail?: string | null;
+  entryRank?: number | null;
   entryX?: number | null;
   entryY?: number | null;
   entryReason?: string | null;
+  secondaryEntryRank?: number | null;
+  secondaryEntryX?: number | null;
+  secondaryEntryY?: number | null;
+  secondaryEntryReason?: string | null;
   controllerDowngradeDelta?: number;
   controllerUpgradeBlocked?: number;
   containmentLevel?: string;
@@ -791,6 +808,11 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     initialLineRampartIds: Set<string>;
     initialBarrierIds: Set<string>;
     initialCoreIds: Set<string>;
+    initialCoreTypes: Map<string, string>;
+    initialSpawnIds: Set<string>;
+    initialStorageIds: Set<string>;
+    initialTerminalIds: Set<string>;
+    initialTowerIds: Set<string>;
     initialBodyCost: number;
     initialSafeModeAvail: number;
     prevSafeModeActive: boolean;
@@ -805,6 +827,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     safeModesUsed: number;
     safeModeTicks: number;
     coreLostTick: number | null;
+    firstCoreLostType: string | null;
+    spawnLostTick: number | null;
+    allSpawnsLostTick: number | null;
+    storageLostTick: number | null;
+    terminalLostTick: number | null;
+    lastTowerLostTick: number | null;
     breachTick: number | null;
   }
 
@@ -833,6 +861,11 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       initialLineRampartIds: new Set(),
       initialBarrierIds: new Set(),
       initialCoreIds: new Set(),
+      initialCoreTypes: new Map(),
+      initialSpawnIds: new Set(),
+      initialStorageIds: new Set(),
+      initialTerminalIds: new Set(),
+      initialTowerIds: new Set(),
       initialBodyCost: world.factions[f.id]?.ledger.bodyEnergyCost ?? 0,
       initialSafeModeAvail: 0,
       prevSafeModeActive: false,
@@ -847,6 +880,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       safeModesUsed: 0,
       safeModeTicks: 0,
       coreLostTick: null,
+      firstCoreLostType: null,
+      spawnLostTick: null,
+      allSpawnsLostTick: null,
+      storageLostTick: null,
+      terminalLostTick: null,
+      lastTowerLostTick: null,
       breachTick: null,
     });
   }
@@ -869,8 +908,20 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       tr.initialSpawns++;
       tr.spawnsRemaining++;
       tr.initialCoreIds.add(id);
-    } else if (s.structureType === "storage" || s.structureType === "terminal") {
+      tr.initialCoreTypes.set(id, "spawn");
+      tr.initialSpawnIds.add(id);
+    } else if (s.structureType === "storage") {
       tr.initialCoreIds.add(id);
+      tr.initialCoreTypes.set(id, "storage");
+      tr.initialStorageIds.add(id);
+    } else if (s.structureType === "terminal") {
+      tr.initialCoreIds.add(id);
+      tr.initialCoreTypes.set(id, "terminal");
+      tr.initialTerminalIds.add(id);
+    } else if (s.structureType === "tower") {
+      if (!tr.homeRoom || s.pos.roomName === tr.homeRoom) {
+        tr.initialTowerIds.add(id);
+      }
     } else if (s.structureType === "rampart") {
       tr.initialRamparts++;
       tr.rampartsRemaining++;
@@ -912,6 +963,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   let firstRampartLostTick: number | null = null;
   let firstLineRampartLostTick: number | null = null;
   let coreLostTick: number | null = null;
+  let firstCoreLostType: string | null = null;
+  let spawnLostTick: number | null = null;
+  let allSpawnsLostTick: number | null = null;
+  let storageLostTick: number | null = null;
+  let terminalLostTick: number | null = null;
+  let lastTowerLostTick: number | null = null;
   let towerDepletedTick: number | null = null;
   let safeModesUsed = 0;
   let safeModeTicks = 0;
@@ -1212,6 +1269,51 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       tr.lowestBuiltRampartHits = builtMin !== undefined && builtMin !== Infinity ? builtMin : null;
       if (tr.coreLostTick === null && tr.initialCoreIds.size > 0 && (seatCoreAlive.get(tr.id) ?? 0) < tr.initialCoreIds.size) {
         tr.coreLostTick = world.time;
+        const missingTypes = new Set<string>();
+        for (const [cid, ctype] of tr.initialCoreTypes.entries()) {
+          if (!world.structures[cid]) missingTypes.add(ctype);
+        }
+        if (missingTypes.has("spawn")) tr.firstCoreLostType = "spawn";
+        else if (missingTypes.has("storage")) tr.firstCoreLostType = "storage";
+        else if (missingTypes.has("terminal")) tr.firstCoreLostType = "terminal";
+      }
+      if (tr.spawnLostTick === null && tr.initialSpawnIds.size > 0) {
+        for (const sid of tr.initialSpawnIds) {
+          if (!world.structures[sid]) {
+            tr.spawnLostTick = world.time;
+            break;
+          }
+        }
+      }
+      if (tr.allSpawnsLostTick === null && tr.initialSpawns > 0 && tr.spawnsRemaining === 0) {
+        tr.allSpawnsLostTick = world.time;
+      }
+      if (tr.storageLostTick === null && tr.initialStorageIds.size > 0) {
+        for (const sid of tr.initialStorageIds) {
+          if (!world.structures[sid]) {
+            tr.storageLostTick = world.time;
+            break;
+          }
+        }
+      }
+      if (tr.terminalLostTick === null && tr.initialTerminalIds.size > 0) {
+        for (const sid of tr.initialTerminalIds) {
+          if (!world.structures[sid]) {
+            tr.terminalLostTick = world.time;
+            break;
+          }
+        }
+      }
+      if (tr.lastTowerLostTick === null && tr.initialTowerIds.size > 0) {
+        let anyTowerStanding = false;
+        for (const sid in world.structures) {
+          const st = world.structures[sid];
+          if (st.ownerId === tr.id && st.structureType === "tower" && (!tr.homeRoom || st.pos.roomName === tr.homeRoom)) {
+            anyTowerStanding = true;
+            break;
+          }
+        }
+        if (!anyTowerStanding) tr.lastTowerLostTick = world.time;
       }
       if (
         tr.breachTick === null &&
@@ -1239,6 +1341,22 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       }
       if (coreLostTick === null && defTracker.coreLostTick !== null) {
         coreLostTick = defTracker.coreLostTick;
+        firstCoreLostType = defTracker.firstCoreLostType;
+      }
+      if (spawnLostTick === null && defTracker.spawnLostTick !== null) {
+        spawnLostTick = defTracker.spawnLostTick;
+      }
+      if (allSpawnsLostTick === null && defTracker.allSpawnsLostTick !== null) {
+        allSpawnsLostTick = defTracker.allSpawnsLostTick;
+      }
+      if (storageLostTick === null && defTracker.storageLostTick !== null) {
+        storageLostTick = defTracker.storageLostTick;
+      }
+      if (terminalLostTick === null && defTracker.terminalLostTick !== null) {
+        terminalLostTick = defTracker.terminalLostTick;
+      }
+      if (lastTowerLostTick === null && defTracker.lastTowerLostTick !== null) {
+        lastTowerLostTick = defTracker.lastTowerLostTick;
       }
     }
 
@@ -1340,10 +1458,21 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         terminationReason = "core_lost";
         return true;
       }
+      const applyEarlyDefenseOutcome = (): void => {
+        if (coreLostTick !== null || (initialBlueSpawns > 0 && blueSpawns === 0)) {
+          winner = primaryAttackerId;
+          outcome = initialBlueSpawns > 0 && blueSpawns === 0 ? "breached_spawn_lost" : "core_lost";
+        } else if (firstBreachTick === null) {
+          winner = defenderId;
+          outcome = "held";
+        } else {
+          winner = "draw";
+          outcome = "breached_survived";
+        }
+      };
       if (hasBotOpponent) {
         if (initialHostileSpawns > 0 && hostileSpawns === 0) {
-          winner = firstBreachTick === null && coreLostTick === null ? defenderId : "draw";
-          outcome = firstBreachTick === null && coreLostTick === null ? "held" : "breached_survived";
+          applyEarlyDefenseOutcome();
           terminationReason = "attacker_spawns_destroyed";
           return true;
         }
@@ -1355,8 +1484,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           lastHostileInDefenderRoomTick !== null &&
           world.time - lastHostileInDefenderRoomTick >= spec.defenseQuietTicks
         ) {
-          winner = firstBreachTick === null && coreLostTick === null ? defenderId : "draw";
-          outcome = firstBreachTick === null && coreLostTick === null ? "held" : "breached_survived";
+          applyEarlyDefenseOutcome();
           terminationReason = "attackers_withdrew";
           return true;
         }
@@ -1367,8 +1495,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         hostileSpawns === 0 &&
         !scheduler.hasPendingWaves(world.time, activeNukes)
       ) {
-        winner = firstBreachTick === null && coreLostTick === null ? defenderId : "draw";
-        outcome = firstBreachTick === null && coreLostTick === null ? "held" : "breached_survived";
+        applyEarlyDefenseOutcome();
         terminationReason = "raiders_eliminated";
         return true;
       }
@@ -1712,6 +1839,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       spawnsInitial: tr.initialSpawns,
       spawnsRemaining: tr.spawnsRemaining,
       coreLostTick: tr.coreLostTick,
+      firstCoreLostType: tr.firstCoreLostType,
+      spawnLostTick: tr.spawnLostTick,
+      allSpawnsLostTick: tr.allSpawnsLostTick,
+      storageLostTick: tr.storageLostTick,
+      terminalLostTick: tr.terminalLostTick,
+      lastTowerLostTick: tr.lastTowerLostTick,
       breachTick: tr.breachTick,
     };
   }
@@ -1802,7 +1935,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         netEfficiencyScore = Number((-500 - blueStructLost * 100 - redDmg * 0.001).toFixed(2));
         const breachNote = firstBreachTick ? `Rampart breached at tick ${firstBreachTick}; ` : "";
         const towerNote = towerDepletedTick ? `tower energy depleted at tick ${towerDepletedTick}; ` : "";
-        const endNote = outcome === "core_lost" ? `core lost at tick ${coreLostTick ?? world.time}.` : `all spawns destroyed at tick ${world.time}.`;
+        const endNote =
+          outcome === "core_lost"
+            ? `core lost (${firstCoreLostType ?? "core"}) at tick ${coreLostTick ?? world.time}.`
+            : `all spawns destroyed at tick ${allSpawnsLostTick ?? world.time}.`;
         failureDiagnosis = `${breachNote}${towerNote}${endNote}`;
       } else {
         netEfficiencyScore = Number((100 + blueDmg * 0.01 - blueStructLost * 150 - blueTowerEnergy * 0.05).toFixed(2));
@@ -1937,6 +2073,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       firstRampartLostTick,
       firstLineRampartLostTick,
       coreLostTick,
+      firstCoreLostType,
+      spawnLostTick,
+      allSpawnsLostTick,
+      storageLostTick,
+      terminalLostTick,
+      lastTowerLostTick,
       structuresLostByType,
       lowestRampartHits: lastLowestRampartHits,
       lowestLineRampartHits: lastLowestLineRampartHits,
@@ -1948,9 +2090,14 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       safeModeTicks,
       attackerLosses,
       defenderCpu,
+      entryRank: spec.entryRank ?? null,
       entryX: spec.entryX ?? null,
       entryY: spec.entryY ?? null,
       entryReason: spec.entryReason ?? null,
+      secondaryEntryRank: spec.secondaryEntryRank ?? null,
+      secondaryEntryX: spec.secondaryEntryX ?? null,
+      secondaryEntryY: spec.secondaryEntryY ?? null,
+      secondaryEntryReason: spec.secondaryEntryReason ?? null,
       controllerDowngradeDelta,
       controllerUpgradeBlocked,
       ...(terrainStitches.length > 0 ? { terrainStitches } : {}),
@@ -1973,6 +2120,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     firstRampartLostTick,
     firstLineRampartLostTick,
     coreLostTick,
+    firstCoreLostType,
+    spawnLostTick,
+    allSpawnsLostTick,
+    storageLostTick,
+    terminalLostTick,
+    lastTowerLostTick,
     structuresLostByType,
     lowestRampartHits: lastLowestRampartHits,
     lowestLineRampartHits: lastLowestLineRampartHits,
@@ -1984,9 +2137,14 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     safeModeTicks,
     attackerLosses,
     defenderCpu,
+    entryRank: spec.entryRank ?? null,
     entryX: spec.entryX ?? null,
     entryY: spec.entryY ?? null,
     entryReason: spec.entryReason ?? null,
+    secondaryEntryRank: spec.secondaryEntryRank ?? null,
+    secondaryEntryX: spec.secondaryEntryX ?? null,
+    secondaryEntryY: spec.secondaryEntryY ?? null,
+    secondaryEntryReason: spec.secondaryEntryReason ?? null,
     controllerDowngradeDelta,
     controllerUpgradeBlocked,
     matchKey: spec.matchKey ?? null,

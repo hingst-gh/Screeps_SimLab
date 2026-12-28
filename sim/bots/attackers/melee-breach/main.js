@@ -75,9 +75,11 @@ function isWalkableStruct(s) {
   return false;
 }
 
-function buildGeom(room, side) {
+function buildGeom(room, side, targetOrder) {
+  var orderKey = Array.isArray(targetOrder) && targetOrder.length >= 4 ? targetOrder.join(",") : "default";
   var structs = room.find(FIND_STRUCTURES);
   if (geomCache && geomCache.roomName === room.name && geomCache.side === side &&
+      geomCache.orderKey === orderKey &&
       geomCache.structCount === structs.length && Game.time - geomCache.tick < 25) {
     return geomCache;
   }
@@ -213,12 +215,12 @@ function buildGeom(room, side) {
     return false;
   };
 
+  var coreOrder = Array.isArray(targetOrder) && targetOrder.length >= 4
+    ? targetOrder
+    : [STRUCTURE_SPAWN, STRUCTURE_TOWER, STRUCTURE_STORAGE, STRUCTURE_TERMINAL];
   var corePrio = function (st) {
-    if (st === STRUCTURE_SPAWN) return 0;
-    if (st === STRUCTURE_TOWER) return 1;
-    if (st === STRUCTURE_STORAGE) return 2;
-    if (st === STRUCTURE_TERMINAL) return 3;
-    return 4;
+    var idx = coreOrder.indexOf(st);
+    return idx >= 0 ? idx : 4;
   };
 
   var reachableCores = [];
@@ -243,6 +245,8 @@ function buildGeom(room, side) {
   geomCache = {
     roomName: room.name,
     side: side,
+    orderKey: orderKey,
+    corePrio: corePrio,
     structCount: structs.length,
     tick: Game.time,
     standable: standable,
@@ -422,7 +426,7 @@ module.exports.loop = function () {
     else stallByCreep[c.name] = 0;
     lastPosByCreep[c.name] = curKey;
 
-    if (c.getActiveBodyparts(ATTACK) > 0) attackers.push(c);
+    if (c.getActiveBodyparts(ATTACK) > 0 || c.getActiveBodyparts(WORK) > 0) attackers.push(c);
     else healers.push(c);
   }
   if (all.length === 0) return;
@@ -516,7 +520,20 @@ module.exports.loop = function () {
     }
   }
 
-  var geom = targetRoom ? buildGeom(targetRoom, side) : null;
+  var leadCreep = attackers[0] || all[0];
+  var bestWaveNum = -1;
+  var wavePool = attackers.length > 0 ? attackers : all;
+  for (var wli = 0; wli < wavePool.length; wli++) {
+    var wm = wavePool[wli].name.match(/_w(\d+)/);
+    var wn = wm ? Number(wm[1]) : 0;
+    if (wn >= bestWaveNum) {
+      bestWaveNum = wn;
+      leadCreep = wavePool[wli];
+    }
+  }
+  var leadInfo = getTargetInfo(leadCreep.name, plan);
+  var leadSide = leadInfo.side || side;
+  var geom = targetRoom ? buildGeom(targetRoom, leadSide, plan.targetOrder) : null;
   var occupied = new Uint8Array(2500);
   if (targetRoom) {
     var allRoomCreeps = targetRoom.find(FIND_CREEPS);
@@ -528,18 +545,6 @@ module.exports.loop = function () {
   // Build ordered target list for active attackers using the newest wave's assigned target.
   var targetOrder = [];
   if (geom) {
-    var leadCreep = attackers[0] || all[0];
-    var bestWaveNum = -1;
-    var wavePool = attackers.length > 0 ? attackers : all;
-    for (var wli = 0; wli < wavePool.length; wli++) {
-      var wm = wavePool[wli].name.match(/_w(\d+)/);
-      var wn = wm ? Number(wm[1]) : 0;
-      if (wn >= bestWaveNum) {
-        bestWaveNum = wn;
-        leadCreep = wavePool[wli];
-      }
-    }
-    var leadInfo = getTargetInfo(leadCreep.name, plan);
     var tp = (leadInfo.x !== null && leadInfo.y !== null) ? leadInfo : (plan.targetPos || null);
     var refPos = (leadCreep && leadCreep.room.name === targetRoomName) ? leadCreep.pos : (tp || { x: 25, y: 25 });
     if (geom.reachableCores.length > 0) {
@@ -624,9 +629,13 @@ module.exports.loop = function () {
 
   // Opportunistic target lookup for an attacker blocked from its assigned slot.
   var findAdjacentAttackTarget = function (ac) {
-    var nearHostiles = ac.pos.findInRange(FIND_HOSTILE_CREEPS, 1);
-    if (nearHostiles.length > 0) return nearHostiles[0];
+    if (ac.getActiveBodyparts(ATTACK) > 0) {
+      var nearHostiles = ac.pos.findInRange(FIND_HOSTILE_CREEPS, 1);
+      if (nearHostiles.length > 0) return nearHostiles[0];
+    }
     var nearStructs = ac.pos.findInRange(FIND_STRUCTURES, 1);
+    var bestCore = null;
+    var bestCorePr = 99;
     var bestB = null;
     for (var si = 0; si < nearStructs.length; si++) {
       var st = nearStructs[si];
@@ -634,18 +643,23 @@ module.exports.loop = function () {
       if (st.my) continue;
       if (st.structureType === STRUCTURE_SPAWN || st.structureType === STRUCTURE_TOWER ||
           st.structureType === STRUCTURE_STORAGE || st.structureType === STRUCTURE_TERMINAL) {
-        return st;
+        var pr = geom ? geom.corePrio(st.structureType) : 4;
+        if (!bestCore || pr < bestCorePr || (pr === bestCorePr && st.hits < bestCore.hits)) {
+          bestCore = st;
+          bestCorePr = pr;
+        }
+        continue;
       }
       if (st.structureType === STRUCTURE_RAMPART || st.structureType === STRUCTURE_WALL || (st.owner && !st.my)) {
         if (!bestB || st.hits < bestB.hits) bestB = st;
       }
     }
-    return bestB;
+    return bestCore || bestB;
   };
 
   var moveTowardExit = function (cr, exitSide) {
-    var pOut = exitDirForSide(exitSide || side);
-    if (exitSide === side && geom && stepByDistField(cr, geom, geom.distToExit, occupied)) return;
+    var pOut = exitDirForSide(exitSide || leadSide);
+    if (geom && exitSide === geom.side && stepByDistField(cr, geom, geom.distToExit, occupied)) return;
     cr.move(pOut);
   };
 
@@ -666,16 +680,22 @@ module.exports.loop = function () {
         stepEnterTarget(a, targetRoomName, pSide, geom, occupied, pi * 2);
       } else {
         var asgn = assignment[a.name];
+        var hasAtk = a.getActiveBodyparts(ATTACK) > 0;
+        var hasWork = a.getActiveBodyparts(WORK) > 0;
         var didAttack = false;
         if (asgn && asgn.target) {
           if (a.pos.isNearTo(asgn.target)) {
-            a.attack(asgn.target);
+            if (!hasAtk && hasWork) a.dismantle(asgn.target);
+            else a.attack(asgn.target);
             didAttack = true;
           }
         }
         if (!didAttack) {
           var opp = findAdjacentAttackTarget(a);
-          if (opp) a.attack(opp);
+          if (opp) {
+            if (!hasAtk && hasWork) a.dismantle(opp);
+            else a.attack(opp);
+          }
         }
         if (asgn && asgn.slot && (a.pos.x !== asgn.slot.x || a.pos.y !== asgn.slot.y) && a.fatigue === 0) {
           var waitForHealer = h2 && h2.room.name === targetRoomName && !a.pos.inRangeTo(h2, 2) && (stallByCreep[a.name] || 0) < 2;

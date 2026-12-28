@@ -80,8 +80,10 @@ function isWalkableStruct(s) {
   return false;
 }
 
-function buildGeom(room, side) {
-  if (geomCache && geomCache.roomName === room.name && geomCache.side === side && Game.time - geomCache.tick < 15) {
+function buildGeom(room, side, targetOrder) {
+  var orderKey = Array.isArray(targetOrder) && targetOrder.length >= 4 ? targetOrder.join(",") : "default";
+  if (geomCache && geomCache.roomName === room.name && geomCache.side === side &&
+      geomCache.orderKey === orderKey && Game.time - geomCache.tick < 15) {
     var intact = true;
     for (var vi = 0; vi < geomCache.watchIds.length; vi++) {
       if (!Game.getObjectById(geomCache.watchIds[vi])) {
@@ -237,12 +239,12 @@ function buildGeom(room, side) {
     return false;
   };
 
+  var coreOrder = Array.isArray(targetOrder) && targetOrder.length >= 4
+    ? targetOrder
+    : [STRUCTURE_SPAWN, STRUCTURE_TOWER, STRUCTURE_STORAGE, STRUCTURE_TERMINAL];
   var corePrio = function (st) {
-    if (st === STRUCTURE_SPAWN) return 0;
-    if (st === STRUCTURE_TOWER) return 1;
-    if (st === STRUCTURE_STORAGE) return 2;
-    if (st === STRUCTURE_TERMINAL) return 3;
-    return 4;
+    var idx = coreOrder.indexOf(st);
+    return idx >= 0 ? idx : 4;
   };
 
   var reachableCores = [];
@@ -276,6 +278,8 @@ function buildGeom(room, side) {
   geomCache = {
     roomName: room.name,
     side: side,
+    orderKey: orderKey,
+    corePrio: corePrio,
     tick: Game.time,
     watchIds: watchIds,
     standable: standable,
@@ -504,7 +508,19 @@ module.exports.loop = function () {
   }
   var safeMode = Game.time < safeModeUntilTick;
 
-  var geom = targetRoom ? buildGeom(targetRoom, side) : null;
+  var leadName = all[0].name;
+  var bestWaveNum = -1;
+  for (var wli = 0; wli < all.length; wli++) {
+    var wm = all[wli].name.match(/_w(\d+)/);
+    var wn = wm ? Number(wm[1]) : 0;
+    if (wn >= bestWaveNum) {
+      bestWaveNum = wn;
+      leadName = all[wli].name;
+    }
+  }
+  var leadInfo = getTargetInfo(leadName, plan);
+  var leadSide = leadInfo.side || side;
+  var geom = targetRoom ? buildGeom(targetRoom, leadSide, plan.targetOrder) : null;
   var occupied = new Uint8Array(2500);
   var hostileCreeps = [];
   if (targetRoom) {
@@ -519,17 +535,6 @@ module.exports.loop = function () {
   // Pick attack target order once per tick using the newest wave's assigned target.
   var targetList = [];
   if (geom) {
-    var leadName = all[0].name;
-    var bestWaveNum = -1;
-    for (var wli = 0; wli < all.length; wli++) {
-      var wm = all[wli].name.match(/_w(\d+)/);
-      var wn = wm ? Number(wm[1]) : 0;
-      if (wn >= bestWaveNum) {
-        bestWaveNum = wn;
-        leadName = all[wli].name;
-      }
-    }
-    var leadInfo = getTargetInfo(leadName, plan);
     var tp = (leadInfo.x !== null && leadInfo.y !== null) ? leadInfo : (plan.targetPos || null);
     if (geom.reachableCores.length > 0) {
       geom.reachableCores.sort(function (a, b) {
@@ -723,7 +728,7 @@ module.exports.loop = function () {
       for (var ri = 0; ri < list.length; ri++) {
         var rcr = list[ri];
         if (rcr.room.name === targetRoomName) {
-          if (qSide === side && geom && step1x1(rcr, geom, geom.distToExit, occupied)) continue;
+          if (geom && qSide === geom.side && step1x1(rcr, geom, geom.distToExit, occupied)) continue;
           rcr.move(qOutDir);
         } else {
           stepRetreatStaging(rcr, qSide, gi * 4 + ri);

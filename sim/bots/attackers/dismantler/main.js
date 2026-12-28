@@ -75,9 +75,11 @@ function isWalkableStruct(s) {
   return false;
 }
 
-function buildGeom(room, side) {
+function buildGeom(room, side, targetOrder) {
+  var orderKey = Array.isArray(targetOrder) && targetOrder.length >= 4 ? targetOrder.join(",") : "default";
   var structs = room.find(FIND_STRUCTURES);
   if (geomCache && geomCache.roomName === room.name && geomCache.side === side &&
+      geomCache.orderKey === orderKey &&
       geomCache.structCount === structs.length && Game.time - geomCache.tick < 25) {
     return geomCache;
   }
@@ -205,12 +207,12 @@ function buildGeom(room, side) {
     return false;
   };
 
+  var coreOrder = Array.isArray(targetOrder) && targetOrder.length >= 4
+    ? targetOrder
+    : [STRUCTURE_SPAWN, STRUCTURE_TOWER, STRUCTURE_STORAGE, STRUCTURE_TERMINAL];
   var corePrio = function (st) {
-    if (st === STRUCTURE_SPAWN) return 0;
-    if (st === STRUCTURE_TOWER) return 1;
-    if (st === STRUCTURE_STORAGE) return 2;
-    if (st === STRUCTURE_TERMINAL) return 3;
-    return 4;
+    var idx = coreOrder.indexOf(st);
+    return idx >= 0 ? idx : 4;
   };
 
   var reachableCores = [];
@@ -235,6 +237,8 @@ function buildGeom(room, side) {
   geomCache = {
     roomName: room.name,
     side: side,
+    orderKey: orderKey,
+    corePrio: corePrio,
     structCount: structs.length,
     tick: Game.time,
     standable: standable,
@@ -413,7 +417,7 @@ module.exports.loop = function () {
     else stallByCreep[c.name] = 0;
     lastPosByCreep[c.name] = curKey;
 
-    if (c.getActiveBodyparts(WORK) > 0) workers.push(c);
+    if (c.getActiveBodyparts(WORK) > 0 || c.getActiveBodyparts(ATTACK) > 0) workers.push(c);
     else healers.push(c);
   }
   if (all.length === 0) return;
@@ -504,7 +508,20 @@ module.exports.loop = function () {
     }
   }
 
-  var geom = targetRoom ? buildGeom(targetRoom, side) : null;
+  var leadCreep = workers[0] || all[0];
+  var bestWaveNum = -1;
+  var wavePool = workers.length > 0 ? workers : all;
+  for (var wli = 0; wli < wavePool.length; wli++) {
+    var wm = wavePool[wli].name.match(/_w(\d+)/);
+    var wn = wm ? Number(wm[1]) : 0;
+    if (wn >= bestWaveNum) {
+      bestWaveNum = wn;
+      leadCreep = wavePool[wli];
+    }
+  }
+  var leadInfo = getTargetInfo(leadCreep.name, plan);
+  var leadSide = leadInfo.side || side;
+  var geom = targetRoom ? buildGeom(targetRoom, leadSide, plan.targetOrder) : null;
   var occupied = new Uint8Array(2500);
   if (targetRoom) {
     var allRoomCreeps = targetRoom.find(FIND_CREEPS);
@@ -515,18 +532,6 @@ module.exports.loop = function () {
 
   var targetOrder = [];
   if (geom) {
-    var leadCreep = workers[0] || all[0];
-    var bestWaveNum = -1;
-    var wavePool = workers.length > 0 ? workers : all;
-    for (var wli = 0; wli < wavePool.length; wli++) {
-      var wm = wavePool[wli].name.match(/_w(\d+)/);
-      var wn = wm ? Number(wm[1]) : 0;
-      if (wn >= bestWaveNum) {
-        bestWaveNum = wn;
-        leadCreep = wavePool[wli];
-      }
-    }
-    var leadInfo = getTargetInfo(leadCreep.name, plan);
     var tp = (leadInfo.x !== null && leadInfo.y !== null) ? leadInfo : (plan.targetPos || null);
     var refPos = (leadCreep && leadCreep.room.name === targetRoomName) ? leadCreep.pos : (tp || { x: 25, y: 25 });
     if (geom.reachableCores.length > 0) {
@@ -608,24 +613,31 @@ module.exports.loop = function () {
 
   var findAdjacentDismantleTarget = function (wc) {
     var nearStructs = wc.pos.findInRange(FIND_STRUCTURES, 1);
+    var bestCore = null;
+    var bestCorePr = 99;
     var bestB = null;
     for (var si = 0; si < nearStructs.length; si++) {
       var st = nearStructs[si];
       if (st.hits <= 0 || st.structureType === STRUCTURE_CONTROLLER || st.my) continue;
       if (st.structureType === STRUCTURE_SPAWN || st.structureType === STRUCTURE_TOWER ||
           st.structureType === STRUCTURE_STORAGE || st.structureType === STRUCTURE_TERMINAL) {
-        return st;
+        var pr = geom ? geom.corePrio(st.structureType) : 4;
+        if (!bestCore || pr < bestCorePr || (pr === bestCorePr && st.hits < bestCore.hits)) {
+          bestCore = st;
+          bestCorePr = pr;
+        }
+        continue;
       }
       if (st.structureType === STRUCTURE_RAMPART || st.structureType === STRUCTURE_WALL || (st.owner && !st.my)) {
         if (!bestB || st.hits < bestB.hits) bestB = st;
       }
     }
-    return bestB;
+    return bestCore || bestB;
   };
 
   var moveTowardExit = function (cr, exitSide) {
-    var pOut = exitDirForSide(exitSide || side);
-    if (exitSide === side && geom && stepByDistField(cr, geom, geom.distToExit, occupied)) return;
+    var pOut = exitDirForSide(exitSide || leadSide);
+    if (geom && exitSide === geom.side && stepByDistField(cr, geom, geom.distToExit, occupied)) return;
     cr.move(pOut);
   };
 
@@ -645,14 +657,23 @@ module.exports.loop = function () {
         stepEnterTarget(w, targetRoomName, pSide, geom, occupied, pi * 2);
       } else {
         var asgn = assignment[w.name];
+        var hasWork = w.getActiveBodyparts(WORK) > 0;
+        var hasAtk = w.getActiveBodyparts(ATTACK) > 0;
         var didWork = false;
         if (asgn && asgn.target && w.pos.isNearTo(asgn.target)) {
-          w.dismantle(asgn.target);
+          if (hasWork) w.dismantle(asgn.target);
+          else if (hasAtk) w.attack(asgn.target);
           didWork = true;
         }
         if (!didWork) {
           var opp = findAdjacentDismantleTarget(w);
-          if (opp) w.dismantle(opp);
+          if (opp) {
+            if (hasWork) w.dismantle(opp);
+            else if (hasAtk) w.attack(opp);
+          } else if (hasAtk) {
+            var nearHost = w.pos.findInRange(FIND_HOSTILE_CREEPS, 1);
+            if (nearHost.length > 0) w.attack(nearHost[0]);
+          }
         }
         if (asgn && asgn.slot && (w.pos.x !== asgn.slot.x || w.pos.y !== asgn.slot.y) && w.fatigue === 0) {
           var waitForHealer = h2 && h2.room.name === targetRoomName && !w.pos.inRangeTo(h2, 2) && (stallByCreep[w.name] || 0) < 2;

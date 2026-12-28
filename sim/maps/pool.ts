@@ -34,6 +34,67 @@ export interface LoadedMapPool {
 export interface TerrainFileData {
   room: string;
   terrain: string;
+  tags?: RoomShapeTag[];
+}
+
+export function inferTerrainShapeTags(terrainEncoded: string): RoomShapeTag[] {
+  const tags: RoomShapeTag[] = [];
+  const isWall = (x: number, y: number): boolean => {
+    const code = terrainEncoded.charCodeAt(y * 50 + x) - 48;
+    return (code & 1) !== 0;
+  };
+  let exits = 0;
+  for (let k = 1; k <= 48; k++) {
+    if (!isWall(k, 0)) { exits++; break; }
+  }
+  for (let k = 1; k <= 48; k++) {
+    if (!isWall(k, 49)) { exits++; break; }
+  }
+  for (let k = 1; k <= 48; k++) {
+    if (!isWall(0, k)) { exits++; break; }
+  }
+  for (let k = 1; k <= 48; k++) {
+    if (!isWall(49, k)) { exits++; break; }
+  }
+  if (exits === 1) tags.push("one_exit");
+  else if (exits === 2) tags.push("two_exits");
+  else if (exits === 3) tags.push("three_exits");
+  else if (exits === 4) tags.push("four_exits");
+
+  let wallCount = 0;
+  let walkableCount = 0;
+  let swampCount = 0;
+  let chokeCount = 0;
+  for (let y = 1; y <= 48; y++) {
+    for (let x = 1; x <= 48; x++) {
+      const code = terrainEncoded.charCodeAt(y * 50 + x) - 48;
+      if ((code & 1) !== 0) {
+        wallCount++;
+      } else {
+        walkableCount++;
+        if ((code & 2) !== 0) swampCount++;
+        let adjWalls = 0;
+        if (isWall(x - 1, y)) adjWalls++;
+        if (isWall(x + 1, y)) adjWalls++;
+        if (isWall(x, y - 1)) adjWalls++;
+        if (isWall(x, y + 1)) adjWalls++;
+        if (adjWalls >= 2) chokeCount++;
+      }
+    }
+  }
+  if (swampCount / Math.max(1, walkableCount) >= 0.28) {
+    tags.push("heavy_swamp");
+  }
+  const wallRatio = wallCount / 2304;
+  const chokeFrac = chokeCount / Math.max(1, walkableCount);
+  if (wallRatio >= 0.45) {
+    tags.push("little_building_room");
+  } else if (wallRatio >= 0.25 || chokeFrac >= 0.35) {
+    tags.push("narrow_corridors");
+  } else {
+    tags.push("open_ground");
+  }
+  return Array.from(new Set(tags));
 }
 
 export interface LoadedTerrainMap {
@@ -142,11 +203,15 @@ export function loadMapPool(
       const full = join(absDir, file);
       const raw = JSON.parse(readFileSync(full, "utf8")) as TerrainFileData;
       if (!raw || typeof raw.room !== "string" || !raw.room.trim()) continue;
+      const tags =
+        Array.isArray(raw.tags) && raw.tags.length > 0
+          ? validateShapeTags(raw.tags, raw.room)
+          : inferTerrainShapeTags(raw.terrain);
       const entry: MapPoolEntry = {
         id: raw.room,
         source: "terrain-file",
         centerRoom: DEFAULT_CENTER_ROOM,
-        tags: ["open_ground"],
+        tags,
         holdout: isHoldoutId(raw.room),
         terrainFile: full,
       };
