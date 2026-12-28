@@ -17,6 +17,14 @@ import { resolveForeignSegments, resolveTick } from "../engine/tickResolver.ts";
 import { CPU_MODEL_VERSION } from "../engine/cpuModel.ts";
 import { isUsingPathfinderFallback } from "../engine/pathfinder.ts";
 import {
+  captureWorldSnapshot,
+  loadSnapshotFile,
+  restoreWorldSnapshot,
+  saveSnapshotFile,
+  type WorldSnapshot,
+} from "../engine/snapshot.ts";
+import { extractMeasures } from "../scenarios/loader.ts";
+import {
   applyInterRoomMoves,
   applyRefereeObjectsToWorld,
   diffRoomStates,
@@ -207,6 +215,8 @@ export interface MatchResult {
   controllerDowngradeDelta?: number;
   controllerUpgradeBlocked?: number;
   containmentLevel?: string;
+  savedStatePath?: string;
+  measuredValues?: Record<string, any>;
 }
 
 export interface RunMatchOptions {
@@ -358,21 +368,38 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const watchdogMs = spec.watchdogMs ?? DEFAULT_WATCHDOG_MS;
   const shadowEvery = spec.shadowEvery && spec.shadowEvery > 0 ? spec.shadowEvery : 0;
 
-  const world = createWorldState(spec.seed, {
-    enableInvaders: spec.enableInvaders ?? false,
-    enableKeepers: spec.enableKeepers ?? false,
-    enableDecay: spec.enableDecay ?? false,
-  });
+  let loadedSnap: WorldSnapshot | null = null;
+  let world: WorldState;
+  if (spec.fromState) {
+    loadedSnap = loadSnapshotFile(spec.fromState);
+    world = restoreWorldSnapshot(loadedSnap);
+    if (spec.enableInvaders !== undefined) world.config.enableInvaders = spec.enableInvaders;
+    if (spec.enableKeepers !== undefined) world.config.enableKeepers = spec.enableKeepers;
+    if (spec.enableDecay !== undefined) world.config.enableDecay = spec.enableDecay;
+  } else {
+    world = createWorldState(spec.seed, {
+      enableInvaders: spec.enableInvaders ?? false,
+      enableKeepers: spec.enableKeepers ?? false,
+      enableDecay: spec.enableDecay ?? false,
+    });
+  }
 
   // Create factions first so room loading / base stamps can reference faction metadata cleanly.
   const defenderFaction = spec.factions.find((f) => f.id === "blue") ?? spec.factions[0];
   const defenderId = defenderFaction?.id ?? "blue";
   const seededMemoryByFaction = new Map<string, Record<string, any>>();
   for (const f of spec.factions) {
-    world.factions[f.id] = createFactionState(f.id, f.username, {
-      allyIds: f.allyIds,
-      cpuLimit: f.cpuLimit,
-    });
+    if (!world.factions[f.id]) {
+      world.factions[f.id] = createFactionState(f.id, f.username, {
+        allyIds: f.allyIds,
+        cpuLimit: f.cpuLimit,
+      });
+    } else {
+      const existing = world.factions[f.id];
+      existing.username = f.username;
+      if (f.allyIds !== undefined) existing.allyIds = [...f.allyIds];
+      if (f.cpuLimit !== undefined) existing.cpuLimit = f.cpuLimit;
+    }
     const fac = world.factions[f.id];
     if (f.cpuBucket !== undefined) fac.cpuBucket = f.cpuBucket;
     if (f.gcl !== undefined) fac.gcl = normalizeGcl(f.gcl);
@@ -387,9 +414,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
   }
 
-  let effectiveRoomName = spec.roomName;
+  let effectiveRoomName = spec.roomName || Object.keys(world.rooms)[0] || "W2N2";
   let loadedStamp: StampedLoadInfo | undefined;
-  const needsPool = Boolean(spec.base || spec.mapId || spec.factions.some((f) => f.basePath));
+  const needsPool = !loadedSnap && Boolean(spec.base || spec.mapId || spec.factions.some((f) => f.basePath));
   const pool: LoadedMapPool | null = needsPool
     ? loadMapPool(spec.mapPoolPath ?? DEFAULT_MAP_POOL_PATH, spec.terrainDir)
     : null;
@@ -425,7 +452,15 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   };
 
   // Phase A: Load all explicit / stamped rooms (clearing any prior objects in the target room).
-  if (spec.base && pool) {
+  if (loadedSnap) {
+    for (const rn of Object.keys(world.rooms)) pinnedRooms.add(rn);
+    for (const bp of spec.rooms) {
+      if (!world.rooms[bp.roomName]) {
+        loadRoomBlueprint(world, bp, { clearExisting: true });
+        pinnedRooms.add(bp.roomName);
+      }
+    }
+  } else if (spec.base && pool) {
     const baseStamp = loadBaseStamp(spec.base);
     const rampartPaths = spec.ramparts
       ? Array.isArray(spec.ramparts)
@@ -492,9 +527,14 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   }
 
   for (const f of spec.factions) {
-    if (!f.basePath || !pool) continue;
+    if (loadedSnap || !f.basePath || !pool) continue;
     const fBase = loadBaseStamp(f.basePath);
-    const fOverlays = f.rampartsPath ? [loadRampartOverlay(f.rampartsPath)] : [];
+    const fRampPaths = f.rampartsPath
+      ? Array.isArray(f.rampartsPath)
+        ? f.rampartsPath
+        : [f.rampartsPath]
+      : [];
+    const fOverlays = fRampPaths.map((rp) => loadRampartOverlay(rp));
     const applied = applyBaseStampAndOverlays(pool, fBase, f.id, fOverlays, {
       centerRoom: f.roomName,
     });
@@ -663,6 +703,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   let containmentLevel: string | undefined;
   for (const f of spec.factions) {
     const initMem = seededMemoryByFaction.get(f.id);
+    const initRngState = typeof loadedSnap?.meta?.driverRngStates?.[f.id] === "number"
+      ? loadedSnap.meta.driverRngStates[f.id]
+      : undefined;
     let drv: BotDriver;
     if (f.kind === "cjs") {
       if (!f.botPath) throw new Error(`Faction ${f.id} kind=cjs missing botPath`);
@@ -692,6 +735,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           world,
           weights: f.weights,
           initialMemory: initMem,
+          initialRngState: initRngState,
           quiet: true,
           cpuMode,
           globalResetAtTicks: f.globalResetAtTicks,
@@ -705,6 +749,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           world,
           weights: f.weights,
           initialMemory: initMem,
+          initialRngState: initRngState,
           quiet: true,
           timeoutMs: watchdogMs,
           cpuMode,
@@ -885,6 +930,25 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const runIndex = opts.runIndex ?? 1;
   const totalRuns = opts.totalRuns ?? 1;
   let engineTimeMs = 0;
+  const startTime = world.time;
+  let savedStatePath: string | undefined;
+
+  const captureAndSaveState = (): void => {
+    if (!spec.saveState?.path || savedStatePath) return;
+    const driverRngStates: Record<string, number> = {};
+    for (const drv of drivers) {
+      drv.flushMemory?.(world);
+      const rs = drv.getRngState?.();
+      if (typeof rs === "number") driverRngStates[drv.factionId] = rs;
+    }
+    const snap = captureWorldSnapshot(world, {
+      scenarioName: spec.name,
+      roomName: effectiveRoomName,
+      savedAfterTick: world.time - 1,
+      driverRngStates,
+    });
+    savedStatePath = saveSnapshotFile(spec.saveState.path, snap);
+  };
 
   const recorder = opts.record
     ? new MatchRecorder({
@@ -1246,12 +1310,34 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       });
     }
 
-    if (spec.goal === "defense" && !spec.disableEarlyStop) {
+    if (spec.saveState?.tick !== undefined && !savedStatePath && world.time === spec.saveState.tick + 1) {
+      captureAndSaveState();
+    }
+
+    if (spec.endConditions?.stopAtRcl !== undefined && rcl >= spec.endConditions.stopAtRcl) {
+      winner = defenderId;
+      outcome = "goal_reached";
+      terminationReason = `reached_rcl_${spec.endConditions.stopAtRcl}`;
+      return true;
+    }
+
+    if (spec.goal === "defense" && !spec.disableEarlyStop && !spec.endConditions?.disableEarlyStop) {
       const activeNukes = Object.keys(world.nukes).length;
-      if ((initialBlueSpawns > 0 && blueSpawns === 0) || (spec.suite === "siege" && coreLostTick !== null)) {
+      const stopOnCoreLost = spec.endConditions?.stopOnCoreLost ?? spec.stopOnCoreLost ?? (spec.suite !== "siege");
+      const stopOnAllSpawnsLost =
+        spec.endConditions?.stopOnAllSpawnsLost ?? (spec.suite !== "siege" || stopOnCoreLost);
+      const stopOnRaidersEliminated = spec.endConditions?.stopOnRaidersEliminated ?? true;
+      const stopOnAttackersWithdrew = spec.endConditions?.stopOnAttackersWithdrew ?? true;
+      if (stopOnAllSpawnsLost && initialBlueSpawns > 0 && blueSpawns === 0) {
         winner = primaryAttackerId;
-        outcome = blueSpawns === 0 ? "breached_spawn_lost" : "core_lost";
-        terminationReason = blueSpawns === 0 ? "all_spawns_destroyed" : "core_lost";
+        outcome = "breached_spawn_lost";
+        terminationReason = "all_spawns_destroyed";
+        return true;
+      }
+      if (stopOnCoreLost && spec.suite === "siege" && coreLostTick !== null) {
+        winner = primaryAttackerId;
+        outcome = "core_lost";
+        terminationReason = "core_lost";
         return true;
       }
       if (hasBotOpponent) {
@@ -1262,6 +1348,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           return true;
         }
         if (
+          stopOnAttackersWithdrew &&
           spec.defenseQuietTicks &&
           spec.defenseQuietTicks > 0 &&
           hostileFirstEntryTick !== null &&
@@ -1273,7 +1360,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           terminationReason = "attackers_withdrew";
           return true;
         }
-      } else if (hostileAlive === 0 && hostilePowerAlive === 0 && hostileSpawns === 0 && !scheduler.hasPendingWaves(world.time, activeNukes)) {
+      } else if (
+        stopOnRaidersEliminated &&
+        hostileAlive === 0 &&
+        hostilePowerAlive === 0 &&
+        hostileSpawns === 0 &&
+        !scheduler.hasPendingWaves(world.time, activeNukes)
+      ) {
         winner = firstBreachTick === null && coreLostTick === null ? defenderId : "draw";
         outcome = firstBreachTick === null && coreLostTick === null ? "held" : "breached_survived";
         terminationReason = "raiders_eliminated";
@@ -1286,18 +1379,34 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         terminationReason = "blue_wiped";
         return true;
       }
-    } else if (spec.goal === "arena") {
-      if (initialRedSpawns > 0 && redSpawns === 0) {
-        winner = defenderId;
-        outcome = "victory";
-        terminationReason = "enemy_spawns_destroyed";
-        return true;
-      }
-      if (initialBlueSpawns > 0 && blueSpawns === 0) {
-        winner = primaryAttackerId;
-        outcome = "defeat";
-        terminationReason = "blue_spawns_destroyed";
-        return true;
+    } else if (spec.goal === "arena" && !spec.disableEarlyStop && !spec.endConditions?.disableEarlyStop) {
+      const contenders = spec.factions.filter((f) => (seatTrackers.get(f.id)?.initialSpawns ?? 0) > 0);
+      if (contenders.length > 2) {
+        const aliveContenders = contenders.filter((f) => (seatTrackers.get(f.id)?.spawnsRemaining ?? 0) > 0);
+        if (aliveContenders.length <= 1) {
+          if (aliveContenders.length === 1) {
+            winner = aliveContenders[0].id;
+            outcome = winner === defenderId ? "victory" : "defeat";
+          } else {
+            winner = "draw";
+            outcome = "draw";
+          }
+          terminationReason = "last_seat_standing";
+          return true;
+        }
+      } else {
+        if (initialRedSpawns > 0 && redSpawns === 0) {
+          winner = defenderId;
+          outcome = "victory";
+          terminationReason = "enemy_spawns_destroyed";
+          return true;
+        }
+        if (initialBlueSpawns > 0 && blueSpawns === 0) {
+          winner = primaryAttackerId;
+          outcome = "defeat";
+          terminationReason = "blue_spawns_destroyed";
+          return true;
+        }
       }
     }
     return false;
@@ -1541,12 +1650,15 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         saveSnap("final");
       }
     }
+    if (spec.saveState && !savedStatePath && spec.saveState.tick === undefined) {
+      captureAndSaveState();
+    }
   } finally {
     for (const drv of drivers) drv.dispose?.();
   }
 
   const durationMs = Number((performance.now() - startWall).toFixed(2));
-  const ticksRun = world.time - 1;
+  const ticksRun = Math.max(0, world.time - startTime);
   const ticksPerSec = Number((ticksRun / Math.max(0.001, durationMs / 1000)).toFixed(1));
   const blue = world.factions[defenderId];
   const red = world.factions[primaryAttackerId];
@@ -1751,7 +1863,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     Object.values(world.factions).reduce((acc, f) => acc + f.ledger.jsCpuTotalMs, 0).toFixed(2),
   );
 
-  return {
+  const result: MatchResult = {
     scenarioName: spec.name,
     suite: spec.suite,
     variantLabel: spec.variantLabel,
@@ -1843,6 +1955,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       controllerUpgradeBlocked,
       ...(terrainStitches.length > 0 ? { terrainStitches } : {}),
       ...(recorder ? { recordPath: recorder.filePath } : {}),
+      ...(savedStatePath ? { savedStatePath } : {}),
       ...(containmentLevel ? { containmentLevel } : {}),
       ...(loadedStamp ? { loadedStamp } : {}),
     }),
@@ -1855,6 +1968,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     seatStats,
     ...(terrainStitches.length > 0 ? { terrainStitches } : {}),
     ...(recorder ? { recordPath: recorder.filePath } : {}),
+    ...(savedStatePath ? { savedStatePath } : {}),
     breachTick: firstBreachTick,
     firstRampartLostTick,
     firstLineRampartLostTick,
@@ -1882,6 +1996,14 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     ...(containmentLevel ? { containmentLevel } : {}),
     ...(loadedStamp ? { loadedStamp } : {}),
   };
+  if (spec.measures && spec.measures.length > 0) {
+    const mv = extractMeasures(result, spec.measures);
+    result.measuredValues = mv;
+    const parsedStats = JSON.parse(result.finalStatsJson);
+    parsedStats.measuredValues = mv;
+    result.finalStatsJson = JSON.stringify(parsedStats);
+  }
+  return result;
   } finally {
     recorder?.close();
   }

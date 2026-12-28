@@ -12,7 +12,7 @@ import { createScreepsRealm, MEMORY_BYTE_LIMIT, type ApiTrackerLike, type CpuMod
 import { computeFactionVision } from "../engine/tickResolver.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { posRange } from "../engine/coords.ts";
-import { createPrng } from "../engine/prng.ts";
+import { createPrng, type PrngFn } from "../engine/prng.ts";
 import {
   DEFAULT_CONSOLE_CHAR_LIMIT,
   DEFAULT_CONSOLE_LINE_LIMIT,
@@ -85,6 +85,7 @@ export interface BotDriver {
   resetGlobal?(world: WorldState): void;
   flushMemory?(world?: WorldState): string;
   readMemoryPath?(path: string, world: WorldState): any;
+  getRngState?(): number;
   inspectGlobal?(expr: string): any;
   dispose?(): void;
 }
@@ -420,7 +421,7 @@ export class FastRealmDriver implements BotDriver {
   private weights?: Record<string, number>;
   private quiet: boolean;
   private cpuMode: CpuMode;
-  private seededRandom: () => number;
+  private seededRandom: PrngFn;
   private globalResetTicks: Set<number>;
   private cachedMemory: Record<string, any> | null = null;
   private cachedMemoryRaw = "";
@@ -437,6 +438,7 @@ export class FastRealmDriver implements BotDriver {
     world: WorldState;
     weights?: Record<string, number>;
     initialMemory?: Record<string, any>;
+    initialRngState?: number;
     quiet?: boolean;
     cpuMode?: CpuMode;
     globalResetAtTicks?: number[];
@@ -455,7 +457,7 @@ export class FastRealmDriver implements BotDriver {
     this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
     this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
     this.origMathRandom = Math.random;
-    this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0);
+    this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0, opts.initialRngState);
     this.globalResetTicks = new Set(opts.globalResetAtTicks ?? []);
 
     if (opts.initialMemory) {
@@ -579,6 +581,10 @@ export class FastRealmDriver implements BotDriver {
     } catch {
       return undefined;
     }
+  }
+
+  getRngState(): number {
+    return this.seededRandom.getState();
   }
 
   resetGlobal(world: WorldState): void {
@@ -795,7 +801,7 @@ export class VmSandboxDriver implements BotDriver {
   private quiet: boolean;
   private timeoutMs: number;
   private cpuMode: CpuMode;
-  private seededRandom: () => number;
+  private seededRandom: PrngFn;
   private globalResetTicks: Set<number>;
   private cachedMemory: Record<string, any> | null = null;
   private cachedMemoryRaw = "";
@@ -812,6 +818,7 @@ export class VmSandboxDriver implements BotDriver {
     world: WorldState;
     weights?: Record<string, number>;
     initialMemory?: Record<string, any>;
+    initialRngState?: number;
     quiet?: boolean;
     timeoutMs?: number;
     cpuMode?: CpuMode;
@@ -831,7 +838,7 @@ export class VmSandboxDriver implements BotDriver {
     this.cpuMode = opts.cpuMode ?? "model";
     this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
     this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
-    this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0);
+    this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0, opts.initialRngState);
     this.globalResetTicks = new Set(opts.globalResetAtTicks ?? []);
     this.loopScript = new vm.Script("__sim_loop()", { filename: `${opts.factionId}:loop` });
 
@@ -951,6 +958,10 @@ export class VmSandboxDriver implements BotDriver {
     } catch {
       return undefined;
     }
+  }
+
+  getRngState(): number {
+    return this.seededRandom.getState();
   }
 
   resetGlobal(world: WorldState): void {

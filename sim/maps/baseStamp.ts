@@ -17,6 +17,7 @@ export interface BaseStampStructureInput {
   store?: Record<string, number>;
   isPublic?: boolean;
   name?: string;
+  safeModeAvailable?: number;
 }
 
 export interface BaseStampFile {
@@ -26,6 +27,7 @@ export interface BaseStampFile {
   memory?: Record<string, any>;
   segments?: Record<string | number, string>;
   controllerProgress?: number;
+  safeModes?: number;
   meta?: Record<string, any>;
 }
 
@@ -52,8 +54,16 @@ export interface AppliedBaseResult {
   rooms: RoomBlueprint[];
   memory?: Record<string, any>;
   segments?: Record<string | number, string>;
+  safeModes?: number;
   appliedOverlayNames: string[];
   counts: Record<string, number>;
+}
+
+function parseNonNegInt(val: unknown): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+    return Math.floor(val);
+  }
+  return undefined;
 }
 
 function validateCoord(x: unknown, y: unknown, label: string): void {
@@ -80,6 +90,10 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
       throw new Error(`${sourceLabel}: structure[${idx}] missing valid 'type'`);
     }
     validateCoord(s.x, s.y, `${sourceLabel}.structures[${idx}] (${s.type})`);
+    const safeModeAvailable =
+      s.type === "controller"
+        ? (parseNonNegInt(s.safeModeAvailable) ?? parseNonNegInt(s.safeModes))
+        : undefined;
     return {
       type: s.type,
       x: s.x,
@@ -88,8 +102,17 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
       store: s.store && typeof s.store === "object" ? { ...s.store } : undefined,
       isPublic: typeof s.isPublic === "boolean" ? s.isPublic : undefined,
       name: typeof s.name === "string" ? s.name : undefined,
+      ...(safeModeAvailable !== undefined ? { safeModeAvailable } : {}),
     };
   });
+  const ctrlRaw = raw.structures.find((s: any) => s && s.type === "controller");
+  const safeModes =
+    parseNonNegInt(raw.safeModes) ??
+    parseNonNegInt(raw.safeModeAvailable) ??
+    parseNonNegInt(ctrlRaw?.safeModeAvailable) ??
+    parseNonNegInt(ctrlRaw?.safeModes) ??
+    parseNonNegInt(raw.meta?.safeModes) ??
+    parseNonNegInt(raw.meta?.safeModeAvailable);
   return {
     room: raw.room,
     rcl: raw.rcl,
@@ -97,6 +120,7 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
     memory: raw.memory && typeof raw.memory === "object" ? raw.memory : undefined,
     segments: raw.segments && typeof raw.segments === "object" ? raw.segments : undefined,
     controllerProgress: typeof raw.controllerProgress === "number" ? raw.controllerProgress : undefined,
+    ...(safeModes !== undefined ? { safeModes } : {}),
     meta: raw.meta && typeof raw.meta === "object" ? raw.meta : undefined,
   };
 }
@@ -190,11 +214,19 @@ export function applyBaseStampAndOverlays(
   // Preserve or create controller at RCL = base.rcl owned by ownerId
   let ctrlStruct = centerBp.structures.find((s) => s.structureType === "controller");
   if (!ctrlStruct && metaCtrl) {
-    ctrlStruct = { structureType: "controller", x: metaCtrl.x, y: metaCtrl.y, ownerId, level: base.rcl };
+    ctrlStruct = {
+      structureType: "controller",
+      x: metaCtrl.x,
+      y: metaCtrl.y,
+      ownerId,
+      level: base.rcl,
+      ...(base.safeModes !== undefined ? { safeModeAvailable: base.safeModes } : {}),
+    };
     centerBp.structures.push(ctrlStruct);
   } else if (ctrlStruct) {
     ctrlStruct.ownerId = ownerId;
     ctrlStruct.level = base.rcl;
+    if (base.safeModes !== undefined) ctrlStruct.safeModeAvailable = base.safeModes;
   }
   const baseCtrlPos = ctrlStruct ? { x: ctrlStruct.x, y: ctrlStruct.y } : undefined;
   if (ctrlStruct) placed.push(ctrlStruct);
@@ -204,7 +236,14 @@ export function applyBaseStampAndOverlays(
     const s = base.structures[i];
     if (s.type === "controller") {
       if (!baseCtrlPos) {
-        placed.push({ structureType: "controller", x: s.x, y: s.y, ownerId, level: base.rcl });
+        placed.push({
+          structureType: "controller",
+          x: s.x,
+          y: s.y,
+          ownerId,
+          level: base.rcl,
+          ...(base.safeModes !== undefined ? { safeModeAvailable: base.safeModes } : {}),
+        });
       }
       continue;
     }
@@ -297,6 +336,7 @@ export function applyBaseStampAndOverlays(
     rooms: [centerBp, ...resolved.rooms.slice(1)],
     memory: base.memory,
     segments: base.segments,
+    ...(base.safeModes !== undefined ? { safeModes: base.safeModes } : {}),
     appliedOverlayNames,
     counts,
   };

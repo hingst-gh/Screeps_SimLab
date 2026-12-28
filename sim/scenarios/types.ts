@@ -1,9 +1,10 @@
 // sim/scenarios/types.ts — Declarative scenario & sweep definitions.
 
-import type { RoomBlueprint } from "../maps/mapGenerator.ts";
+import type { RoomBlueprint, RoomShapeTag } from "../maps/mapGenerator.ts";
 import type { CpuMode } from "../engine/apiFactory.ts";
 import type { ExecutionMode, ScriptedBehavior } from "../runtime/botDrivers.ts";
 import type { RoomStatusInfo } from "../engine/worldState.ts";
+import type { AttackPlanName, BoostTier, EntrySide } from "./attackPlans.ts";
 
 export interface CreepSpawnSpec {
   name: string;
@@ -136,12 +137,91 @@ export type ScriptedEvent =
       flag: { name: string; room: string; x: number; y: number; color: number; secondaryColor?: number };
     };
 
+export type ScenarioRoomSpec =
+  | {
+      kind: "generated";
+      roomName: string;
+      seed?: number;
+      ownerId?: string;
+      rcl?: number;
+      tags?: RoomShapeTag[];
+      autoNeighbors?: boolean;
+    }
+  | {
+      kind: "terrain-file";
+      roomName?: string;
+      terrainFile: string;
+      seed?: number;
+      sources?: Array<{ x: number; y: number }>;
+      controller?: { x: number; y: number; ownerId?: string; level?: number };
+      autoNeighbors?: boolean;
+    }
+  | {
+      kind: "pool";
+      mapId: string;
+      roomName?: string;
+      mapPoolPath?: string;
+      terrainDir?: string;
+      autoNeighbors?: boolean;
+    }
+  | {
+      kind: "import";
+      roomName: string;
+      targetRoomName?: string;
+      shard?: string;
+      serverUrl?: string;
+      cacheDir?: string;
+      ownerId?: string;
+      autoNeighbors?: boolean;
+    }
+  | {
+      kind: "blueprint";
+      blueprint: RoomBlueprint;
+      autoNeighbors?: boolean;
+    };
+
+export interface ScenarioAttackPlanSpec {
+  planName: AttackPlanName;
+  ownerId?: string;
+  defenderId?: string;
+  targetRoom?: string;
+  boostTier?: BoostTier;
+  size?: number;
+  waves?: WavesSpec | string | number;
+  entryRank?: number;
+  entrySide?: EntrySide;
+  secondaryEntrySide?: EntrySide;
+  startTick?: number;
+  waveInterval?: number;
+  travelDistance?: number;
+  retreatThreshold?: number;
+  respectSafeMode?: boolean;
+  stageInNeighbor?: boolean;
+  seed?: number;
+}
+
+export interface ScenarioEndConditions {
+  maxTicks?: number;
+  stopOnCoreLost?: boolean;
+  stopOnAllSpawnsLost?: boolean;
+  stopOnRaidersEliminated?: boolean;
+  stopOnAttackersWithdrew?: boolean;
+  quietTicks?: number;
+  stopAtRcl?: number;
+  disableEarlyStop?: boolean;
+}
+
+export interface ScenarioSaveStateSpec {
+  path: string;
+  tick?: number;
+}
+
 export interface FactionControllerSpec {
   id: string;
   username: string;
   allyIds?: string[];
   kind: "cjs" | "scripted";
-  botPath?: string; // for kind === "cjs"
+  botPath?: string; // for kind === "cjs" (supports "opponent:<name>")
   behavior?: ScriptedBehavior; // for kind === "scripted"
   weights?: Record<string, number>;
   initialMemory?: Record<string, any>;
@@ -151,8 +231,9 @@ export interface FactionControllerSpec {
   roomName?: string;
   rcl?: number;
   basePath?: string;
-  rampartsPath?: string;
+  rampartsPath?: string | string[];
   supply?: DefenderSupplySpec;
+  stock?: string | string[];
   gcl?: number | { level: number; progress?: number; progressTotal?: number };
   gpl?: number | { level: number; progress?: number; progressTotal?: number };
   initialSegments?: Record<number | string, string>;
@@ -170,6 +251,7 @@ export type ScenarioGoal =
 export type EngineMode = "fast" | "reference";
 
 export interface ScenarioSpec {
+  schemaVersion?: 1;
   name: string;
   suite: string;
   variantLabel: string;
@@ -187,7 +269,9 @@ export interface ScenarioSpec {
   enableKeepers?: boolean;
   enableDecay?: boolean;
   rooms: RoomBlueprint[];
+  roomSpecs?: ScenarioRoomSpec[];
   factions: FactionControllerSpec[];
+  seats?: FactionControllerSpec[];
   creeps: CreepSpawnSpec[];
   hasAlly?: boolean;
   base?: string;
@@ -198,6 +282,14 @@ export interface ScenarioSpec {
   events?: ScriptedEvent[];
   reinforcements?: WaveReinforcementSpec[];
   supply?: DefenderSupplySpec;
+  stock?: string | string[];
+  attackPlan?: ScenarioAttackPlanSpec;
+  fromState?: string;
+  saveState?: ScenarioSaveStateSpec;
+  endConditions?: ScenarioEndConditions;
+  stopOnCoreLost?: boolean;
+  measures?: string[];
+  mirrorX?: boolean;
   safeModes?: number;
   consoleMaxLines?: number;
   consoleMaxChars?: number;
@@ -211,10 +303,26 @@ export interface ScenarioSpec {
   mapIdLabel?: string;
   shapeTags?: string[];
   isHoldout?: boolean;
+  entryRank?: number;
   entryX?: number;
   entryY?: number;
   entryReason?: string;
+  secondaryEntryRank?: number;
+  secondaryEntryX?: number;
+  secondaryEntryY?: number;
+  secondaryEntryReason?: string;
 }
+
+export type ScenarioSpecInput = Omit<
+  ScenarioSpec,
+  "suite" | "variantLabel" | "subtitle" | "roomName" | "seed" | "maxTicks" | "goal" | "executionMode" | "rooms" | "factions" | "creeps"
+> &
+  Partial<
+    Pick<
+      ScenarioSpec,
+      "suite" | "variantLabel" | "subtitle" | "roomName" | "seed" | "maxTicks" | "goal" | "executionMode" | "rooms" | "factions" | "creeps"
+    >
+  >;
 
 export interface SweepConfigFile {
   name: string;

@@ -29,13 +29,22 @@ npm run sim:test
 npm run sim:fuzz -- --cases 5000 --seed 1
 npm run sim:bench
 
+# Run any declarative scenario file (see docs/scenarios.md for schema & 5 worked examples)
+npm run sim -- run path/to/scenario.json --json
+npm run sim -- run economy --bot /path/to/dist/main.js --ticks 6000 --save-state sim/snapshots/t6000.json
+npm run sim -- run path/to/branch.json --from-state sim/snapshots/t6000.json --ticks 2000
+npm run sim -- matrix path/to/matrix.json --workers 4 --measures rclReached,blueEnergyHarvested
+
+# Import a live room into base stamp + terrain + optional overlay (token via SCREEPS_TOKEN env var only)
+SCREEPS_TOKEN=... npm run sim -- import-room W1N1 --shard shard3 --split-ramparts --neutral-id imported-01
+
 # Run suites (always pass --bot <path to dist/main.js>)
 npm run sim -- run economy --bot /path/to/dist/main.js --ticks 12000 --seed 700 --json
 npm run sim -- run economy --bot /path/to/dist/main.js --ticks 1000 --shadow 50 --json
 npm run sim -- run arena --bot /path/to/dist/main.js --opponent /path/to/opp.js --mode vm --ticks 3000 --json
 npm run sim -- run defense-matrix --scripted-baseline --limit 2 --ticks 200 --snapshot-every 50
 npm run sim -- compare <expA> <expB> --json
-# Run siege-matrix (Step 7)
+# Run siege-matrix preset (built on ScenarioSpec)
 npm run siege -- --profile routine --out sim/data/siege
 npm run siege -- --base base.json --ramparts a.json,b.json,c.json --attacks melee-breach,ranged-quad,dismantler,tower-drain --seeds 3 --ticks 20000
 npm run siege -- --profile routine --resume sim/data/siege/siege.sqlite

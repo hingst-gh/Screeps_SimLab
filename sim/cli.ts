@@ -2,7 +2,7 @@
 // Usage: npm run sim -- <subcommand> [options]
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, basename, extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SimDatabase, DEFAULT_DB_PATH } from "./db/database.ts";
 import { BUILTIN_SUITES, buildSuite } from "./scenarios/suites.ts";
@@ -17,8 +17,10 @@ import { resolveTick } from "./engine/tickResolver.ts";
 import { formatExclusionsNotice } from "./referee/exclusions.ts";
 import { runApiReport } from "./tools/apiReport.ts";
 import { ensureOpponentCached, fetchAllOpponents, listOpponents } from "./tools/opponents.ts";
-import { mergeDefenderSupply, parseIncomeFlag, parseStockFlag } from "./runner/events.ts";
+import { listStockPresets, mergeDefenderSupply, parseIncomeFlag, parseStockFlag } from "./runner/events.ts";
 import { runSiegeMatrix, runSiegeMerge } from "./runner/siegeMatrix.ts";
+import { runMatrix } from "./runner/matrixRunner.ts";
+import { loadScenarioFile } from "./scenarios/loader.ts";
 import { addToOpponentPool, loadPoolManifest } from "./runner/opponentPool.ts";
 import { runPlanBase } from "./maps/planBase.ts";
 import { assertOpponentContainment } from "./runtime/containment.ts";
@@ -81,10 +83,12 @@ function printHelp(): void {
 
 Usage:
   npm run sim -- list-scenarios [--json]
-  npm run sim -- run <suite-or-file> --bot <path> [--opponent <path> ...]
+  npm run sim -- run <suite-or-file> [--bot <path>] [--opponent <path> ...]
                      [--seat name=path ...] [--base FILE] [--ramparts A,B,...]
                      [--maps POOL_JSON] [--terrain-dir DIR] [--offline] [--unsafe-opponents]
-                     [--stock SPEC] [--income closed|"remote: N every M ticks"] [--safe-modes N]
+                     [--stock SPEC|PRESET] [--income closed|"remote: N every M ticks"] [--safe-modes N]
+                     [--from-state FILE] [--save-state FILE] [--save-state-tick N]
+                     [--stop-on-core-lost] [--measures a,b,c]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N]
@@ -92,12 +96,18 @@ Usage:
                      [--console-max-lines N] [--console-max-chars N] [--quiet-ticks N]
                      [--record FILE] [--record-rooms A,B] [--record-from N] [--record-to N] [--record-memory-path PATH]
                      [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
+  npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume DB]
+                     [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR]
+                     [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
+                     [--offline] [--unsafe-opponents] [--fail-on-error] [--fail-on-diff] [--json]
   npm run siege -- [--profile routine|full] [--base FILE] [--ramparts A,B,...] [--attacks A,B,...]
                    [--pool DIR] [--maps POOL_JSON] [--terrain-dir DIR] [--map-ids A,B] [--holdout]
                    [--bot PATH | --candidate PATH --prev PATH] [--boost-tier 0..3] [--size N]
                    [--waves N|budget:ENERGY|continuous] [--safe-modes N] [--no-calibration-row]
+                   [--entry-rank 1|2|3|all] [--stop-on-core-lost] [--emit-scenarios DIR]
+                   [--stock SPEC|PRESET] [--income closed|"remote: N every M ticks"]
                    [--seeds N] [--ticks N] [--workers N] [--date YYYY-MM-DD]
-                   [--record-dir DIR] [--record-match VARIANT:ATTACK:SEED,...] [--record FILE]
+                   [--record-dir DIR] [--record-match VARIANT:ATTACK:SEED[:RANK],...] [--record FILE]
                    [--mirror] [--swap-seats] [--resume DB] [--out DIR] [--db PATH]
                    [--offline] [--unsafe-opponents] [--no-calibrate] [--shadow N]
                    [--fail-on-error] [--fail-on-diff] [--json]
@@ -113,8 +123,12 @@ Usage:
   npm run sim -- compare <expA> <expB> [--db PATH] [--json]
   npm run sim -- snapshot [--scenario SUITE_OR_FILE] [--bot PATH] [--tick N] [--out DIR] [--json]
   npm run sim -- snapshot-base --bot <path> [--ticks 1000] [--room W1N1] [--seed 42] [--out FILE] [--json]
-  npm run sim -- import-room <roomName> [--shard shard3] [--server https://screeps.com] [--json]
+  npm run sim -- import-room <roomName> [--shard shard3] [--server https://screeps.com]
+                     [--neutral-id ID] [--out-dir DIR] [--out-base FILE] [--out-ramparts FILE]
+                     [--out-terrain FILE] [--split-ramparts] [--overlay-name NAME] [--offline] [--json]
+                     (Auth token is read strictly from SCREEPS_TOKEN env var; never pass --token.)
 
+Stock presets: ${listStockPresets().join(", ")} (aliases: rcl8, rcl8-t3)
 Suites: ${BUILTIN_SUITES.map((s) => s.name).join(", ")}
 `);
 }
@@ -135,6 +149,9 @@ async function loadScenariosFromTarget(
     limit?: number;
     weights?: Record<string, number>;
     useScriptedBaseline?: boolean;
+    offline?: boolean;
+    unsafeOpponents?: boolean;
+    onLog?: (msg: string) => void;
   },
 ): Promise<ScenarioSpec[]> {
   if (BUILTIN_SUITES.some((s) => s.name === target) || target === "economy-benchmark" || target === "bot-arena") {
@@ -145,16 +162,21 @@ async function loadScenariosFromTarget(
     throw new Error(`Unknown suite or missing scenario file: ${target}`);
   }
   if (abs.endsWith(".json")) {
-    const raw = JSON.parse(readFileSync(abs, "utf8"));
-    const list: ScenarioSpec[] = Array.isArray(raw) ? raw : [raw];
-    return list.map((s) => ({
+    const list = await loadScenarioFile(abs, {
+      offline: opts.offline,
+      unsafeOpponents: opts.unsafeOpponents,
+      onLog: opts.onLog,
+    });
+    const sliced = opts.limit ? list.slice(0, opts.limit) : list;
+    return sliced.map((s) => ({
       ...s,
-      executionMode: opts.mode ?? s.executionMode ?? "auto",
+      executionMode: opts.mode && opts.mode !== "auto" ? opts.mode : (s.executionMode ?? opts.mode ?? "auto"),
       engineMode: opts.engineMode ?? s.engineMode ?? "fast",
       cpuMode: opts.cpuMode ?? s.cpuMode ?? "model",
       watchdogMs: opts.watchdogMs ?? s.watchdogMs,
       shadowEvery: opts.shadowEvery ?? s.shadowEvery,
       maxTicks: opts.maxTicks ?? s.maxTicks,
+      seed: opts.seed ?? s.seed,
     }));
   }
   const mod = await import(pathToFileURL(abs).href);
@@ -338,6 +360,40 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "matrix") {
+    const cfgPath = positional[1];
+    if (!cfgPath) {
+      throw new Error("Usage: npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume DB] [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR] [--json]");
+    }
+    const splitCsv = (key: string): string[] | undefined => {
+      const vals = (multiFlags[key] ?? []).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
+      return vals.length > 0 ? vals : undefined;
+    };
+    const modeRaw = strFlag(flags, "mode") as ExecutionMode | undefined;
+    const engineRaw = strFlag(flags, "engine") as EngineMode | undefined;
+    const summary = await runMatrix(cfgPath, {
+      workers: numFlag(flags, "workers"),
+      maxTicks: numFlag(flags, "ticks"),
+      outDir: strFlag(flags, "out"),
+      dbPath: strFlag(flags, "db"),
+      resumeDb: strFlag(flags, "resume"),
+      measures: splitCsv("measures"),
+      groupBy: splitCsv("group-by"),
+      emitScenariosDir: strFlag(flags, "emit-scenarios"),
+      executionMode: modeRaw,
+      engineMode: engineRaw,
+      shadowEvery: numFlag(flags, "shadow"),
+      offline: Boolean(flags.offline),
+      unsafeOpponents: Boolean(flags["unsafe-opponents"]),
+      quiet: asJson,
+    });
+    outputJsonOrTable(asJson, summary, summary.tableText);
+    if ((flags["fail-on-error"] && summary.totalBotErrors > 0) || (flags["fail-on-diff"] && summary.totalRuleDiffs > 0)) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   if (cmd === "pool") {
     const sub = positional[1];
     const poolDir = strFlag(flags, "pool");
@@ -448,6 +504,14 @@ async function main(): Promise<void> {
     const recordFromFlag = numFlag(flags, "record-from");
     const recordToFlag = numFlag(flags, "record-to");
     const recordMemoryPathFlag = strFlag(flags, "record-memory-path");
+    const fromStateFlag = strFlag(flags, "from-state");
+    const saveStateFlag = strFlag(flags, "save-state");
+    const saveStateTickFlag = numFlag(flags, "save-state-tick");
+    const stopOnCoreLostFlag = Boolean(flags["stop-on-core-lost"]);
+    const measuresFlag = (multiFlags.measures ?? [])
+      .flatMap((v) => v.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
     const stockFlags = multiFlags.stock ?? [];
     const incomeFlag = strFlag(flags, "income");
     let cliSupply = undefined;
@@ -500,9 +564,26 @@ async function main(): Promise<void> {
       limit,
       weights,
       useScriptedBaseline,
+      offline: offlineFlag,
+      unsafeOpponents,
+      onLog: asJson ? () => {} : (m) => process.stdout.write(`${m}\n`),
     });
-    const scenarios: ScenarioSpec[] = loadedScenarios.map((sc) => {
+    const scenarios: ScenarioSpec[] = loadedScenarios.map((sc, idx) => {
       const mergedSupply = mergeDefenderSupply(sc.supply, cliSupply);
+      let saveStateOpt = sc.saveState;
+      if (saveStateFlag) {
+        const absSave = resolve(saveStateFlag);
+        let targetPath = absSave;
+        if (loadedScenarios.length > 1) {
+          const ext = extname(absSave) || ".json";
+          const stem = basename(absSave, extname(absSave));
+          targetPath = join(dirname(absSave), `${stem}.run${idx + 1}${ext}`);
+        }
+        saveStateOpt = {
+          path: targetPath,
+          ...(saveStateTickFlag !== undefined ? { tick: saveStateTickFlag } : {}),
+        };
+      }
       const next: ScenarioSpec = {
         ...sc,
         ...(baseFlag ? { base: baseFlag } : {}),
@@ -516,6 +597,10 @@ async function main(): Promise<void> {
         ...(consoleMaxCharsFlag !== undefined ? { consoleMaxChars: consoleMaxCharsFlag } : {}),
         ...(quietTicksFlag !== undefined ? { defenseQuietTicks: quietTicksFlag } : {}),
         ...(recordMemoryPathFlag ? { recordMemoryPath: recordMemoryPathFlag } : {}),
+        ...(fromStateFlag ? { fromState: resolve(fromStateFlag) } : {}),
+        ...(saveStateOpt ? { saveState: saveStateOpt } : {}),
+        ...(stopOnCoreLostFlag ? { stopOnCoreLost: true } : {}),
+        ...(measuresFlag.length > 0 ? { measures: measuresFlag } : {}),
         ...(mergedSupply ? { supply: mergedSupply } : {}),
       };
       if (parsedSeats.length > 0) {
@@ -655,6 +740,8 @@ async function main(): Promise<void> {
             ...(r.loadedStamp ? { loadedStamp: r.loadedStamp } : {}),
             ...(r.terrainStitches && r.terrainStitches.length > 0 ? { terrainStitches: r.terrainStitches } : {}),
             ...(r.recordPath ? { recordPath: r.recordPath } : {}),
+            ...(r.savedStatePath ? { savedStatePath: r.savedStatePath } : {}),
+            ...(r.measuredValues ? { measuredValues: r.measuredValues } : {}),
           })),
       };
       db.finalizeExperiment(experimentId, summary);
@@ -667,10 +754,14 @@ async function main(): Promise<void> {
       const stitchLine = stitches.length > 0 ? `\n${stitches.map((s) => `Terrain stitch: ${s.message}`).join("\n")}` : "";
       const recPaths = results.map((r) => r.recordPath).filter(Boolean) as string[];
       const recLine = recPaths.length > 0 ? `\nRecorded replay: ${recPaths.join(", ")}` : "";
+      const savedPaths = results.map((r) => r.savedStatePath).filter(Boolean) as string[];
+      const savedLine = savedPaths.length > 0 ? `\nSaved state: ${savedPaths.join(", ")}` : "";
+      const mvFirst = results.find((r) => r.measuredValues)?.measuredValues;
+      const mvLine = mvFirst ? `\nMeasures: ${JSON.stringify(mvFirst)}` : "";
       outputJsonOrTable(
         asJson,
         summary,
-        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}`,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}${savedLine}${mvLine}`,
       );
 
       if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0)) {
@@ -855,19 +946,48 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "import-room") {
+    if (flags.token !== undefined) {
+      throw new Error("Do not pass API tokens on the command line; set the SCREEPS_TOKEN environment variable instead.");
+    }
     const roomName = positional[1];
-    if (!roomName) throw new Error("Usage: npm run sim -- import-room <roomName> [--shard shard3] [--json]");
+    if (!roomName) {
+      throw new Error(
+        "Usage: npm run sim -- import-room <roomName> [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--out-base FILE] [--out-ramparts FILE] [--out-terrain FILE] [--split-ramparts] [--overlay-name NAME] [--offline] [--json]",
+      );
+    }
+    const outBasePath = strFlag(flags, "out-base");
+    const outRampartsPath = strFlag(flags, "out-ramparts");
+    const outTerrainPath = strFlag(flags, "out-terrain");
+    const outDirFlag = strFlag(flags, "out-dir");
+    const outDir = outDirFlag ?? (!outBasePath && !outRampartsPath && !outTerrainPath ? resolve(".sim-cache/imported") : undefined);
     const res = await importRoomFromScreeps({
       roomName,
       shard: strFlag(flags, "shard"),
       serverUrl: strFlag(flags, "server"),
+      neutralId: strFlag(flags, "neutral-id"),
+      splitRamparts: Boolean(flags["split-ramparts"]),
+      overlayName: strFlag(flags, "overlay-name"),
+      outDir,
+      outBasePath,
+      outRampartsPath,
+      outTerrainPath,
+      offline: Boolean(flags.offline),
     });
     outputJsonOrTable(asJson, {
       roomName: res.blueprint.roomName,
+      mapId: res.baseStamp.room,
       roomType: res.blueprint.roomType,
+      rcl: res.baseStamp.rcl,
+      safeModes: res.baseStamp.safeModes ?? null,
       sources: res.blueprint.sources.length,
       minerals: res.blueprint.minerals.length,
       structures: res.blueprint.structures.length,
+      baseStructures: res.baseStamp.structures.length,
+      overlayStructures: res.rampartOverlay?.structures.length ?? 0,
+      stockSummary: res.stockSummary,
+      outBasePath: res.outBasePath ?? null,
+      outTerrainPath: res.outTerrainPath ?? null,
+      outRampartsPath: res.outRampartsPath ?? null,
       cachePath: res.cachePath,
       fromCache: res.fromCache,
     });

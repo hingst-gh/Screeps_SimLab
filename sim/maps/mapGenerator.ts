@@ -25,6 +25,7 @@ export interface BlueprintStructure {
   power?: number;
   ticksToSpawn?: number;
   destination?: { x: number; y: number; roomName: string };
+  safeModeAvailable?: number;
 }
 
 export interface RoomBlueprint {
@@ -537,7 +538,10 @@ export function loadRoomBlueprint(
       progress: isController ? 0 : undefined,
       progressTotal: isOwnedController ? (C.CONTROLLER_LEVELS[s.level!] ?? 0) : (isController ? 0 : undefined),
       ticksToDowngrade: isOwnedController ? (C.CONTROLLER_DOWNGRADE[s.level!] ?? 20000) : undefined,
-      safeModeAvailable: isOwnedController ? 1 : (isController ? 0 : undefined),
+      safeModeAvailable:
+        s.safeModeAvailable !== undefined
+          ? Math.max(0, Math.floor(s.safeModeAvailable))
+          : (isOwnedController ? 1 : (isController ? 0 : undefined)),
       isPublic: s.isPublic,
       power: s.power,
       ticksToSpawn: s.ticksToSpawn,
@@ -604,6 +608,7 @@ export function exportRoomBlueprint(world: WorldState, roomName: string): RoomBl
         power: s.power,
         ticksToSpawn: s.ticksToSpawn,
         destination: s.destination,
+        ...(s.safeModeAvailable !== undefined ? { safeModeAvailable: s.safeModeAvailable } : {}),
       })),
   };
 }

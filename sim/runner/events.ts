@@ -248,8 +248,138 @@ function parseLabPair(pair: string, target: Record<string, number>): void {
   target[res] = validateNonNegativeInt(Number(amtRaw), `labs.${res}`);
 }
 
+export const STOCK_PRESETS: Record<string, DefenderSupplySpec> = {
+  "rcl8-boosted": {
+    storage: { energy: 500_000 },
+    terminal: {
+      energy: 100_000,
+      XUH2O: 6000,
+      XKHO2: 6000,
+      XLHO2: 6000,
+      XGHO2: 6000,
+      XZHO2: 6000,
+      XLH2O: 6000,
+    },
+    towers: "full",
+    spawns: "full",
+    extensions: "full",
+    labs: {
+      energy: 2000,
+      XUH2O: 3000,
+      XKHO2: 3000,
+      XLHO2: 3000,
+      XGHO2: 3000,
+      XZHO2: 3000,
+      XLH2O: 3000,
+    },
+    income: { kind: "closed" },
+  },
+  "rcl8-t2": {
+    storage: { energy: 500_000 },
+    terminal: {
+      energy: 100_000,
+      UH2O: 6000,
+      KHO2: 6000,
+      LHO2: 6000,
+      GHO2: 6000,
+      ZHO2: 6000,
+      LH2O: 6000,
+    },
+    towers: "full",
+    spawns: "full",
+    extensions: "full",
+    labs: {
+      energy: 2000,
+      UH2O: 3000,
+      KHO2: 3000,
+      LHO2: 3000,
+      GHO2: 3000,
+      ZHO2: 3000,
+      LH2O: 3000,
+    },
+    income: { kind: "closed" },
+  },
+  "rcl8-t1": {
+    storage: { energy: 500_000 },
+    terminal: {
+      energy: 100_000,
+      UH: 6000,
+      KO: 6000,
+      LO: 6000,
+      GO: 6000,
+      ZO: 6000,
+      LH: 6000,
+    },
+    towers: "full",
+    spawns: "full",
+    extensions: "full",
+    labs: {
+      energy: 2000,
+      UH: 3000,
+      KO: 3000,
+      LO: 3000,
+      GO: 3000,
+      ZO: 3000,
+      LH: 3000,
+    },
+    income: { kind: "closed" },
+  },
+  "rcl8-unboosted": {
+    storage: { energy: 500_000 },
+    terminal: { energy: 100_000 },
+    towers: "full",
+    spawns: "full",
+    extensions: "full",
+    income: { kind: "closed" },
+  },
+  "rcl6-boosted": {
+    storage: { energy: 300_000 },
+    terminal: {
+      energy: 50_000,
+      XLH2O: 3000,
+      XKHO2: 3000,
+      XLHO2: 3000,
+    },
+    towers: "full",
+    spawns: "full",
+    extensions: "full",
+    labs: {
+      energy: 2000,
+      XLH2O: 3000,
+      XKHO2: 3000,
+      XLHO2: 3000,
+    },
+    income: { kind: "closed" },
+  },
+};
+
+const STOCK_PRESET_ALIASES: Record<string, string> = {
+  rcl8: "rcl8-boosted",
+  "rcl8-t3": "rcl8-boosted",
+};
+
+export function listStockPresets(): string[] {
+  return Object.keys(STOCK_PRESETS);
+}
+
+function resolveStockPreset(name: string): DefenderSupplySpec | undefined {
+  const key = name.trim().toLowerCase();
+  const canonical = STOCK_PRESET_ALIASES[key] ?? key;
+  const preset = STOCK_PRESETS[canonical];
+  if (!preset) return undefined;
+  return {
+    ...preset,
+    ...(preset.storage ? { storage: { ...preset.storage } } : {}),
+    ...(preset.terminal ? { terminal: { ...preset.terminal } } : {}),
+    ...(preset.labs
+      ? { labs: Array.isArray(preset.labs) ? preset.labs.map((l) => ({ ...l })) : { ...preset.labs } }
+      : {}),
+    ...(preset.income ? { income: { ...preset.income } } : {}),
+  };
+}
+
 export function parseStockFlag(raw: string, existing?: DefenderSupplySpec): DefenderSupplySpec {
-  const out: DefenderSupplySpec = {
+  let out: DefenderSupplySpec = {
     ...(existing ?? {}),
     ...(existing?.storage ? { storage: { ...existing.storage } } : {}),
     ...(existing?.terminal ? { terminal: { ...existing.terminal } } : {}),
@@ -271,7 +401,15 @@ export function parseStockFlag(raw: string, existing?: DefenderSupplySpec): Defe
         parseLabPair(tok, ensureLabMap());
         continue;
       }
-      throw new Error(`Invalid --stock entry '${tok}' (expected key=value)`);
+      const preset = resolveStockPreset(tok);
+      if (preset) {
+        out = mergeDefenderSupply(out, preset)!;
+        lastKey = "";
+        continue;
+      }
+      throw new Error(
+        `Invalid --stock entry '${tok}' (expected key=value or preset: ${listStockPresets().join(", ")})`,
+      );
     }
     const key = tok.slice(0, eq).trim();
     const val = tok.slice(eq + 1).trim();
