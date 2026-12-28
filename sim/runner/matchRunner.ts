@@ -25,6 +25,7 @@ import {
   type WorldSnapshot,
 } from "../engine/snapshot.ts";
 import { extractMeasures } from "../scenarios/loader.ts";
+import { expandBodySpec } from "../scenarios/bodySpec.ts";
 import {
   applyInterRoomMoves,
   applyRefereeObjectsToWorld,
@@ -38,6 +39,7 @@ import {
 } from "../referee/converter.ts";
 import {
   createMatchedNeighborBlueprint,
+  exportRoomBlueprint,
   loadRoomBlueprint,
   stitchAdjacentPinnedRooms,
   validateWorldIntegrity,
@@ -58,6 +60,7 @@ import {
   FastRealmDriver,
   VmSandboxDriver,
   ScriptedActorDriver,
+  mergeCreepMemoryIntoRaw,
   resolveExecutionMode,
   runTicksWithWatchdog,
   type BotDriver,
@@ -173,6 +176,8 @@ export interface MatchResult {
   terminationReason: string;
   failureDiagnosis: string;
   stateHash: string;
+  roomsLoaded: number;
+  roomsLoadedNames: string[];
   blueBodyCost: number;
   blueBoostCost: number;
   blueTowerEnergy: number;
@@ -418,11 +423,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     if (spec.enableInvaders !== undefined) world.config.enableInvaders = spec.enableInvaders;
     if (spec.enableKeepers !== undefined) world.config.enableKeepers = spec.enableKeepers;
     if (spec.enableDecay !== undefined) world.config.enableDecay = spec.enableDecay;
+    world.config.idleRoomFastPath = true;
   } else {
     world = createWorldState(spec.seed, {
       enableInvaders: spec.enableInvaders ?? false,
       enableKeepers: spec.enableKeepers ?? false,
       enableDecay: spec.enableDecay ?? false,
+      idleRoomFastPath: true,
     });
   }
 
@@ -502,74 +509,84 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         pinnedRooms.add(bp.roomName);
       }
     }
-  } else if (spec.base && pool) {
-    const baseStamp = loadBaseStamp(spec.base);
-    const rampartPaths = spec.ramparts
-      ? Array.isArray(spec.ramparts)
-        ? spec.ramparts
-        : [spec.ramparts]
-      : [];
-    const overlays = rampartPaths.map((p) => loadRampartOverlay(p));
-    const applied = applyBaseStampAndOverlays(pool, baseStamp, defenderId, overlays, {
-      centerRoom: defenderFaction?.roomName,
-    });
-    loadRoomBlueprint(world, applied.rooms[0], { clearExisting: true });
-    pinnedRooms.add(applied.centerRoom);
-    stampedRooms.add(applied.centerRoom);
-    record3x3Neighbors(applied.centerRoom, (spec.seed + 13) >>> 0);
-    effectiveRoomName = applied.centerRoom;
-    const rawCounts: Record<string, number> = { ...applied.counts };
-    const hasCenterCtrl = Object.values(world.structures).some(
-      (s) => s.pos.roomName === applied.centerRoom && s.structureType === "controller",
-    );
-    if (hasCenterCtrl && rawCounts.controller === undefined) rawCounts.controller = 1;
-    const sortedCounts: Record<string, number> = {};
-    for (const key of Object.keys(rawCounts).sort()) sortedCounts[key] = rawCounts[key];
-    loadedStamp = {
-      mapId: applied.mapId,
-      centerRoom: applied.centerRoom,
-      rcl: applied.rcl,
-      baseFile: spec.base,
-      overlayNames: [...applied.appliedOverlayNames],
-      overlayFiles: [...rampartPaths],
-      structureCounts: sortedCounts,
-    };
-    if (applied.memory && !seededMemoryByFaction.has(defenderId)) {
-      seededMemoryByFaction.set(defenderId, applied.memory);
-    }
-    if (applied.segments && world.factions[defenderId]) {
-      for (const [segId, val] of Object.entries(applied.segments)) {
-        const key = Number(segId);
-        if (!(key in world.factions[defenderId].segments)) {
-          world.factions[defenderId].segments[key] = String(val);
-        }
-      }
-    }
-    if (baseStamp.controllerProgress !== undefined) {
-      for (const s of Object.values(world.structures)) {
-        if (s.pos.roomName === applied.centerRoom && s.structureType === "controller" && s.ownerId === defenderId) {
-          s.progress = baseStamp.controllerProgress;
-        }
-      }
-    }
-  } else if (spec.mapId && pool) {
-    const resolved = resolveMapFromPool(pool, spec.mapId, {
-      centerRoom: defenderFaction?.roomName,
-    });
-    loadRoomBlueprint(world, resolved.rooms[0], { clearExisting: true });
-    pinnedRooms.add(resolved.centerRoom);
-    stampedRooms.add(resolved.centerRoom);
-    record3x3Neighbors(resolved.centerRoom, resolved.entry.seed ?? spec.seed);
-    effectiveRoomName = resolved.centerRoom;
   } else {
     for (const bp of spec.rooms) {
       loadRoomBlueprint(world, bp, { clearExisting: true });
       pinnedRooms.add(bp.roomName);
     }
+    if (spec.base) {
+      const baseStamp = loadBaseStamp(spec.base);
+      const rampartPaths = spec.ramparts
+        ? Array.isArray(spec.ramparts)
+          ? spec.ramparts
+          : [spec.ramparts]
+        : [];
+      const overlays = rampartPaths.map((p) => loadRampartOverlay(p));
+      const existingTarget = defenderFaction?.roomName && world.rooms[defenderFaction.roomName]
+        ? defenderFaction.roomName
+        : world.rooms[baseStamp.room]
+          ? baseStamp.room
+          : undefined;
+      const existingBlueprint = existingTarget ? exportRoomBlueprint(world, existingTarget) : undefined;
+      const applied = applyBaseStampAndOverlays(pool, baseStamp, defenderId, overlays, {
+        centerRoom: defenderFaction?.roomName,
+        ...(existingBlueprint ? { existingBlueprint } : {}),
+      });
+      loadRoomBlueprint(world, applied.rooms[0], { clearExisting: true });
+      pinnedRooms.add(applied.centerRoom);
+      stampedRooms.add(applied.centerRoom);
+      if (!existingBlueprint) {
+        record3x3Neighbors(applied.centerRoom, (spec.seed + 13) >>> 0);
+      }
+      effectiveRoomName = applied.centerRoom;
+      const rawCounts: Record<string, number> = { ...applied.counts };
+      const hasCenterCtrl = Object.values(world.structures).some(
+        (s) => s.pos.roomName === applied.centerRoom && s.structureType === "controller",
+      );
+      if (hasCenterCtrl && rawCounts.controller === undefined) rawCounts.controller = 1;
+      const sortedCounts: Record<string, number> = {};
+      for (const key of Object.keys(rawCounts).sort()) sortedCounts[key] = rawCounts[key];
+      loadedStamp = {
+        mapId: applied.mapId,
+        centerRoom: applied.centerRoom,
+        rcl: applied.rcl,
+        baseFile: spec.base,
+        overlayNames: [...applied.appliedOverlayNames],
+        overlayFiles: [...rampartPaths],
+        structureCounts: sortedCounts,
+      };
+      if (applied.memory && !seededMemoryByFaction.has(defenderId)) {
+        seededMemoryByFaction.set(defenderId, applied.memory);
+      }
+      if (applied.segments && world.factions[defenderId]) {
+        for (const [segId, val] of Object.entries(applied.segments)) {
+          const key = Number(segId);
+          if (!(key in world.factions[defenderId].segments)) {
+            world.factions[defenderId].segments[key] = String(val);
+          }
+        }
+      }
+      if (baseStamp.controllerProgress !== undefined) {
+        for (const s of Object.values(world.structures)) {
+          if (s.pos.roomName === applied.centerRoom && s.structureType === "controller" && s.ownerId === defenderId) {
+            s.progress = baseStamp.controllerProgress;
+          }
+        }
+      }
+    } else if (spec.mapId && pool && spec.rooms.length === 0) {
+      const resolved = resolveMapFromPool(pool, spec.mapId, {
+        centerRoom: defenderFaction?.roomName,
+      });
+      loadRoomBlueprint(world, resolved.rooms[0], { clearExisting: true });
+      pinnedRooms.add(resolved.centerRoom);
+      stampedRooms.add(resolved.centerRoom);
+      record3x3Neighbors(resolved.centerRoom, resolved.entry.seed ?? spec.seed);
+      effectiveRoomName = resolved.centerRoom;
+    }
   }
 
   for (const f of spec.factions) {
-    if (loadedSnap || !f.basePath || !pool) continue;
+    if (loadedSnap || !f.basePath) continue;
     const fBase = loadBaseStamp(f.basePath);
     const fRampPaths = f.rampartsPath
       ? Array.isArray(f.rampartsPath)
@@ -577,13 +594,22 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         : [f.rampartsPath]
       : [];
     const fOverlays = fRampPaths.map((rp) => loadRampartOverlay(rp));
+    const existingTarget = f.roomName && world.rooms[f.roomName]
+      ? f.roomName
+      : world.rooms[fBase.room]
+        ? fBase.room
+        : undefined;
+    const existingBlueprint = existingTarget ? exportRoomBlueprint(world, existingTarget) : undefined;
     const applied = applyBaseStampAndOverlays(pool, fBase, f.id, fOverlays, {
       centerRoom: f.roomName,
+      ...(existingBlueprint ? { existingBlueprint } : {}),
     });
     loadRoomBlueprint(world, applied.rooms[0], { clearExisting: true });
     pinnedRooms.add(applied.centerRoom);
     stampedRooms.add(applied.centerRoom);
-    record3x3Neighbors(applied.centerRoom, hashFactionSeed(spec.seed, f.id));
+    if (!existingBlueprint) {
+      record3x3Neighbors(applied.centerRoom, hashFactionSeed(spec.seed, f.id));
+    }
     if (applied.memory && !seededMemoryByFaction.has(f.id)) {
       seededMemoryByFaction.set(f.id, applied.memory);
     }
@@ -604,6 +630,35 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
     if (!spec.base && !spec.mapId && spec.rooms.length === 0 && f.id === defenderId) {
       effectiveRoomName = applied.centerRoom;
+    }
+  }
+
+  // Remap imported-map "self" ownership to the seat assigned to that room (or defenderId) when no seat is named "self".
+  if (!loadedSnap && !spec.factions.some((f) => f.id === "self")) {
+    const roomToSeat = new Map<string, string>();
+    for (const f of spec.factions) {
+      if (f.roomName && !roomToSeat.has(f.roomName)) roomToSeat.set(f.roomName, f.id);
+    }
+    let fallbackSelfSeat: string | undefined;
+    for (const s of Object.values(world.structures)) {
+      if (s.ownerId === "self" && roomToSeat.has(s.pos.roomName)) {
+        fallbackSelfSeat = roomToSeat.get(s.pos.roomName);
+        break;
+      }
+    }
+    const targetFallback = fallbackSelfSeat ?? defenderId;
+    for (const s of Object.values(world.structures)) {
+      if (s.ownerId === "self") {
+        s.ownerId = roomToSeat.get(s.pos.roomName) ?? targetFallback;
+      }
+      if (s.reservation?.ownerId === "self") {
+        const mapped = roomToSeat.get(s.pos.roomName) ?? targetFallback;
+        s.reservation = {
+          ownerId: mapped,
+          username: world.factions[mapped]?.username ?? mapped,
+          ticksToEnd: s.reservation.ticksToEnd,
+        };
+      }
     }
   }
 
@@ -628,6 +683,16 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
   // Phase D: Verify no duplicate controllers and every exit tile faces a walkable tile.
   validateWorldIntegrity(world);
+
+  // Register passive faction entries for any foreign_* owners loaded from imported maps.
+  for (const s of Object.values(world.structures)) {
+    const owners = [s.ownerId, s.reservation?.ownerId];
+    for (const oid of owners) {
+      if (oid && oid.startsWith("foreign_") && !world.factions[oid]) {
+        world.factions[oid] = createFactionState(oid, oid, { isNpc: false });
+      }
+    }
+  }
 
   if (spec.roomStatus) {
     for (const [rn, st] of Object.entries(spec.roomStatus)) {
@@ -719,23 +784,45 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     return { x, y };
   };
 
-  for (const cs of spec.creeps) {
+  for (let ci = 0; ci < spec.creeps.length; ci++) {
+    const cs = spec.creeps[ci];
+    const body = expandBodySpec(cs.body, `creeps[${ci}].body`);
     const remap = !world.rooms[cs.roomName] && cs.roomName === spec.roomName && Boolean(world.rooms[effectiveRoomName]);
     const targetRn = remap ? effectiveRoomName : cs.roomName;
     const hostile = !isFriendly(world, defenderId, cs.ownerId);
     const posXY = remap ? findOpenTileNear(targetRn, cs.x, cs.y, cs.ownerId, hostile) : { x: cs.x, y: cs.y };
-    spawnCreepRecord(world, {
+    const spawned = spawnCreepRecord(world, {
       name: cs.name,
       ownerId: cs.ownerId,
       pos: { x: posXY.x, y: posXY.y, roomName: targetRn },
-      body: cs.body,
+      body,
       boosts: cs.boosts,
       roleHint: cs.roleHint,
     });
+    if (cs.ticksToLive !== undefined && Number.isFinite(cs.ticksToLive) && cs.ticksToLive >= 1) {
+      spawned.ticksToLive = Math.floor(cs.ticksToLive);
+    }
+    if (cs.memory && typeof cs.memory === "object") {
+      const clonedCreepMem = JSON.parse(JSON.stringify(cs.memory));
+      if (seededMemoryByFaction.has(cs.ownerId)) {
+        const curMem = JSON.parse(JSON.stringify(seededMemoryByFaction.get(cs.ownerId)!));
+        if (!curMem.creeps || typeof curMem.creeps !== "object" || Array.isArray(curMem.creeps)) {
+          curMem.creeps = {};
+        }
+        const prevCreepMem = curMem.creeps[cs.name];
+        curMem.creeps[cs.name] =
+          prevCreepMem && typeof prevCreepMem === "object" && !Array.isArray(prevCreepMem)
+            ? { ...clonedCreepMem, ...prevCreepMem }
+            : clonedCreepMem;
+        seededMemoryByFaction.set(cs.ownerId, curMem);
+      } else {
+        mergeCreepMemoryIntoRaw(world, cs.ownerId, cs.name, clonedCreepMem, false);
+      }
+    }
     const fac = world.factions[cs.ownerId];
     if (fac) {
-      fac.ledger.bodyEnergyCost += calcBodyCost(cs.body);
-      fac.ledger.boostMineralCost += calcBoostCountCost(cs.body, cs.boosts);
+      fac.ledger.bodyEnergyCost += calcBodyCost(body);
+      fac.ledger.boostMineralCost += calcBoostCountCost(body, cs.boosts);
       fac.ledger.creepsSpawned++;
     }
   }
@@ -2110,6 +2197,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     terminationReason,
     failureDiagnosis,
     stateHash,
+    roomsLoaded: Object.keys(world.rooms).length,
+    roomsLoadedNames: Object.keys(world.rooms).sort(),
     blueBodyCost,
     blueBoostCost,
     blueTowerEnergy,
@@ -2156,6 +2245,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         intentCountTotal: bL?.intentCountTotal ?? 0,
       },
       stateHash,
+      roomsLoaded: Object.keys(world.rooms).length,
+      roomsLoadedNames: Object.keys(world.rooms).sort(),
       blueTowerAttackEnergy,
       blueTowerHealEnergy,
       blueTowerRepairEnergy,

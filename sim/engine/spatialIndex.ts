@@ -63,7 +63,7 @@ export class SpatialIndex {
   ruinsByRoom = new Map<string, RuinState[]>();
   nukesByRoom = new Map<string, NukeState[]>();
 
-  rebuild(world: WorldState): void {
+  rebuild(world: WorldState, activeRooms?: Set<string>): void {
     this.spawns.length = 0;
     this.structuresByRoom.clear();
     this.structuresByTile.clear();
@@ -91,16 +91,21 @@ export class SpatialIndex {
 
     const structures = world.structures;
     for (const k in structures) {
-      this.addStructure(structures[k]);
+      const s = structures[k];
+      if (activeRooms && !activeRooms.has(s.pos.roomName)) continue;
+      this.addStructure(s);
     }
     const creeps = world.creeps;
     for (const k in creeps) {
-      this.addCreep(creeps[k]);
+      const c = creeps[k];
+      if (activeRooms && !activeRooms.has(c.pos.roomName)) continue;
+      this.addCreep(c);
     }
     const powerCreeps = world.powerCreeps;
     for (const k in powerCreeps) {
       const pc = powerCreeps[k];
       if (!pc.pos) continue;
+      if (activeRooms && !activeRooms.has(pc.pos.roomName)) continue;
       let list = this.powerCreepsByRoom.get(pc.pos.roomName);
       if (!list) { list = []; this.powerCreepsByRoom.set(pc.pos.roomName, list); }
       list.push(pc);
@@ -112,6 +117,7 @@ export class SpatialIndex {
     const sites = world.constructionSites;
     for (const k in sites) {
       const cs = sites[k];
+      if (activeRooms && !activeRooms.has(cs.pos.roomName)) continue;
       let rl = this.sitesByRoom.get(cs.pos.roomName);
       if (!rl) { rl = []; this.sitesByRoom.set(cs.pos.roomName, rl); }
       rl.push(cs);
@@ -123,6 +129,7 @@ export class SpatialIndex {
     const sources = world.sources;
     for (const k in sources) {
       const s = sources[k];
+      if (activeRooms && !activeRooms.has(s.pos.roomName)) continue;
       let rl = this.sourcesByRoom.get(s.pos.roomName);
       if (!rl) { rl = []; this.sourcesByRoom.set(s.pos.roomName, rl); }
       rl.push(s);
@@ -131,6 +138,7 @@ export class SpatialIndex {
     const minerals = world.minerals;
     for (const k in minerals) {
       const m = minerals[k];
+      if (activeRooms && !activeRooms.has(m.pos.roomName)) continue;
       let rl = this.mineralsByRoom.get(m.pos.roomName);
       if (!rl) { rl = []; this.mineralsByRoom.set(m.pos.roomName, rl); }
       rl.push(m);
@@ -139,6 +147,7 @@ export class SpatialIndex {
     const deposits = world.deposits;
     for (const k in deposits) {
       const d = deposits[k];
+      if (activeRooms && !activeRooms.has(d.pos.roomName)) continue;
       let rl = this.depositsByRoom.get(d.pos.roomName);
       if (!rl) { rl = []; this.depositsByRoom.set(d.pos.roomName, rl); }
       rl.push(d);
@@ -146,11 +155,14 @@ export class SpatialIndex {
     }
     const resources = world.resources;
     for (const k in resources) {
-      this.addResource(resources[k]);
+      const r = resources[k];
+      if (activeRooms && !activeRooms.has(r.pos.roomName)) continue;
+      this.addResource(r);
     }
     const tombstones = world.tombstones;
     for (const k in tombstones) {
       const t = tombstones[k];
+      if (activeRooms && !activeRooms.has(t.pos.roomName)) continue;
       let rl = this.tombstonesByRoom.get(t.pos.roomName);
       if (!rl) { rl = []; this.tombstonesByRoom.set(t.pos.roomName, rl); }
       rl.push(t);
@@ -158,6 +170,7 @@ export class SpatialIndex {
     const ruins = world.ruins;
     for (const k in ruins) {
       const ru = ruins[k];
+      if (activeRooms && !activeRooms.has(ru.pos.roomName)) continue;
       let rl = this.ruinsByRoom.get(ru.pos.roomName);
       if (!rl) { rl = []; this.ruinsByRoom.set(ru.pos.roomName, rl); }
       rl.push(ru);
@@ -165,6 +178,7 @@ export class SpatialIndex {
     const nukes = world.nukes;
     for (const k in nukes) {
       const n = nukes[k];
+      if (activeRooms && !activeRooms.has(n.pos.roomName)) continue;
       let rl = this.nukesByRoom.get(n.pos.roomName);
       if (!rl) { rl = []; this.nukesByRoom.set(n.pos.roomName, rl); }
       rl.push(n);

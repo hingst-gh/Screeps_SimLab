@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { createFactionState, createWorldState, ensureRoom, spawnCreepRecord } from "./engine/worldState.ts";
+import { formatRoomName } from "./engine/coords.ts";
 import { resolveTick } from "./engine/tickResolver.ts";
 import { runRefereeTickForRoom, applyRefereeObjectsToWorld } from "./referee/converter.ts";
 import { isUsingPathfinderFallback } from "./engine/pathfinder.ts";
@@ -23,13 +24,39 @@ function parseArgs(argv: string[]) {
   return { botPath, botTicks };
 }
 
-function buildRcl8World(seed = 1) {
-  const world = createWorldState(seed, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+function buildRcl8World(seed = 1, roomGridSize = 1) {
+  const world = createWorldState(seed, {
+    enableInvaders: false,
+    enableKeepers: false,
+    enableDecay: false,
+    idleRoomFastPath: true,
+  });
   world.factions["blue"] = createFactionState("blue", "blue");
-  ensureRoom(world, "W1N1");
+  const half = Math.floor((roomGridSize - 1) / 2);
+  for (let dy = -half; dy <= half; dy++) {
+    for (let dx = -half; dx <= half; dx++) {
+      const rn = formatRoomName(-2 + dx, -2 + dy);
+      ensureRoom(world, rn);
+      if (dx !== 0 || dy !== 0) {
+        world.structures[`ctrl_${rn}`] = {
+          id: `ctrl_${rn}`,
+          structureType: "controller",
+          pos: { x: 25, y: 12, roomName: rn },
+          hits: 0,
+          hitsMax: 0,
+          store: {},
+          storeCapacity: 0,
+          effects: [],
+          notifyWhenAttacked: true,
+          progress: 0,
+        };
+      }
+    }
+  }
+  const centerRn = formatRoomName(-2, -2);
   world.structures["ctrl"] = {
     id: "ctrl", structureType: "controller", ownerId: "blue", level: 8,
-    pos: { x: 25, y: 12, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 200000,
+    pos: { x: 25, y: 12, roomName: centerRn }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 200000,
   };
   let sc = 0;
   for (let y = 10; y < 30 && sc < 400; y++) {
@@ -37,7 +64,7 @@ function buildRcl8World(seed = 1) {
       if (x === 25 && y === 12) continue;
       world.structures[`rd_${sc}`] = {
         id: `rd_${sc}`, structureType: sc % 20 === 0 ? "rampart" : "road", ownerId: sc % 20 === 0 ? "blue" : undefined,
-        pos: { x, y, roomName: "W1N1" }, hits: 5000, hitsMax: 5000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, isPublic: true,
+        pos: { x, y, roomName: centerRn }, hits: 5000, hitsMax: 5000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true, isPublic: true,
       };
       sc++;
     }
@@ -45,7 +72,7 @@ function buildRcl8World(seed = 1) {
   for (let i = 0; i < 50; i++) {
     spawnCreepRecord(world, {
       name: `c${i}`, ownerId: "blue",
-      pos: { x: 5 + (i % 10) * 4, y: 32 + Math.floor(i / 10) * 2, roomName: "W1N1" },
+      pos: { x: 5 + (i % 10) * 4, y: 32 + Math.floor(i / 10) * 2, roomName: centerRn },
       body: ["work", "carry", "move", "move"],
     });
   }
@@ -62,8 +89,8 @@ async function benchEmptyRulesOnly(ticks: number): Promise<number> {
   return Number((ticks / dt).toFixed(0));
 }
 
-async function benchRcl8RulesOnly(ticks: number): Promise<number> {
-  const world = buildRcl8World(1);
+async function benchRcl8RulesOnly(ticks: number, roomGridSize = 1): Promise<number> {
+  const world = buildRcl8World(1, roomGridSize);
   const creepIds = Object.keys(world.creeps);
   const t0 = performance.now();
   for (let i = 0; i < ticks; i++) {
@@ -86,8 +113,8 @@ async function benchReferenceRulesOnly(ticks: number): Promise<number> {
   const world = buildRcl8World(1);
   const t0 = performance.now();
   for (let i = 0; i < ticks; i++) {
-    const ref = await runRefereeTickForRoom(world, "W1N1", []);
-    applyRefereeObjectsToWorld(world, "W1N1", ref);
+    const ref = await runRefereeTickForRoom(world, formatRoomName(-2, -2), []);
+    applyRefereeObjectsToWorld(world, formatRoomName(-2, -2), ref);
     world.time += 1;
   }
   const dt = (performance.now() - t0) / 1000;
@@ -157,8 +184,14 @@ async function main() {
   const emptyTps = await benchEmptyRulesOnly(2000);
   rows.push({ benchmark: "Empty room (fast, rules-only)", ticksPerSec: emptyTps, target: "-", notes: "" });
 
-  const rcl8Tps = await benchRcl8RulesOnly(2000);
-  rows.push({ benchmark: "RCL 8: 50 creeps, 400 structs (fast, rules-only)", ticksPerSec: rcl8Tps, target: ">= 1,500", notes: rcl8Tps >= 1500 ? "PASS" : "MISS" });
+  const rcl8Tps1 = await benchRcl8RulesOnly(2000, 1);
+  rows.push({ benchmark: "1-room map: RCL 8, 50 creeps (fast, rules-only)", ticksPerSec: rcl8Tps1, target: ">= 1,500", notes: rcl8Tps1 >= 1500 ? "PASS" : "MISS" });
+
+  const rcl8Tps9 = await benchRcl8RulesOnly(1000, 3);
+  rows.push({ benchmark: "9-room map (3x3, 1 active / 8 idle, fast)", ticksPerSec: rcl8Tps9, target: "measure", notes: "idleRoomFastPath=true" });
+
+  const rcl8Tps25 = await benchRcl8RulesOnly(1000, 5);
+  rows.push({ benchmark: "25-room map (5x5, 1 active / 24 idle, fast)", ticksPerSec: rcl8Tps25, target: "measure", notes: "idleRoomFastPath=true" });
 
   const refTps = await benchReferenceRulesOnly(50);
   rows.push({ benchmark: "Reference (@screeps/engine@4.4.4, rules-only)", ticksPerSec: refTps, target: "-", notes: "" });

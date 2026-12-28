@@ -5,6 +5,7 @@
 import { SCREEPS_CONSTANTS as C } from "./constants.ts";
 import { DIRECTION_DELTAS, getAdjacentRoomName, getRoomLinearDistance, posRange } from "./coords.ts";
 import { SpatialIndex } from "./spatialIndex.ts";
+import { computeActiveRooms } from "./roomActivity.ts";
 import {
   addStore,
   calcActiveBodyparts,
@@ -400,8 +401,9 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
 
   if (!skipNpcAi) emitNpcIntents(world);
 
+  const activeRooms = world.config.idleRoomFastPath ? computeActiveRooms(world) : undefined;
   const idx = sharedIndex;
-  idx.rebuild(world);
+  idx.rebuild(world, activeRooms);
 
   const rawIntents = world.intents;
   const arbitratedIntents = arbitrateIntents(rawIntents);
@@ -839,7 +841,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   if (world.config.enableKeepers) {
     newlySpawnedKeeperIds = new Set<string>();
     replacedKeeperIds = new Set<string>();
-    tickKeeperLairs(world, newlySpawnedKeeperIds, activeTestMutation, replacedKeeperIds);
+    tickKeeperLairs(world, newlySpawnedKeeperIds, activeTestMutation, replacedKeeperIds, activeRooms);
   }
 
   const containerDecayNewResources = world.config.enableDecay ? new Set<string>() : undefined;
@@ -852,6 +854,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     pendingUpgradeBlocked,
     activeTestMutation,
     pendingSafeModeActivated,
+    activeRooms,
   );
 
   // spawns/tick runs after controllers/tick so same-tick downgrade to level 0 suppresses +1 regen.
@@ -893,13 +896,13 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       }
     }
   }
-  if (world.config.enableInvaders) tickInvaderTriggersAndCores(world);
+  if (world.config.enableInvaders) tickInvaderTriggersAndCores(world, activeRooms);
 
   // 3.2 Sources, minerals, deposits
-  tickSourcesMineralsDeposits(world, idx);
+  tickSourcesMineralsDeposits(world, idx, activeRooms);
 
   // 3.3 Energy decay (pre-existing ground piles decay before tombstone/ruin/stomp/damage drops)
-  tickEnergyDecay(world, idx, containerDecayNewResources);
+  tickEnergyDecay(world, idx, containerDecayNewResources, activeRooms);
 
   // 3.4 Tombstones & ruins decay (skip Stage 1 creations matching bulk.insert snapshot behavior)
   let hasTombstonesOrRuins = false;
@@ -920,7 +923,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
     }
   }
   if (hasTombstonesOrRuins) {
-    tickTombstonesAndRuins(world, idx, dropResource, newlyCreatedTombstones, newlyCreatedRuins, activeTestMutation);
+    tickTombstonesAndRuins(world, idx, dropResource, newlyCreatedTombstones, newlyCreatedRuins, activeTestMutation, activeRooms);
   }
 
   // 3.5 Creeps & PowerCreeps tick (exact creeps/tick.js + _add-fatigue.js accumulator)

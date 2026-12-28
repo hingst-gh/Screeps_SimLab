@@ -5,6 +5,7 @@ import type { CpuMode } from "../engine/apiFactory.ts";
 import type { ExecutionMode, ScriptedBehavior } from "../runtime/botDrivers.ts";
 import type { RoomStatusInfo } from "../engine/worldState.ts";
 import type { AttackPlanName, BoostTier, EntrySide } from "./attackPlans.ts";
+import type { BodySpec } from "./bodySpec.ts";
 
 export interface CreepSpawnSpec {
   name: string;
@@ -12,8 +13,10 @@ export interface CreepSpawnSpec {
   roomName: string;
   x: number;
   y: number;
-  body: string[];
+  body: BodySpec;
   boosts?: Record<string, string>;
+  memory?: Record<string, any>;
+  ticksToLive?: number;
   roleHint?: string;
 }
 
@@ -37,8 +40,9 @@ export interface DefenderSupplySpec {
 
 export interface WaveCreepSpec {
   name?: string;
-  body: string[];
+  body: BodySpec;
   boosts?: Record<string, string>;
+  memory?: Record<string, any>;
   x?: number;
   y?: number;
   roleHint?: string;
@@ -97,9 +101,17 @@ export type ScriptedEvent =
       seat?: string;
       roomName?: string;
       edge?: "top" | "right" | "bottom" | "left";
+      x?: number;
+      y?: number;
       positions?: Array<{ x: number; y: number }>;
       nearPos?: { x: number; y: number };
       travelDistance?: number;
+      boosts?: Record<string, string>;
+      memory?: Record<string, any>;
+      repeatEvery?: number;
+      repeatCount?: number;
+      untilTick?: number;
+      respectSafeMode?: boolean;
       creeps: WaveCreepSpec[];
     }
   | {
@@ -173,6 +185,15 @@ export type ScenarioRoomSpec =
       cacheDir?: string;
       ownerId?: string;
       autoNeighbors?: boolean;
+    }
+  | {
+      kind: "map";
+      mapId: string;
+      mapsDir?: string;
+      center?: string;
+      size?: number;
+      rooms?: string[];
+      includeForeignStructures?: boolean;
     }
   | {
       kind: "blueprint";

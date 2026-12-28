@@ -1,0 +1,614 @@
+// sim/maps/mapImporter.ts — Imports an N×N neutral map section from Screeps HTTP API
+// with permanent terrain caching, dated object caching, rate limiting, resume, offline support,
+// neutral sector coordinate shifting, and partial map loading with closed omitted edges.
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { classifyRoomType, formatRoomName, parseRoomName } from "../engine/coords.ts";
+import { closeEdgesToMissingNeighbors, type BlueprintStructure, type RoomBlueprint } from "./mapGenerator.ts";
+import type { BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
+import { assertIgnoredCachePath, normalizeStore } from "./roomImporter.ts";
+
+export interface ImportMapOptions {
+  center: string;
+  size?: number;
+  shard?: string;
+  serverUrl?: string;
+  neutralId?: string;
+  outDir?: string;
+  apiCacheDir?: string;
+  rateMs?: number;
+  splitRamparts?: boolean;
+  withForeign?: boolean;
+  refresh?: boolean;
+  offline?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
+export interface ImportedMapRoomEntry {
+  roomName: string;
+  roomType: "normal" | "highway" | "sk" | "center";
+  terrainEncoded: string;
+  sources: RoomBlueprint["sources"];
+  minerals: RoomBlueprint["minerals"];
+  structures: BlueprintStructure[];
+  controller?: {
+    x: number;
+    y: number;
+    level?: number;
+    progress?: number;
+    ownerId?: string;
+    reservation?: { ownerId: string; ticksToEnd: number };
+  };
+  baseFile?: string;
+  rampartsFile?: string;
+  ownership: "unowned" | "self" | "foreign";
+  ownerId?: string;
+  objectsFetchedAt?: string;
+}
+
+export interface ImportedMapManifest {
+  schemaVersion: 1;
+  mapId: string;
+  shard: string;
+  center: string;
+  size: number;
+  withForeign: boolean;
+  selfRooms: string[];
+  foreignOwners: string[];
+  rooms: Record<string, ImportedMapRoomEntry>;
+}
+
+export interface ImportMapResult {
+  manifest: ImportedMapManifest;
+  outDir: string;
+  manifestPath: string;
+  apiCacheDir: string;
+  apiCalls: number;
+  roomsImported: number;
+}
+
+export interface LoadImportedMapOptions {
+  mapsDir?: string;
+  center?: string;
+  size?: number;
+  rooms?: string[];
+  includeForeignStructures?: boolean;
+}
+
+export interface LoadedImportedMap {
+  manifest: ImportedMapManifest;
+  blueprints: RoomBlueprint[];
+  selectedRooms: string[];
+  centerRoom: string;
+  selfStamps: Record<string, { basePath: string; rampartsPath?: string }>;
+  foreignOwners: string[];
+  mapDir: string;
+}
+
+const IMPORTABLE_MAP_STRUCTURES = new Set([
+  "spawn",
+  "extension",
+  "tower",
+  "storage",
+  "terminal",
+  "lab",
+  "link",
+  "road",
+  "container",
+  "rampart",
+  "constructedWall",
+  "extractor",
+  "factory",
+  "nuker",
+  "observer",
+  "powerSpawn",
+  "controller",
+  "keeperLair",
+  "invaderCore",
+  "portal",
+]);
+
+const NEUTRAL_STRUCTURES = new Set(["keeperLair", "portal", "invaderCore"]);
+
+function assertOddSize(size: number, label = "size"): number {
+  if (!Number.isInteger(size) || size < 1 || size > 9 || size % 2 === 0) {
+    throw new Error(`Invalid map ${label} '${String(size)}': expected odd integer in {1, 3, 5, 7, 9}`);
+  }
+  return size;
+}
+
+function writeJson(target: string, data: unknown): void {
+  const dir = dirname(target);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  writeFileSync(target, JSON.stringify(data, null, 2), "utf8");
+}
+
+function computeNeutralShift(
+  gridCoords: Array<{ wx: number; wy: number }>,
+  realNames: Set<string>,
+): { dx: number; dy: number } {
+  let minWx = Infinity;
+  let maxWx = -Infinity;
+  let minWy = Infinity;
+  let maxWy = -Infinity;
+  for (const c of gridCoords) {
+    if (c.wx < minWx) minWx = c.wx;
+    if (c.wx > maxWx) maxWx = c.wx;
+    if (c.wy < minWy) minWy = c.wy;
+    if (c.wy > maxWy) maxWy = c.wy;
+  }
+
+  const spanX = maxWx - minWx + 1;
+  const spanY = maxWy - minWy + 1;
+  const stepX = Math.max(20, Math.ceil((spanX + 10) / 10) * 10);
+  const stepY = Math.max(20, Math.ceil((spanY + 10) / 10) * 10);
+
+  let dx = 0;
+  if (maxWx < 0) dx = -stepX;
+  else if (minWx >= 0) dx = stepX;
+
+  let dy = 0;
+  if (maxWy < 0) dy = -stepY;
+  else if (minWy >= 0) dy = stepY;
+
+  if (dx === 0 && dy === 0) {
+    dx = stepX;
+    dy = stepY;
+  }
+
+  // Verify disjointness from all real rooms in the grid; bump shift by multiples of 10 if needed.
+  for (let attempt = 0; attempt < 10; attempt++) {
+    let collides = false;
+    for (const c of gridCoords) {
+      if (realNames.has(formatRoomName(c.wx + dx, c.wy + dy))) {
+        collides = true;
+        break;
+      }
+    }
+    if (!collides) break;
+    if (dx !== 0) dx += dx < 0 ? -10 : 10;
+    else dy += dy < 0 ? -10 : 10;
+  }
+  return { dx, dy };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((res) => setTimeout(res, ms));
+}
+
+export async function importMapFromScreeps(opts: ImportMapOptions): Promise<ImportMapResult> {
+  const size = assertOddSize(opts.size ?? 5);
+  const centerCoords = parseRoomName(opts.center);
+  if (!centerCoords) {
+    throw new Error(`Invalid center room name '${opts.center}'`);
+  }
+  const shard = opts.shard ?? "shard3";
+  const serverUrl = (opts.serverUrl ?? "https://screeps.com").replace(/\/+$/, "");
+  const rateMs = opts.rateMs ?? 1000;
+  const splitRamparts = opts.splitRamparts ?? true;
+  const withForeign = Boolean(opts.withForeign);
+  const refresh = Boolean(opts.refresh);
+  const offline = Boolean(opts.offline);
+  const fetchFn = opts.fetchImpl ?? fetch;
+
+  const half = (size - 1) / 2;
+  const grid: Array<{ realName: string; wx: number; wy: number }> = [];
+  const realNames = new Set<string>();
+  for (let dy = -half; dy <= half; dy++) {
+    for (let dx = -half; dx <= half; dx++) {
+      const wx = centerCoords.wx + dx;
+      const wy = centerCoords.wy + dy;
+      const realName = formatRoomName(wx, wy);
+      grid.push({ realName, wx, wy });
+      realNames.add(realName);
+    }
+  }
+
+  const shift = computeNeutralShift(grid, realNames);
+  const neutralCenter = formatRoomName(centerCoords.wx + shift.dx, centerCoords.wy + shift.dy);
+  const neutralId = opts.neutralId?.trim() || `map-${neutralCenter}-${size}x${size}`;
+  const outDir = resolve(opts.outDir ?? join(".sim-cache", "maps", neutralId));
+  const apiCacheDir = resolve(opts.apiCacheDir ?? join(".sim-cache", "screeps-api", shard));
+  assertIgnoredCachePath(outDir, "imported map");
+  assertIgnoredCachePath(apiCacheDir, "API cache");
+  const terrainCacheDir = join(apiCacheDir, "terrain");
+  const objectsCacheDir = join(apiCacheDir, "objects");
+  if (!existsSync(terrainCacheDir)) mkdirSync(terrainCacheDir, { recursive: true });
+  if (!existsSync(objectsCacheDir)) mkdirSync(objectsCacheDir, { recursive: true });
+
+  // Token read strictly from process.env.SCREEPS_TOKEN; never logged or persisted.
+  const token = process.env.SCREEPS_TOKEN?.trim();
+  const headers: Record<string, string> = token ? { "X-Token": token } : {};
+
+  let apiCalls = 0;
+  let lastCallMs = 0;
+  const throttledFetchJson = async (url: string): Promise<any> => {
+    if (rateMs > 0 && lastCallMs > 0) {
+      const elapsed = Date.now() - lastCallMs;
+      if (elapsed < rateMs) await sleepMs(rateMs - elapsed);
+    }
+    apiCalls++;
+    lastCallMs = Date.now();
+    const res = await fetchFn(url, { headers });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${url.split("?")[0]}`);
+    }
+    return res.json();
+  };
+
+  // Fetch or load /api/auth/me cache to distinguish self rooms from foreign rooms.
+  const meCachePath = join(apiCacheDir, "me.json");
+  let myUserId: string | undefined;
+  if (existsSync(meCachePath) && (!refresh || offline || !token)) {
+    try {
+      const me = JSON.parse(readFileSync(meCachePath, "utf8"));
+      if (typeof me?._id === "string" && me._id) myUserId = me._id;
+    } catch {
+      // ignore invalid cache file
+    }
+  } else if (!offline && token) {
+    try {
+      const me = await throttledFetchJson(`${serverUrl}/api/auth/me`);
+      if (typeof me?._id === "string" && me._id) {
+        myUserId = me._id;
+        writeJson(meCachePath, { _id: me._id, username: me.username ?? "" });
+      }
+    } catch {
+      if (existsSync(meCachePath)) {
+        const me = JSON.parse(readFileSync(meCachePath, "utf8"));
+        if (typeof me?._id === "string" && me._id) myUserId = me._id;
+      }
+    }
+  }
+
+  const foreignOwnerMap = new Map<string, string>();
+  const mapOwner = (rawUser: unknown): { id?: string; kind: "unowned" | "self" | "foreign" } => {
+    if (typeof rawUser !== "string" || !rawUser) return { kind: "unowned" };
+    if (rawUser === "Invader" || rawUser === "Source Keeper") return { id: rawUser, kind: "unowned" };
+    if (myUserId && rawUser === myUserId) return { id: "self", kind: "self" };
+    let neutral = foreignOwnerMap.get(rawUser);
+    if (!neutral) {
+      neutral = `foreign_${foreignOwnerMap.size + 1}`;
+      foreignOwnerMap.set(rawUser, neutral);
+    }
+    return { id: neutral, kind: "foreign" };
+  };
+
+  const roomsManifest: Record<string, ImportedMapRoomEntry> = {};
+  const selfRooms: string[] = [];
+
+  for (const cell of grid) {
+    const neutralName = formatRoomName(cell.wx + shift.dx, cell.wy + shift.dy);
+    const tPath = join(terrainCacheDir, `${cell.realName}.json`);
+    const oPath = join(objectsCacheDir, `${cell.realName}.json`);
+
+    // 1. Terrain is cached forever (never re-fetched even on --refresh).
+    let terrainEncoded: string;
+    if (existsSync(tPath)) {
+      const cachedT = JSON.parse(readFileSync(tPath, "utf8"));
+      terrainEncoded = cachedT.terrainEncoded;
+      if (!terrainEncoded || terrainEncoded.length < 2500) {
+        throw new Error(`Invalid cached terrain for ${neutralName}`);
+      }
+    } else if (offline) {
+      throw new Error(`Offline mode: missing cached terrain for room ${cell.realName}`);
+    } else {
+      const tUrl = `${serverUrl}/api/game/room-terrain?room=${encodeURIComponent(cell.realName)}&encoded=1&shard=${encodeURIComponent(shard)}`;
+      const tData = await throttledFetchJson(tUrl);
+      terrainEncoded = tData?.terrain?.[0]?.terrain;
+      if (!terrainEncoded || terrainEncoded.length < 2500) {
+        throw new Error(`Invalid terrain payload for room ${cell.realName}`);
+      }
+      writeJson(tPath, { roomName: cell.realName, shard, terrainEncoded });
+    }
+
+    // 2. Objects are cached with fetchedAt ISO timestamp and refreshed only on --refresh.
+    let objects: any[] = [];
+    let objectsFetchedAt: string | undefined;
+    if (existsSync(oPath) && (!refresh || offline)) {
+      const cachedO = JSON.parse(readFileSync(oPath, "utf8"));
+      objects = Array.isArray(cachedO.objects) ? cachedO.objects : [];
+      objectsFetchedAt = typeof cachedO.fetchedAt === "string" ? cachedO.fetchedAt : undefined;
+    } else if (offline) {
+      throw new Error(`Offline mode: missing cached objects for room ${cell.realName}`);
+    } else {
+      const oUrl = `${serverUrl}/api/game/room-objects?room=${encodeURIComponent(cell.realName)}&shard=${encodeURIComponent(shard)}`;
+      const oData = await throttledFetchJson(oUrl);
+      objects = Array.isArray(oData?.objects) ? oData.objects : [];
+      objectsFetchedAt = new Date().toISOString();
+      writeJson(oPath, { fetchedAt: objectsFetchedAt, roomName: cell.realName, shard, objects });
+    }
+
+    const sources: RoomBlueprint["sources"] = [];
+    const minerals: RoomBlueprint["minerals"] = [];
+    const structures: BlueprintStructure[] = [];
+    const baseStructures: BaseStampStructureInput[] = [];
+    const overlayStructures: RampartOverlayStructureInput[] = [];
+
+    let roomOwnership: "unowned" | "self" | "foreign" = "unowned";
+    let roomOwnerId: string | undefined;
+    let ctrlInfo: ImportedMapRoomEntry["controller"];
+    let safeModes: number | undefined;
+    let controllerProgress: number | undefined;
+    let rcl = 1;
+
+    // First determine room controller ownership so we know whether to keep foreign buildings.
+    const rawCtrl = objects.find((o) => o && o.type === "controller");
+    if (rawCtrl) {
+      const mapped = mapOwner(rawCtrl.user);
+      roomOwnership = mapped.kind;
+      roomOwnerId = mapped.id;
+      const lvl = typeof rawCtrl.level === "number" && Number.isInteger(rawCtrl.level) ? rawCtrl.level : 0;
+      rcl = Math.min(8, Math.max(1, lvl || 1));
+      if (typeof rawCtrl.progress === "number" && Number.isFinite(rawCtrl.progress)) {
+        controllerProgress = Math.max(0, Math.floor(rawCtrl.progress));
+      }
+      if (typeof rawCtrl.safeModeAvailable === "number" && Number.isFinite(rawCtrl.safeModeAvailable)) {
+        safeModes = Math.max(0, Math.floor(rawCtrl.safeModeAvailable));
+      }
+      let reservation: { ownerId: string; ticksToEnd: number } | undefined;
+      if (rawCtrl.reservation && typeof rawCtrl.reservation.user === "string" && rawCtrl.reservation.user) {
+        const resOwner = mapOwner(rawCtrl.reservation.user);
+        const endT =
+          typeof rawCtrl.reservation.ticksToEnd === "number"
+            ? Math.max(0, Math.floor(rawCtrl.reservation.ticksToEnd))
+            : typeof rawCtrl.reservation.endTime === "number"
+              ? 3000
+              : 0;
+        if (resOwner.id) reservation = { ownerId: resOwner.id, ticksToEnd: endT };
+      }
+      ctrlInfo = {
+        x: rawCtrl.x,
+        y: rawCtrl.y,
+        ...(lvl > 0 ? { level: lvl } : {}),
+        ...(controllerProgress !== undefined ? { progress: controllerProgress } : {}),
+        ...(mapped.id ? { ownerId: mapped.id } : {}),
+        ...(reservation ? { reservation } : {}),
+      };
+    }
+
+    const keepForeignBuildings = roomOwnership === "foreign" && withForeign;
+
+    for (const o of objects) {
+      if (!o || typeof o.type !== "string") continue;
+      if (o.type === "source") {
+        sources.push({ x: o.x, y: o.y, energyCapacity: o.energyCapacity ?? 3000 });
+        continue;
+      }
+      if (o.type === "mineral") {
+        minerals.push({
+          x: o.x,
+          y: o.y,
+          mineralType: o.mineralType ?? "H",
+          mineralAmount: o.mineralAmount ?? 35000,
+          density: o.density ?? 2,
+        });
+        continue;
+      }
+      if (!IMPORTABLE_MAP_STRUCTURES.has(o.type)) continue;
+
+      const isAlwaysKept = o.type === "controller" || NEUTRAL_STRUCTURES.has(o.type);
+      const isOwnedBySelf = roomOwnership === "self" && (!o.user || o.user === myUserId);
+      const includeStruct = isAlwaysKept || isOwnedBySelf || keepForeignBuildings;
+      if (!includeStruct) continue;
+
+      const store = normalizeStore(o);
+      const mappedOwner = o.type === "controller" ? (roomOwnerId ? { id: roomOwnerId } : {}) : mapOwner(o.user);
+      const structSafeModes =
+        o.type === "controller" && typeof o.safeModeAvailable === "number"
+          ? Math.max(0, Math.floor(o.safeModeAvailable))
+          : undefined;
+
+      const bpStruct: BlueprintStructure = {
+        structureType: o.type,
+        x: o.x,
+        y: o.y,
+        ...(mappedOwner.id ? { ownerId: mappedOwner.id } : {}),
+        ...(typeof o.hits === "number" ? { hits: o.hits } : {}),
+        ...(typeof o.hitsMax === "number" ? { hitsMax: o.hitsMax } : {}),
+        ...(store ? { store } : {}),
+        ...(typeof o.level === "number" ? { level: o.level } : {}),
+        ...(typeof o.name === "string" && o.name ? { name: o.name } : {}),
+        ...(typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
+        ...(structSafeModes !== undefined ? { safeModeAvailable: structSafeModes } : {}),
+        ...(o.type === "controller" && ctrlInfo?.reservation ? { reservation: ctrlInfo.reservation } : {}),
+      };
+      structures.push(bpStruct);
+
+      if (
+        roomOwnership === "self" &&
+        Number.isInteger(o.x) &&
+        Number.isInteger(o.y) &&
+        o.x >= 1 &&
+        o.x <= 48 &&
+        o.y >= 1 &&
+        o.y <= 48 &&
+        !NEUTRAL_STRUCTURES.has(o.type)
+      ) {
+        const isBarrier = o.type === "rampart" || o.type === "constructedWall";
+        if (splitRamparts && isBarrier) {
+          overlayStructures.push({
+            type: o.type as "rampart" | "constructedWall",
+            x: o.x,
+            y: o.y,
+            ...(typeof o.hits === "number" ? { hits: o.hits } : {}),
+            ...(o.type === "rampart" && typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
+          });
+        } else {
+          baseStructures.push({
+            type: o.type,
+            x: o.x,
+            y: o.y,
+            ...(typeof o.hits === "number" ? { hits: o.hits } : {}),
+            ...(store ? { store } : {}),
+            ...(typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
+            ...(typeof o.name === "string" && o.name ? { name: o.name } : {}),
+            ...(structSafeModes !== undefined ? { safeModeAvailable: structSafeModes } : {}),
+          });
+        }
+      }
+    }
+
+    let baseFile: string | undefined;
+    let rampartsFile: string | undefined;
+    if (roomOwnership === "self") {
+      selfRooms.push(neutralName);
+      baseFile = join("rooms", `${neutralName}-base.json`);
+      const stamp: BaseStampFile = {
+        room: neutralName,
+        rcl,
+        structures: baseStructures,
+        ...(safeModes !== undefined ? { safeModes } : {}),
+        ...(controllerProgress !== undefined ? { controllerProgress } : {}),
+        meta: { shard, mapId: neutralId },
+      };
+      writeJson(join(outDir, baseFile), stamp);
+      if (splitRamparts) {
+        rampartsFile = join("rooms", `${neutralName}-ramparts.json`);
+        const overlay: RampartOverlayFile = {
+          room: neutralName,
+          rcl,
+          name: "imported",
+          structures: overlayStructures,
+          meta: { shard, mapId: neutralId },
+        };
+        writeJson(join(outDir, rampartsFile), overlay);
+      }
+    }
+
+    roomsManifest[neutralName] = {
+      roomName: neutralName,
+      roomType: classifyRoomType(neutralName),
+      terrainEncoded,
+      sources,
+      minerals,
+      structures,
+      ...(ctrlInfo ? { controller: ctrlInfo } : {}),
+      ...(baseFile ? { baseFile } : {}),
+      ...(rampartsFile ? { rampartsFile } : {}),
+      ownership: roomOwnership,
+      ...(roomOwnerId ? { ownerId: roomOwnerId } : {}),
+      ...(objectsFetchedAt ? { objectsFetchedAt } : {}),
+    };
+  }
+
+  const manifest: ImportedMapManifest = {
+    schemaVersion: 1,
+    mapId: neutralId,
+    shard,
+    center: neutralCenter,
+    size,
+    withForeign,
+    selfRooms: selfRooms.sort(),
+    foreignOwners: Array.from(foreignOwnerMap.values()).sort(),
+    rooms: roomsManifest,
+  };
+  const manifestPath = join(outDir, "map.json");
+  writeJson(manifestPath, manifest);
+
+  return {
+    manifest,
+    outDir,
+    manifestPath,
+    apiCacheDir,
+    apiCalls,
+    roomsImported: grid.length,
+  };
+}
+
+export function loadImportedMap(
+  mapId: string,
+  opts: LoadImportedMapOptions = {},
+): LoadedImportedMap {
+  let manifestPath: string;
+  if (mapId.endsWith(".json") && existsSync(resolve(mapId))) {
+    manifestPath = resolve(mapId);
+  } else {
+    const mapsDir = resolve(opts.mapsDir ?? join(".sim-cache", "maps"));
+    manifestPath = join(mapsDir, mapId, "map.json");
+  }
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Imported map '${mapId}' not found at ${manifestPath}`);
+  }
+  const mapDir = dirname(manifestPath);
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as ImportedMapManifest;
+
+  let selectedRooms: string[];
+  let centerRoom = opts.center ?? manifest.center;
+  if (opts.rooms && opts.rooms.length > 0) {
+    selectedRooms = [];
+    for (const rn of opts.rooms) {
+      if (!manifest.rooms[rn]) {
+        throw new Error(
+          `Room '${rn}' is not present in imported map '${manifest.mapId}'. Available: ${Object.keys(manifest.rooms).sort().join(", ")}`,
+        );
+      }
+      if (!selectedRooms.includes(rn)) selectedRooms.push(rn);
+    }
+    if (!opts.center) centerRoom = selectedRooms[0];
+  } else if (opts.size !== undefined) {
+    const subSize = assertOddSize(opts.size, "size");
+    const c = parseRoomName(centerRoom);
+    if (!c) throw new Error(`Invalid center room '${centerRoom}' for map '${manifest.mapId}'`);
+    const half = (subSize - 1) / 2;
+    selectedRooms = [];
+    for (let dy = -half; dy <= half; dy++) {
+      for (let dx = -half; dx <= half; dx++) {
+        const rn = formatRoomName(c.wx + dx, c.wy + dy);
+        if (manifest.rooms[rn]) selectedRooms.push(rn);
+      }
+    }
+    if (selectedRooms.length === 0) {
+      throw new Error(`No rooms from imported map '${manifest.mapId}' match center '${centerRoom}' with size ${subSize}`);
+    }
+  } else {
+    selectedRooms = Object.keys(manifest.rooms).sort();
+  }
+
+  const rawBlueprints: RoomBlueprint[] = [];
+  const selfStamps: Record<string, { basePath: string; rampartsPath?: string }> = {};
+  const foreignOwnersSet = new Set<string>();
+  const includeForeign = opts.includeForeignStructures !== false;
+
+  for (const rn of selectedRooms) {
+    const entry = manifest.rooms[rn];
+    if (entry.baseFile) {
+      selfStamps[rn] = {
+        basePath: join(mapDir, entry.baseFile),
+        ...(entry.rampartsFile ? { rampartsPath: join(mapDir, entry.rampartsFile) } : {}),
+      };
+    }
+    const structures = entry.structures.filter((s) => {
+      if (s.ownerId && s.ownerId.startsWith("foreign_") && s.structureType !== "controller") {
+        if (!includeForeign) return false;
+      }
+      return true;
+    }).map((s) => {
+      if (s.ownerId && s.ownerId.startsWith("foreign_")) foreignOwnersSet.add(s.ownerId);
+      if (s.reservation?.ownerId && s.reservation.ownerId.startsWith("foreign_")) {
+        foreignOwnersSet.add(s.reservation.ownerId);
+      }
+      return { ...s };
+    });
+    rawBlueprints.push({
+      roomName: rn,
+      roomType: entry.roomType,
+      terrainEncoded: entry.terrainEncoded,
+      sources: entry.sources.map((s) => ({ ...s })),
+      minerals: entry.minerals.map((m) => ({ ...m })),
+      structures,
+    });
+  }
+
+  const blueprints = closeEdgesToMissingNeighbors(rawBlueprints);
+  return {
+    manifest,
+    blueprints,
+    selectedRooms,
+    centerRoom,
+    selfStamps,
+    foreignOwners: Array.from(foreignOwnersSet).sort(),
+    mapDir,
+  };
+}

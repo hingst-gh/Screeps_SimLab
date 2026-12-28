@@ -10,6 +10,7 @@ import {
   type RoomStatusInfo,
   type WorldState,
 } from "../engine/worldState.ts";
+import { invalidateRoomActivity } from "../engine/roomActivity.ts";
 
 export interface BlueprintStructure {
   structureType: string;
@@ -26,6 +27,7 @@ export interface BlueprintStructure {
   ticksToSpawn?: number;
   destination?: { x: number; y: number; roomName: string };
   safeModeAvailable?: number;
+  reservation?: { ownerId: string; ticksToEnd: number; username?: string };
 }
 
 export interface RoomBlueprint {
@@ -460,6 +462,7 @@ export function clearRoomObjects(world: WorldState, roomName: string): void {
     room.visuals = {};
     room.harvestedEnergyTotal = 0;
   }
+  invalidateRoomActivity(world);
 }
 
 export function loadRoomBlueprint(
@@ -542,6 +545,15 @@ export function loadRoomBlueprint(
         s.safeModeAvailable !== undefined
           ? Math.max(0, Math.floor(s.safeModeAvailable))
           : (isOwnedController ? 1 : (isController ? 0 : undefined)),
+      ...(isController && s.reservation
+        ? {
+            reservation: {
+              ownerId: s.reservation.ownerId,
+              username: s.reservation.username ?? world.factions[s.reservation.ownerId]?.username ?? s.reservation.ownerId,
+              ticksToEnd: s.reservation.ticksToEnd,
+            },
+          }
+        : {}),
       isPublic: s.isPublic,
       power: s.power,
       ticksToSpawn: s.ticksToSpawn,
@@ -558,6 +570,7 @@ export function loadRoomBlueprint(
                 : undefined,
     };
   }
+  invalidateRoomActivity(world);
 
   let ctrlCount = 0;
   for (const id in world.structures) {
@@ -1045,4 +1058,36 @@ export function mirrorRoomBlueprint(
         : {}),
     })),
   };
+}
+
+/**
+ * Closes room border edges (sets them to wall=1) for every cardinal neighbor
+ * that is NOT present in the provided blueprints array.
+ */
+export function closeEdgesToMissingNeighbors(blueprints: RoomBlueprint[]): RoomBlueprint[] {
+  const loaded = new Set<string>(blueprints.map((b) => b.roomName));
+  return blueprints.map((bp) => {
+    const topRn = getAdjacentRoomName(bp.roomName, 1);
+    const rightRn = getAdjacentRoomName(bp.roomName, 3);
+    const bottomRn = getAdjacentRoomName(bp.roomName, 5);
+    const leftRn = getAdjacentRoomName(bp.roomName, 7);
+    const closeTop = !topRn || !loaded.has(topRn);
+    const closeRight = !rightRn || !loaded.has(rightRn);
+    const closeBottom = !bottomRn || !loaded.has(bottomRn);
+    const closeLeft = !leftRn || !loaded.has(leftRn);
+    if (!closeTop && !closeRight && !closeBottom && !closeLeft) {
+      return { ...bp };
+    }
+    const t = decodeTerrain(bp.terrainEncoded);
+    for (let i = 0; i < 50; i++) {
+      if (closeTop) t[i] = 1;
+      if (closeBottom) t[49 * 50 + i] = 1;
+      if (closeLeft) t[i * 50] = 1;
+      if (closeRight) t[i * 50 + 49] = 1;
+    }
+    return {
+      ...bp,
+      terrainEncoded: encodeTerrain(t),
+    };
+  });
 }

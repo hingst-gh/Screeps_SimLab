@@ -10,6 +10,7 @@ import { runBatchWithPool, defaultWorkerCount } from "./runner/pool.ts";
 import { runMatch } from "./runner/matchRunner.ts";
 import { startLiveCameraServer } from "./ui/liveServer.ts";
 import { importRoomFromScreeps } from "./maps/roomImporter.ts";
+import { importMapFromScreeps } from "./maps/mapImporter.ts";
 import { exportRoomBlueprint, generateStandardRoom, loadRoomBlueprint } from "./maps/mapGenerator.ts";
 import { createFactionState, createWorldState } from "./engine/worldState.ts";
 import { FastRealmDriver } from "./runtime/botDrivers.ts";
@@ -53,6 +54,8 @@ const BOOLEAN_FLAGS = new Set([
   "no-calibrate",
   "holdout",
   "split-ramparts",
+  "with-foreign",
+  "refresh",
 ]);
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -162,6 +165,9 @@ Usage:
                      [--neutral-id ID] [--out-dir DIR] [--out-base FILE] [--out-ramparts FILE]
                      [--out-terrain FILE] [--split-ramparts] [--overlay-name NAME] [--offline] [--json]
                      (Auth token is read strictly from SCREEPS_TOKEN env var; never pass --token.)
+  npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--server https://screeps.com]
+                     [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N]
+                     [--split-ramparts] [--with-foreign] [--refresh] [--offline] [--json]
 
 Stock presets: ${listStockPresets().join(", ")} (aliases: rcl8, rcl8-t3)
 Suites: ${BUILTIN_SUITES.map((s) => s.name).join(", ")}
@@ -898,6 +904,8 @@ async function main(): Promise<void> {
             consoleResults: r.consoleResults ?? [],
             seatStats: r.seatStats,
             stateHash: r.stateHash,
+            roomsLoaded: r.roomsLoaded,
+            roomsLoadedNames: r.roomsLoadedNames,
             firstErrors: r.botErrors.slice(0, 10),
             netEfficiencyScore: r.netEfficiencyScore,
             failureDiagnosis: r.failureDiagnosis,
@@ -1170,6 +1178,59 @@ async function main(): Promise<void> {
       cachePath: res.cachePath,
       fromCache: res.fromCache,
     });
+    return;
+  }
+
+  if (cmd === "import-map") {
+    if (flags.token !== undefined) {
+      throw new Error("Do not pass API tokens on the command line; set the SCREEPS_TOKEN environment variable instead.");
+    }
+    validateFlags(
+      "import-map",
+      flags,
+      new Set([
+        "size", "shard", "server", "neutral-id", "out-dir", "api-cache-dir",
+        "rate-ms", "split-ramparts", "with-foreign", "refresh", "offline", "json", "help",
+      ]),
+    );
+    const center = positional[1];
+    if (!center) {
+      throw new Error(
+        "Usage: npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N] [--split-ramparts] [--with-foreign] [--refresh] [--offline] [--json]",
+      );
+    }
+    const res = await importMapFromScreeps({
+      center,
+      size: numFlag(flags, "size"),
+      shard: strFlag(flags, "shard"),
+      serverUrl: strFlag(flags, "server"),
+      neutralId: strFlag(flags, "neutral-id"),
+      outDir: strFlag(flags, "out-dir"),
+      apiCacheDir: strFlag(flags, "api-cache-dir"),
+      rateMs: numFlag(flags, "rate-ms"),
+      splitRamparts: flags["split-ramparts"] === false ? false : true,
+      withForeign: Boolean(flags["with-foreign"]),
+      refresh: Boolean(flags.refresh),
+      offline: Boolean(flags.offline),
+    });
+    outputJsonOrTable(
+      asJson,
+      {
+        mapId: res.manifest.mapId,
+        shard: res.manifest.shard,
+        center: res.manifest.center,
+        size: res.manifest.size,
+        roomsImported: res.roomsImported,
+        selfRooms: res.manifest.selfRooms,
+        foreignOwners: res.manifest.foreignOwners,
+        withForeign: res.manifest.withForeign,
+        outDir: res.outDir,
+        manifestPath: res.manifestPath,
+        apiCacheDir: res.apiCacheDir,
+        apiCalls: res.apiCalls,
+      },
+      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}`,
+    );
     return;
   }
 

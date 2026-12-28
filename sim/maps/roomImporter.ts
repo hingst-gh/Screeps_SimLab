@@ -3,12 +3,39 @@
 // RampartOverlayFile. Auth token is read strictly from process.env.SCREEPS_TOKEN (never logged or saved).
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { classifyRoomType } from "../engine/coords.ts";
 import type { BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
 import type { BlueprintStructure, RoomBlueprint } from "./mapGenerator.ts";
 import type { TerrainFileData } from "./pool.ts";
 import type { DefenderSupplySpec } from "../scenarios/types.ts";
+
+const IGNORED_CACHE_PREFIXES = [
+  ".sim-cache",
+  "sim/maps/cache",
+  "sim/data",
+  "sim/snapshots",
+  "neutral-names",
+];
+
+/**
+ * Ensures imported maps, API caches, and private memory files are never written
+ * into tracked repository directories (only ignored cache folders or paths outside cwd).
+ */
+export function assertIgnoredCachePath(targetPath: string, label: string): void {
+  const abs = resolve(targetPath);
+  const rel = relative(process.cwd(), abs).replace(/\\/g, "/");
+  if (!rel || (!rel.startsWith("..") && !isAbsolute(rel))) {
+    const allowed = IGNORED_CACHE_PREFIXES.some(
+      (prefix) => rel === prefix || rel.startsWith(`${prefix}/`),
+    );
+    if (!allowed) {
+      throw new Error(
+        `Refusing to write ${label} to tracked repository path '${targetPath}'. Use an ignored cache directory such as '.sim-cache/...'.`,
+      );
+    }
+  }
+}
 
 export interface ImportRoomOptions {
   roomName: string;
@@ -69,7 +96,7 @@ interface RawCachedRoom {
   objects: any[];
 }
 
-function normalizeStore(o: any): Record<string, number> | undefined {
+export function normalizeStore(o: any): Record<string, number> | undefined {
   const store: Record<string, number> = {};
   if (o.store && typeof o.store === "object") {
     for (const [k, v] of Object.entries(o.store)) {

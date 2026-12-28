@@ -361,6 +361,7 @@ export interface WorldConfig {
   enableInvaders: boolean;
   enableKeepers: boolean;
   enableDecay: boolean;
+  idleRoomFastPath?: boolean;
   nukeLandTime?: number;
   skipNpcMarket?: boolean;
 }
@@ -483,6 +484,7 @@ export function createWorldState(
       enableInvaders: configOverrides.enableInvaders ?? true,
       enableKeepers: configOverrides.enableKeepers ?? true,
       enableDecay: configOverrides.enableDecay ?? true,
+      idleRoomFastPath: configOverrides.idleRoomFastPath ?? false,
       nukeLandTime: configOverrides.nukeLandTime,
       skipNpcMarket: configOverrides.skipNpcMarket,
     },

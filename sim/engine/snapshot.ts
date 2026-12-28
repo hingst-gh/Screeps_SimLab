@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createPrng, IdGenerator, type PrngFn } from "./prng.ts";
 import { decodeTerrain, encodeTerrain } from "../maps/mapGenerator.ts";
+import { invalidateRoomActivity } from "./roomActivity.ts";
 import type {
   CombatBeam,
   ConstructionSiteState,
@@ -198,7 +199,7 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
     };
   }
 
-  return {
+  const restored: WorldState = {
     time: snap.time,
     seed: snap.seed,
     rng: createPrng(snap.seed, snap.rngState),
@@ -224,6 +225,8 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
     intents: deepClone(snap.intents),
     intentSeq: snap.intentSeq,
   };
+  invalidateRoomActivity(restored);
+  return restored;
 }
 
 function canonicalizeForHash(val: any): any {

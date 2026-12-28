@@ -15,6 +15,7 @@ import { runBatchWithPool } from "../runner/pool.ts";
 import { loadReplayFile, MatchRecorder, reconstructFrameState } from "../runner/recorder.ts";
 import { SimDatabase } from "../db/database.ts";
 import { probeContainment } from "../runtime/containment.ts";
+import { expandBodySpec } from "../scenarios/bodySpec.ts";
 import type { ScenarioSpec } from "../scenarios/types.ts";
 
 function makeTempDir(prefix: string): string {
@@ -550,8 +551,8 @@ describe("self-play findings & replay recorder", () => {
       w.factions.blue = createFactionState("blue", "Blue");
       w.factions.red = createFactionState("red", "Red");
       loadRoomBlueprint(w, spec.rooms[0]);
-      spawnCreepRecord(w, { name: "a1", ownerId: "blue", pos: { x: 24, y: 25, roomName: "W2N2" }, body: spec.creeps[0].body });
-      spawnCreepRecord(w, { name: "r1", ownerId: "red", pos: { x: 26, y: 25, roomName: "W2N2" }, body: spec.creeps[1].body });
+      spawnCreepRecord(w, { name: "a1", ownerId: "blue", pos: { x: 24, y: 25, roomName: "W2N2" }, body: expandBodySpec(spec.creeps[0].body) });
+      spawnCreepRecord(w, { name: "r1", ownerId: "red", pos: { x: 26, y: 25, roomName: "W2N2" }, body: expandBodySpec(spec.creeps[1].body) });
       const { FastRealmDriver, ScriptedActorDriver } = await import("../runtime/botDrivers.ts");
       const dB = new FastRealmDriver({ factionId: "blue", botPath, world: w, quiet: true });
       const dR = new ScriptedActorDriver({ factionId: "red", behavior: "raider_pack", world: w, targetRoom: "W2N2" });

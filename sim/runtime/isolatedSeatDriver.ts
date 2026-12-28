@@ -363,6 +363,30 @@ export class IsolatedSeatDriver implements BotDriver {
     return world.factions[this.factionId]?.rawMemory ?? "";
   }
 
+  setCreepMemory(creepName: string, mem: Record<string, any>, world: WorldState = this.worldRef): void {
+    const faction = world.factions[this.factionId];
+    if (!faction) return;
+    let parsed: Record<string, any> = {};
+    if (faction.rawMemory) {
+      try {
+        const obj = JSON.parse(faction.rawMemory);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) parsed = obj;
+      } catch {
+        parsed = {};
+      }
+    }
+    if (!parsed.creeps || typeof parsed.creeps !== "object" || Array.isArray(parsed.creeps)) {
+      parsed.creeps = {};
+    }
+    parsed.creeps[creepName] = {
+      ...(parsed.creeps[creepName] && typeof parsed.creeps[creepName] === "object" ? parsed.creeps[creepName] : {}),
+      ...JSON.parse(JSON.stringify(mem)),
+    };
+    const raw = JSON.stringify(parsed);
+    faction.rawMemory = raw;
+    faction.ledger.memoryBytesLast = raw.length;
+  }
+
   getRngState(): number | undefined {
     return this.lastRngState;
   }

@@ -23,6 +23,9 @@ npm run sim -- matrix path/to/matrix.json --workers 4 --measures rclReached,blue
 # Import a live room into base stamp + terrain + optional rampart overlay
 # Auth token is read ONLY from SCREEPS_TOKEN; never pass --token on the CLI.
 SCREEPS_TOKEN=... npm run sim -- import-room W1N1 --shard shard3 --split-ramparts --neutral-id imported-01
+
+# Import a neutral N×N map section (odd size 1..9, default 5) into .sim-cache/maps/<neutralId>
+SCREEPS_TOKEN=... npm run sim -- import-map W1N1 --size 5 --shard shard3 --split-ramparts --with-foreign
 ```
 
 ## Schema Overview
@@ -44,7 +47,7 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `enableInvaders` | `boolean` | Enable NPC Invader spawning (default `false`). |
 | `enableKeepers` | `boolean` | Enable Source Keeper NPC behavior (default `false`). |
 | `enableDecay` | `boolean` | Enable structure/rampart decay (default `false`). |
-| `roomSpecs` | `ScenarioRoomSpec[]` | Declarative rooms: `generated`, `terrain-file`, `pool`, `import`, or `blueprint`. |
+| `roomSpecs` | `ScenarioRoomSpec[]` | Declarative rooms: `generated`, `terrain-file`, `pool`, `import`, `map`, or `blueprint`. |
 | `rooms` | `RoomBlueprint[]` | Pre-encoded room blueprints (used directly by generated/compiled scenarios). |
 | `base` | `string` | Path to a `BaseStampFile` JSON (requires `pool` map id inside `base.room`). |
 | `ramparts` | `string \| string[]` | One or more `RampartOverlayFile` JSON paths layered onto `base`. |
@@ -53,11 +56,11 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `terrainDir` | `string` | Directory containing `*-terrain.json` files merged into the map pool. |
 | `mirrorX` | `boolean` | Mirror room terrain and structures horizontally across X. |
 | `factions` / `seats` | `FactionControllerSpec[]` | Any number of seats (`id`, `username`, `kind`, `botPath`, `behavior`, `roomName`, `rcl`, `basePath`, `rampartsPath`, `stock`, `supply`, `safeModes`, `initialMemory`, `initialSegments`, `cpuLimit`, `cpuBucket`, `gcl`, `gpl`, `allyIds`, `weights`, `globalResetAtTicks`). `botPath` supports `"opponent:<name>"` which fetches into an ignored cache and runs inside OS-isolated containment. |
-| `creeps` | `CreepSpawnSpec[]` | Creeps already alive at tick 1 (`name`, `ownerId`, `roomName`, `x`, `y`, `body`, `boosts`, `roleHint`). |
+| `creeps` | `CreepSpawnSpec[]` | Creeps already alive at tick 1 (`name`, `ownerId`, `roomName`, `x`, `y`, `body`, `boosts`, `memory`, `ticksToLive`, `roleHint`). `body` accepts either a part list (e.g. `["move","attack"]`) or a part-count map (e.g. `{"tough":10,"ranged_attack":15,"heal":15,"move":10}`) expanded in canonical Screeps order. |
 | `stock` | `string \| string[]` | Preset name (`rcl8-boosted`, `rcl8-t2`, `rcl8-t1`, `rcl8-unboosted`, `rcl6-boosted`; aliases `rcl8`, `rcl8-t3`) and/or `key=value` overrides (e.g. `"rcl8-boosted,storage.energy=800000"`). |
 | `supply` | `DefenderSupplySpec` | Explicit `storage`, `terminal`, `towers`, `spawns`, `extensions`, `labs`, and `income` (`closed` or `remote`). |
 | `safeModes` | `number` | Overrides controller `safeModeAvailable`. When omitted, uses the base stamp file's value (default `1` for owned controllers). |
-| `events` | `ScriptedEvent[]` | Timed events: `spawn_wave`, `spawn_power_creep`, `spawn_nuke`, `cut_remote_income`, `console`, `flag`. With `fromState`, event `tick` values are absolute `Game.time`. |
+| `events` | `ScriptedEvent[]` | Timed events: `spawn_wave` (supports `ownerId`/`seat`, `roomName`, `edge` or explicit `x`/`y`, `boosts`, `memory`, `repeatEvery`, `repeatCount`, `untilTick`, `respectSafeMode`, and `creeps` with `BodySpec` and per-creep `memory`/`boosts`), `spawn_power_creep`, `spawn_nuke`, `cut_remote_income`, `console`, `flag`. With `fromState`, event `tick` values are absolute `Game.time`. |
 | `reinforcements` | `WaveReinforcementSpec[]` | Dynamic wave spawner (`count`, `budget`, or `continuous`) with safe-mode waiting and target switching. |
 | `attackPlan` | `ScenarioAttackPlanSpec` | Declarative built-in attack plan (`planName`, `ownerId`, `defenderId`, `boostTier`, `size`, `waves`, `entryRank`, `seed`, etc.). |
 | `fromState` | `string` | Path to a saved `WorldSnapshot` JSON to resume/branch from (preserves rooms, structures, creeps, Memory, segments, RNG state). Event ticks and reported ticks remain absolute `Game.time`, while `maxTicks` counts ticks from the resume point. |
@@ -68,7 +71,7 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `recordEvery` | `number` | Record every Nth eligible tick (anchored at the first eligible tick; integer >= 1). |
 | `recordRooms` | `string[]` | Restrict recorded frames to these room names. |
 | `endConditions` | `ScenarioEndConditions` | `{ maxTicks, stopOnCoreLost, stopOnAllSpawnsLost, stopOnRaidersEliminated, stopOnAttackersWithdrew, quietTicks, stopAtRcl, disableEarlyStop }`. |
-| `measures` | `string[]` | Validated metric names (or dotted paths like `seatStats.blue.structuresLost`, `seatStats.blue.rclReached`, `stateHash`) extracted into `measuredValues` and matrix summaries. Run `npm run sim -- measures` for the full list. |
+| `measures` | `string[]` | Validated metric names (or dotted paths like `seatStats.blue.structuresLost`, `seatStats.blue.rclReached`, `stateHash`, `roomsLoaded`, `roomsLoadedNames`) extracted into `measuredValues` and matrix summaries. Run `npm run sim -- measures` for the full list. |
 
 Note on console output: `--json` writes only JSON to stdout in both `fast` and `vm` modes. Per-seat bot logs are returned in `topRuns[].botConsoleBySeat`, event console logs in `topRuns[].consoleResults[].logs`, and `--console-out FILE` writes all console output to a file (JSON when ending in `.json`, otherwise line-formatted text).
 
@@ -78,6 +81,7 @@ Note on console output: `--json` writes only JSON to stdout in both `fast` and `
 - `terrain-file`: `{ "kind": "terrain-file", "terrainFile": "path/to/map-terrain.json", "roomName": "W2N2", "sources": [...], "controller": { "x": 25, "y": 22, "ownerId": "blue", "level": 1 } }`
 - `pool`: `{ "kind": "pool", "mapId": "gen-open-01", "roomName": "W2N2", "mapPoolPath": "sim/maps/pool.json", "terrainDir": "path/to/terrains" }`
 - `import`: `{ "kind": "import", "roomName": "W1N1", "targetRoomName": "W2N2", "shard": "shard3", "ownerId": "blue", "autoNeighbors": true }` (uses `SCREEPS_TOKEN` env var if set; caches under `sim/maps/cache/`)
+- `map`: `{ "kind": "map", "mapId": "map-W21N21-5x5", "size": 3, "center": "W21N21", "rooms": [...], "mapsDir": ".sim-cache/maps", "includeForeignStructures": true }` (loads a neutral section created by `import-map`; omitted neighbors have their shared borders walled off automatically, and `roomsLoaded` / `roomsLoadedNames` report the loaded rooms).
 - `blueprint`: `{ "kind": "blueprint", "blueprint": { ... } }`
 
 ### Built-In Stock Presets
@@ -336,6 +340,145 @@ Every example below runs directly with `npm run sim -- run <file.json>`.
     "remoteEnergyHarvested",
     "blueEnergyHarvested",
     "blueDamageTaken"
+  ]
+}
+```
+
+### 6. Roomless Bot Controlling a Handed Force
+
+A CJS bot seat with no owned room receives starting creeps via `creeps` (using part-count map shorthand and per-creep `memory`), target commands via `initialMemory`, `flag`, and `console`, and recurring reinforcements via `spawn_wave` with `repeatEvery`.
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "example-handed-force",
+  "goal": "defense",
+  "seed": 303,
+  "executionMode": "vm",
+  "base": "sim/maps/examples/rcl6-sample-base.json",
+  "ramparts": "sim/maps/examples/rcl6-sample-ramparts.json",
+  "stock": "rcl6-boosted",
+  "seats": [
+    {
+      "id": "blue",
+      "username": "Defender",
+      "kind": "scripted",
+      "behavior": "tower_only",
+      "roomName": "W2N2"
+    },
+    {
+      "id": "red",
+      "username": "AttackerBot",
+      "kind": "cjs",
+      "botPath": "sim/bots/raider-bot/main.js",
+      "initialMemory": { "targetRoom": "W2N2" }
+    }
+  ],
+  "creeps": [
+    {
+      "name": "squad_lead_1",
+      "ownerId": "red",
+      "roomName": "W2N2",
+      "x": 2,
+      "y": 25,
+      "body": { "tough": 2, "ranged_attack": 3, "heal": 2, "move": 7 },
+      "boosts": { "ranged_attack": "XKHO2", "heal": "XLHO2" },
+      "memory": { "role": "raider", "squad": "alpha" }
+    }
+  ],
+  "events": [
+    {
+      "tick": 1,
+      "kind": "flag",
+      "seat": "red",
+      "flag": { "name": "target", "room": "W2N2", "x": 25, "y": 25, "color": 1 }
+    },
+    {
+      "tick": 1,
+      "kind": "console",
+      "seat": "red",
+      "console": "Memory.command = 'attack'; 'ok';"
+    },
+    {
+      "tick": 150,
+      "kind": "spawn_wave",
+      "ownerId": "red",
+      "roomName": "W2N2",
+      "edge": "left",
+      "boosts": { "tough": "XGHO2", "move": "XZHO2" },
+      "memory": { "role": "raider", "wave": "reinforce" },
+      "repeatEvery": 150,
+      "repeatCount": 2,
+      "respectSafeMode": true,
+      "creeps": [
+        {
+          "name": "reinf_r1",
+          "body": { "tough": 2, "ranged_attack": 2, "move": 4 }
+        }
+      ]
+    }
+  ],
+  "endConditions": {
+    "maxTicks": 500
+  },
+  "measures": [
+    "outcome",
+    "ticksRun",
+    "blueTowerAttackEnergy",
+    "seatStats.red.creepsSpawned",
+    "seatStats.red.creepsKilled",
+    "seatStats.red.creepsExpired",
+    "seatStats.red.creepsRecycled"
+  ]
+}
+```
+
+### 7. Full-Colony Attacking Bot in a Second Room
+
+Both seats own complete stamped bases on adjacent rooms of the same map (`W2N2` and `W3N2`) with their own stock presets, so the attacking bot builds and dispatches forces from its own economy.
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "example-two-colonies",
+  "goal": "arena",
+  "seed": 404,
+  "executionMode": "vm",
+  "seats": [
+    {
+      "id": "blue",
+      "username": "BlueColony",
+      "kind": "cjs",
+      "botPath": "sim/bots/starter-eco/main.js",
+      "roomName": "W2N2",
+      "rcl": 6,
+      "basePath": "sim/maps/examples/rcl6-sample-base.json",
+      "rampartsPath": "sim/maps/examples/rcl6-sample-ramparts.json",
+      "stock": "rcl6-boosted"
+    },
+    {
+      "id": "red",
+      "username": "RedColony",
+      "kind": "cjs",
+      "botPath": "sim/bots/raider-bot/main.js",
+      "roomName": "W3N2",
+      "rcl": 6,
+      "basePath": "sim/maps/examples/rcl6-sample-base.json",
+      "stock": "rcl6-boosted",
+      "initialMemory": { "targetRoom": "W2N2" }
+    }
+  ],
+  "endConditions": {
+    "maxTicks": 500
+  },
+  "measures": [
+    "winner",
+    "outcome",
+    "ticksRun",
+    "seatStats.blue.rclReached",
+    "seatStats.red.rclReached",
+    "seatStats.blue.energyHarvested",
+    "seatStats.red.energyHarvested"
   ]
 }
 ```

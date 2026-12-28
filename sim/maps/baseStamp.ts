@@ -179,11 +179,11 @@ export function loadRampartOverlay(filePath: string): RampartOverlayFile {
 }
 
 export function applyBaseStampAndOverlays(
-  pool: LoadedMapPool,
+  pool: LoadedMapPool | null,
   base: BaseStampFile,
   ownerId: string,
   overlays: RampartOverlayFile[] = [],
-  opts?: { skipBaseWallsAndRamparts?: boolean; centerRoom?: string },
+  opts?: { skipBaseWallsAndRamparts?: boolean; centerRoom?: string; existingBlueprint?: RoomBlueprint },
 ): AppliedBaseResult {
   const metaSources = Array.isArray(base.meta?.sources)
     ? base.meta!.sources.filter((p: any) => p && Number.isInteger(p.x) && Number.isInteger(p.y)).map((p: any) => ({ x: p.x, y: p.y }))
@@ -193,17 +193,29 @@ export function applyBaseStampAndOverlays(
       ? { x: base.meta.controller.x, y: base.meta.controller.y }
       : undefined;
 
-  // Resolve map from pool (throws clearly if unknown)
-  const resolved = resolveMapFromPool(pool, base.room, {
-    centerRoom: opts?.centerRoom,
-    sources: metaSources,
-    controller: metaCtrl,
-  });
+  let resolvedCenterRoom: string;
+  let resolvedRooms: RoomBlueprint[];
+  if (opts?.existingBlueprint) {
+    resolvedCenterRoom = opts.existingBlueprint.roomName;
+    resolvedRooms = [opts.existingBlueprint];
+  } else {
+    if (!pool) {
+      throw new Error(`Base stamp '${base.room}': map pool is required when no existing room blueprint is provided`);
+    }
+    // Resolve map from pool (throws clearly if unknown)
+    const resolved = resolveMapFromPool(pool, base.room, {
+      centerRoom: opts?.centerRoom,
+      sources: metaSources,
+      controller: metaCtrl,
+    });
+    resolvedCenterRoom = resolved.centerRoom;
+    resolvedRooms = resolved.rooms;
+  }
   const centerBp = {
-    ...resolved.rooms[0],
-    sources: [...resolved.rooms[0].sources],
-    minerals: [...resolved.rooms[0].minerals],
-    structures: resolved.rooms[0].structures.map((s) => ({ ...s })),
+    ...resolvedRooms[0],
+    sources: [...resolvedRooms[0].sources],
+    minerals: [...resolvedRooms[0].minerals],
+    structures: resolvedRooms[0].structures.map((s) => ({ ...s })),
   };
   const terrain = decodeTerrain(centerBp.terrainEncoded);
 
@@ -331,9 +343,9 @@ export function applyBaseStampAndOverlays(
   centerBp.structures = placed;
   return {
     mapId: base.room,
-    centerRoom: resolved.centerRoom,
+    centerRoom: resolvedCenterRoom,
     rcl: base.rcl,
-    rooms: [centerBp, ...resolved.rooms.slice(1)],
+    rooms: [centerBp, ...resolvedRooms.slice(1)],
     memory: base.memory,
     segments: base.segments,
     ...(base.safeModes !== undefined ? { safeModes: base.safeModes } : {}),

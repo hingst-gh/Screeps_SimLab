@@ -85,9 +85,45 @@ export interface BotDriver {
   resetGlobal?(world: WorldState): void;
   flushMemory?(world?: WorldState): string;
   readMemoryPath?(path: string, world: WorldState): any;
+  setCreepMemory?(creepName: string, mem: Record<string, any>, world?: WorldState): void;
   getRngState?(): number | undefined;
   inspectGlobal?(expr: string): any;
   dispose?(): void;
+}
+
+export function mergeCreepMemoryIntoRaw(
+  world: WorldState,
+  factionId: string,
+  creepName: string,
+  mem: Record<string, any>,
+  overwriteExisting = true,
+): void {
+  const faction = world.factions[factionId];
+  if (!faction) return;
+  let parsed: Record<string, any> = {};
+  if (faction.rawMemory) {
+    try {
+      const obj = JSON.parse(faction.rawMemory);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) parsed = obj;
+    } catch {
+      parsed = {};
+    }
+  }
+  if (!parsed.creeps || typeof parsed.creeps !== "object" || Array.isArray(parsed.creeps)) {
+    parsed.creeps = {};
+  }
+  const cloned = JSON.parse(JSON.stringify(mem));
+  const existing = parsed.creeps[creepName];
+  if (existing && typeof existing === "object" && !Array.isArray(existing)) {
+    parsed.creeps[creepName] = overwriteExisting
+      ? { ...existing, ...cloned }
+      : { ...cloned, ...existing };
+  } else {
+    parsed.creeps[creepName] = cloned;
+  }
+  const raw = JSON.stringify(parsed);
+  faction.rawMemory = raw;
+  faction.ledger.memoryBytesLast = raw.length;
 }
 
 function getDotValue(root: any, path: string): any {
@@ -585,6 +621,22 @@ export class FastRealmDriver implements BotDriver {
     }
   }
 
+  setCreepMemory(creepName: string, mem: Record<string, any>, world: WorldState = this.worldRef): void {
+    const cloned = JSON.parse(JSON.stringify(mem));
+    if (this.cachedMemory !== null) {
+      if (!this.cachedMemory.creeps || typeof this.cachedMemory.creeps !== "object" || Array.isArray(this.cachedMemory.creeps)) {
+        this.cachedMemory.creeps = {};
+      }
+      const prev = this.cachedMemory.creeps[creepName];
+      this.cachedMemory.creeps[creepName] =
+        prev && typeof prev === "object" && !Array.isArray(prev) ? { ...prev, ...cloned } : cloned;
+      this.memoryDirty = true;
+      this.flushMemory(world);
+      return;
+    }
+    mergeCreepMemoryIntoRaw(world, this.factionId, creepName, cloned, true);
+  }
+
   getRngState(): number {
     return this.seededRandom.getState();
   }
@@ -966,6 +1018,14 @@ export class VmSandboxDriver implements BotDriver {
     } catch {
       return undefined;
     }
+  }
+
+  setCreepMemory(creepName: string, mem: Record<string, any>, world: WorldState = this.worldRef): void {
+    this.flushMemory(world);
+    mergeCreepMemoryIntoRaw(world, this.factionId, creepName, mem, true);
+    this.cachedMemory = null;
+    this.cachedMemoryRaw = "";
+    this.memoryDirty = false;
   }
 
   getRngState(): number {

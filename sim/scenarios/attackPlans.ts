@@ -6,6 +6,7 @@ import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { calcBodyCost } from "../engine/worldState.ts";
 import { getAdjacentRoomName } from "../engine/coords.ts";
 import { toNeighborStagingPositions, type WeakPointCandidate } from "./weakPoint.ts";
+import { expandBodySpec } from "./bodySpec.ts";
 import type { ScriptedEvent, WaveAlternateTargetSpec, WaveCreepSpec, WaveReinforcementSpec, WavesSpec } from "./types.ts";
 
 export const ATTACK_PLAN_NAMES = [
@@ -231,9 +232,10 @@ function calcWaveCost(creeps: WaveCreepSpec[]): { bodyEnergy: number; boostEnerg
   let boostEnergy = 0;
   const compounds: Record<string, number> = {};
   for (const c of creeps) {
-    bodyEnergy += calcBodyCost(c.body);
+    const body = expandBodySpec(c.body);
+    bodyEnergy += calcBodyCost(body);
     if (c.boosts) {
-      for (const p of c.body) {
+      for (const p of body) {
         const comp = c.boosts[p];
         if (comp) {
           boostEnergy += C.LAB_BOOST_ENERGY;

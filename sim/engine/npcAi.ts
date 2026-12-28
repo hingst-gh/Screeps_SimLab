@@ -63,21 +63,29 @@ const SK_BODY: string[] = [
 ];
 
 export function emitNpcIntents(world: WorldState): void {
-  const pf = createPathFinder((rn) => world.rooms[rn]?.terrain);
+  const keepersOn = world.config.enableKeepers;
+  const invadersOn = world.config.enableInvaders;
+  if (!keepersOn && !invadersOn) return;
+
+  let pf: ReturnType<typeof createPathFinder> | null = null;
+  const getPf = () => {
+    if (!pf) pf = createPathFinder((rn) => world.rooms[rn]?.terrain);
+    return pf;
+  };
 
   // 1. Source Keepers AI (N1 — always active for any Source Keeper creep when keepers enabled)
-  if (world.config.enableKeepers) {
+  if (keepersOn) {
     for (const creep of Object.values(world.creeps)) {
       if (creep.ownerId !== "Source Keeper" || creep.spawning) continue;
-      runSourceKeeper(world, creep, pf);
+      runSourceKeeper(world, creep, getPf());
     }
   }
 
   // 2. NPC Invaders AI & Level 0 Invader Core reservation (N3, N4)
-  if (world.config.enableInvaders) {
+  if (invadersOn) {
     for (const creep of Object.values(world.creeps)) {
       if (creep.ownerId !== "Invader" || creep.spawning) continue;
-      runInvaderCreep(world, creep, pf);
+      runInvaderCreep(world, creep, getPf());
     }
     for (const s of Object.values(world.structures)) {
       if (s.structureType !== "invaderCore") continue;
@@ -295,12 +303,15 @@ export function tickKeeperLairs(
   newlySpawnedKeeperIds?: Set<string>,
   mutation: string = "none",
   replacedKeeperIds?: Set<string>,
+  activeRooms?: Set<string>,
 ): void {
   // 1. Source Keepers lair respawns (N2 — exact port of @screeps/engine keeper-lairs/tick.js)
   if (!world.config.enableKeepers) return;
   const hpThreshold = mutation === "lair_4000" ? 4000 : 5000;
-  for (const s of Object.values(world.structures)) {
+  for (const id in world.structures) {
+    const s = world.structures[id];
     if (s.structureType !== "keeperLair") continue;
+    if (activeRooms && !activeRooms.has(s.pos.roomName)) continue;
     const expectedName = `Keeper${s.id}`;
     const keeper = Object.values(world.creeps).find(
       (c) => c.ownerId === "Source Keeper" && (c.name === expectedName || c.lairId === s.id),
@@ -334,9 +345,11 @@ export function tickKeeperLairs(
   }
 }
 
-export function tickInvaderTriggersAndCores(world: WorldState): void {
+export function tickInvaderTriggersAndCores(world: WorldState, activeRooms?: Set<string>): void {
   if (!world.config.enableInvaders) return;
-  for (const room of Object.values(world.rooms)) {
+  for (const rn in world.rooms) {
+    if (activeRooms && !activeRooms.has(rn)) continue;
+    const room = world.rooms[rn];
     if (room.roomType === "normal" && room.harvestedEnergyTotal >= C.INVADERS_ENERGY_GOAL) {
       room.harvestedEnergyTotal = 0;
       const ctrl = Object.values(world.structures).find(
@@ -345,16 +358,19 @@ export function tickInvaderTriggersAndCores(world: WorldState): void {
       spawnInvaderWave(world, room.name, ctrl?.level ?? 0);
     }
   }
-  for (const core of Object.values(world.structures)) {
+  for (const id in world.structures) {
+    const core = world.structures[id];
     if (core.structureType !== "invaderCore") continue;
+    if (activeRooms && !activeRooms.has(core.pos.roomName)) continue;
     tickInvaderCore(world, core);
   }
 }
 
-export function tickSourcesMineralsDeposits(world: WorldState, idx: SpatialIndex): void {
+export function tickSourcesMineralsDeposits(world: WorldState, idx: SpatialIndex, activeRooms?: Set<string>): void {
   const sources = world.sources;
   for (const id in sources) {
     const src = sources[id];
+    if (activeRooms && !activeRooms.has(src.pos.roomName)) continue;
     if (src.effects.length > 0) {
       const regenEff = src.effects.find((e) => e.effect === C.PWR_REGEN_SOURCE);
       if (regenEff) {
@@ -392,6 +408,7 @@ export function tickSourcesMineralsDeposits(world: WorldState, idx: SpatialIndex
   const minerals = world.minerals;
   for (const id in minerals) {
     const min = minerals[id];
+    if (activeRooms && !activeRooms.has(min.pos.roomName)) continue;
     if (min.effects.length > 0) {
       const regenEff = min.effects.find((e) => e.effect === C.PWR_REGEN_MINERAL);
       if (regenEff && world.time % 10 === 0) {
@@ -412,6 +429,7 @@ export function tickSourcesMineralsDeposits(world: WorldState, idx: SpatialIndex
   const deposits = world.deposits;
   for (const id in deposits) {
     const dep = deposits[id];
+    if (activeRooms && !activeRooms.has(dep.pos.roomName)) continue;
     if (dep.cooldown > 0) dep.cooldown--;
     if (world.config.enableDecay) {
       dep.ticksToDecay--;
@@ -429,11 +447,13 @@ export function tickStructuresDecayAndTimers(
   pendingUpgradeBlocked?: Map<string, number>,
   testMutation?: string,
   pendingSafeModeActivated?: Set<string>,
+  activeRooms?: Set<string>,
 ): void {
   const structures = world.structures;
   const decayEnabled = world.config.enableDecay;
   for (const id in structures) {
     const s = structures[id];
+    if (activeRooms && !activeRooms.has(s.pos.roomName)) continue;
     const st = s.structureType;
 
     // S1: Match ramparts/tick.js:10-17 — PWR_SHIELD stays until endTime <= gameTime removes the rampart.
@@ -638,12 +658,14 @@ export function tickEnergyDecay(
   world: WorldState,
   idx: SpatialIndex,
   skipResourceDecayIds?: Set<string>,
+  activeRooms?: Set<string>,
 ): void {
   if (!world.config.enableDecay) return;
   const resources = world.resources;
   for (const id in resources) {
     if (skipResourceDecayIds && skipResourceDecayIds.has(id)) continue;
     const r = resources[id];
+    if (activeRooms && !activeRooms.has(r.pos.roomName)) continue;
     const decay = Math.ceil(r.amount / C.ENERGY_DECAY);
     r.amount -= decay;
     if (r.amount <= 0) {
@@ -660,12 +682,14 @@ export function tickTombstonesAndRuins(
   skipTombstoneIds?: Set<string> | null,
   skipRuinIds?: Set<string> | null,
   testMutation?: string,
+  activeRooms?: Set<string>,
 ): void {
   if (!world.config.enableDecay) return;
   const tombstones = world.tombstones;
   for (const id in tombstones) {
     if (skipTombstoneIds && skipTombstoneIds.has(id)) continue;
     const t = tombstones[id];
+    if (activeRooms && !activeRooms.has(t.pos.roomName)) continue;
     if (testMutation === "s7_tombstone_expire" ? t.ticksToDecay <= 0 : t.ticksToDecay <= 1) {
       if (dropFn) {
         for (const res in t.store) {
@@ -682,6 +706,7 @@ export function tickTombstonesAndRuins(
   for (const id in ruins) {
     if (skipRuinIds && skipRuinIds.has(id)) continue;
     const ru = ruins[id];
+    if (activeRooms && !activeRooms.has(ru.pos.roomName)) continue;
     if (ru.ticksToDecay <= 1) {
       if (dropFn) {
         for (const res in ru.store) {

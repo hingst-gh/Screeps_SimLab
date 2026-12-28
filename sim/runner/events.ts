@@ -9,7 +9,9 @@ import {
   type WorldState,
 } from "../engine/worldState.ts";
 import { computeOutsideReachableForWorld } from "../maps/reachability.ts";
-import type { BotDriver } from "../runtime/botDrivers.ts";
+import { invalidateRoomActivity } from "../engine/roomActivity.ts";
+import { mergeCreepMemoryIntoRaw, type BotDriver } from "../runtime/botDrivers.ts";
+import { expandBodySpec } from "../scenarios/bodySpec.ts";
 import type {
   DefenderSupplySpec,
   ScriptedEvent,
@@ -219,6 +221,7 @@ export function applyDefenderSupply(
       }
     }
   }
+  invalidateRoomActivity(world);
 }
 
 function parseFullOrNonNegInt(raw: string, label: string): "full" | number {
@@ -511,9 +514,10 @@ export function mergeDefenderSupply(
 function calcCreepBatchEnergy(creeps: WaveCreepSpec[]): number {
   let total = 0;
   for (const c of creeps) {
-    total += calcBodyCost(c.body);
+    const body = expandBodySpec(c.body);
+    total += calcBodyCost(body);
     if (c.boosts) {
-      for (const p of c.body) {
+      for (const p of body) {
         if (c.boosts[p]) total += C.LAB_BOOST_ENERGY;
       }
     }
@@ -717,10 +721,18 @@ interface ReinforcementRuleState {
   lastTargetBarriers: Array<{ id: string; hits: number }> | null;
 }
 
+interface RepeatingWaveState {
+  ev: Extract<ScriptedEvent, { kind: "spawn_wave" }>;
+  nextTick: number;
+  wavesSent: number;
+  exhausted: boolean;
+}
+
 export class EventScheduler {
   private eventsByTick = new Map<number, ScriptedEvent[]>();
   private incomeRules: IncomeRuleState[] = [];
   private reinforcementRules: ReinforcementRuleState[] = [];
+  private repeatingWaves: RepeatingWaveState[] = [];
   private pendingEdgeQueue: QueuedWaveCreep[] = [];
   private pendingPowerCreepQueue: QueuedPowerCreep[] = [];
   private defaultRoomName: string;
@@ -764,6 +776,17 @@ export class EventScheduler {
       });
     }
     for (const ev of opts.events ?? []) {
+      if (ev.kind === "spawn_wave" && ev.repeatEvery !== undefined && ev.repeatEvery >= 1) {
+        const startTick = Math.max(1, Math.floor(ev.tick));
+        this.repeatingWaves.push({
+          ev,
+          nextTick: startTick,
+          wavesSent: 0,
+          exhausted: false,
+        });
+        if (startTick > this.maxWaveTick) this.maxWaveTick = startTick;
+        continue;
+      }
       if (
         (ev.kind === "spawn_wave" || ev.kind === "spawn_power_creep" || ev.kind === "spawn_nuke") &&
         ev.tick > this.maxWaveTick
@@ -785,7 +808,13 @@ export class EventScheduler {
       activeNukes > 0 ||
       this.pendingEdgeQueue.length > 0 ||
       this.pendingPowerCreepQueue.length > 0 ||
-      this.reinforcementRules.some((r) => !r.exhausted)
+      this.reinforcementRules.some((r) => !r.exhausted) ||
+      this.repeatingWaves.some(
+        (w) =>
+          !w.exhausted &&
+          (w.ev.repeatCount === undefined || w.wavesSent < w.ev.repeatCount) &&
+          (w.ev.untilTick === undefined || w.nextTick <= w.ev.untilTick),
+      )
     );
   }
 
@@ -888,6 +917,49 @@ export class EventScheduler {
     return null;
   }
 
+  private injectCreepMemory(
+    world: WorldState,
+    ownerId: string,
+    creepName: string,
+    mem: Record<string, any> | undefined,
+    driver?: BotDriver,
+  ): void {
+    if (!mem || typeof mem !== "object" || Object.keys(mem).length === 0) return;
+    if (driver?.setCreepMemory) {
+      driver.setCreepMemory(creepName, mem, world);
+    } else {
+      mergeCreepMemoryIntoRaw(world, ownerId, creepName, mem, true);
+    }
+  }
+
+  private resolveDirectSpawnPos(
+    world: WorldState,
+    roomName: string,
+    desired: { x: number; y: number },
+    occupied: Set<string>,
+  ): { x: number; y: number } | null {
+    const room = world.rooms[roomName];
+    if (!room) return null;
+    const isFree = (nx: number, ny: number): boolean => {
+      if (nx < 0 || nx > 49 || ny < 0 || ny > 49) return false;
+      if ((room.terrain[ny * 50 + nx] & 1) !== 0) return false;
+      if (occupied.has(`${nx},${ny}`)) return false;
+      return true;
+    };
+    if (isFree(desired.x, desired.y)) return { x: desired.x, y: desired.y };
+    for (let rad = 1; rad <= 10; rad++) {
+      for (let dy = -rad; dy <= rad; dy++) {
+        for (let dx = -rad; dx <= rad; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== rad) continue;
+          const nx = desired.x + dx;
+          const ny = desired.y + dy;
+          if (isFree(nx, ny)) return { x: nx, y: ny };
+        }
+      }
+    }
+    return null;
+  }
+
   private placeSingleWaveCreep(
     world: WorldState,
     item: {
@@ -898,8 +970,20 @@ export class EventScheduler {
       spec: WaveCreepSpec;
       waveTag?: string;
       namePrefix?: string;
+      waveBoosts?: Record<string, string>;
+      waveMemory?: Record<string, any>;
+      driver?: BotDriver;
     },
   ): { bodyCost: number; boostEnergy: number; compounds: Record<string, number> } {
+    const body = expandBodySpec(item.spec.body);
+    const mergedBoosts =
+      item.waveBoosts || item.spec.boosts
+        ? { ...(item.waveBoosts ?? {}), ...(item.spec.boosts ?? {}) }
+        : undefined;
+    const mergedMemory =
+      item.waveMemory || item.spec.memory
+        ? { ...(item.waveMemory ?? {}), ...(item.spec.memory ?? {}) }
+        : undefined;
     let name = item.spec.name ?? `wave_${world.time}_${this.waveCreepSeq++}`;
     if (item.waveTag && item.spec.name) {
       if (/_w\d+(?:p\d+)?_/.test(item.spec.name)) {
@@ -916,19 +1000,20 @@ export class EventScheduler {
       name,
       ownerId: item.ownerId,
       pos: { x: item.pos.x, y: item.pos.y, roomName: item.roomName },
-      body: item.spec.body,
-      boosts: item.spec.boosts,
+      body,
+      boosts: mergedBoosts,
       roleHint: item.spec.roleHint,
     });
-    const baseTtl = item.spec.body.includes("claim") ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME;
+    const baseTtl = body.includes("claim") ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME;
     creep.ticksToLive = Math.max(1, baseTtl - item.travelDistance);
+    this.injectCreepMemory(world, item.ownerId, name, mergedMemory, item.driver);
 
-    const bodyCost = calcBodyCost(item.spec.body);
+    const bodyCost = calcBodyCost(body);
     let boostedParts = 0;
     const compounds: Record<string, number> = {};
-    if (item.spec.boosts) {
-      for (const part of item.spec.body) {
-        const comp = item.spec.boosts[part];
+    if (mergedBoosts) {
+      for (const part of body) {
+        const comp = mergedBoosts[part];
         if (comp) {
           boostedParts++;
           compounds[comp] = (compounds[comp] ?? 0) + C.LAB_BOOST_MINERAL;
@@ -981,7 +1066,7 @@ export class EventScheduler {
     };
   }
 
-  private drainPendingQueues(world: WorldState): void {
+  private drainPendingQueues(world: WorldState, driversByFaction?: Map<string, BotDriver>): void {
     if (this.pendingEdgeQueue.length > 0) {
       const remaining: QueuedWaveCreep[] = [];
       const ctxCache = new Map<string, { outside: Uint8Array; occupied: Set<string> }>();
@@ -1025,6 +1110,7 @@ export class EventScheduler {
           spec: item.spec,
           waveTag: item.waveTag,
           namePrefix: item.namePrefix,
+          driver: driversByFaction?.get(item.ownerId),
         });
         this.attackerSupplyCost.bodyEnergy += placed.bodyCost;
         this.attackerSupplyCost.boostEnergy += placed.boostEnergy;
@@ -1070,11 +1156,16 @@ export class EventScheduler {
       edge: "top" | "right" | "bottom" | "left";
       positions?: Array<{ x: number; y: number }>;
       nearPos?: { x: number; y: number };
+      desired?: { x: number; y: number };
+      allowDirectPos?: boolean;
       travelDistance: number;
       creeps: WaveCreepSpec[];
       occupied: Set<string>;
       waveTag?: string;
       namePrefix?: string;
+      waveBoosts?: Record<string, string>;
+      waveMemory?: Record<string, any>;
+      driver?: BotDriver;
     },
   ): {
     waveBodyEnergy: number;
@@ -1084,7 +1175,7 @@ export class EventScheduler {
     queuedCreeps: number;
   } {
     const outside = computeOutsideReachableForWorld(world, opts.roomName, opts.ownerId).outside;
-    const edgeCandidates = getEdgeCandidates(world, opts.roomName, opts.edge, outside, opts.nearPos);
+    const edgeCandidates = getEdgeCandidates(world, opts.roomName, opts.edge, outside, opts.nearPos ?? opts.desired);
 
     let waveBodyEnergy = 0;
     let waveBoostEnergy = 0;
@@ -1099,18 +1190,32 @@ export class EventScheduler {
           ? { x: spec.x, y: spec.y }
           : opts.positions?.[i]
             ? opts.positions[i]
-            : undefined;
-      const pos = this.resolveOutsideSpawnPos(
-        world,
-        opts.roomName,
-        opts.ownerId,
-        opts.edge,
-        outside,
-        edgeCandidates,
-        opts.occupied,
-        desired,
-      );
+            : opts.desired;
+      const directPos =
+        opts.allowDirectPos && desired
+          ? this.resolveDirectSpawnPos(world, opts.roomName, desired, opts.occupied)
+          : null;
+      const pos =
+        directPos ??
+        this.resolveOutsideSpawnPos(
+          world,
+          opts.roomName,
+          opts.ownerId,
+          opts.edge,
+          outside,
+          edgeCandidates,
+          opts.occupied,
+          desired,
+        );
       if (!pos) {
+        const mergedSpec: WaveCreepSpec =
+          opts.waveBoosts || opts.waveMemory
+            ? {
+                ...spec,
+                ...(opts.waveBoosts || spec.boosts ? { boosts: { ...(opts.waveBoosts ?? {}), ...(spec.boosts ?? {}) } } : {}),
+                ...(opts.waveMemory || spec.memory ? { memory: { ...(opts.waveMemory ?? {}), ...(spec.memory ?? {}) } } : {}),
+              }
+            : spec;
         this.pendingEdgeQueue.push({
           ownerId: opts.ownerId,
           roomName: opts.roomName,
@@ -1118,7 +1223,7 @@ export class EventScheduler {
           desired,
           nearPos: opts.nearPos,
           travelDistance: opts.travelDistance,
-          spec,
+          spec: mergedSpec,
           waveTag: opts.waveTag,
           namePrefix: opts.namePrefix,
           queuedTick: world.time,
@@ -1135,6 +1240,9 @@ export class EventScheduler {
         spec,
         waveTag: opts.waveTag,
         namePrefix: opts.namePrefix,
+        waveBoosts: opts.waveBoosts,
+        waveMemory: opts.waveMemory,
+        driver: opts.driver,
       });
       waveBodyEnergy += placed.bodyCost;
       waveBoostEnergy += placed.boostEnergy;
@@ -1145,6 +1253,73 @@ export class EventScheduler {
     }
 
     return { waveBodyEnergy, waveBoostEnergy, waveCompounds, waveCreeps, queuedCreeps };
+  }
+
+  private getRoomSafeModeTicks(world: WorldState, roomName: string): number {
+    for (const s of Object.values(world.structures)) {
+      if (s.pos.roomName === roomName && s.structureType === "controller" && (s.safeMode ?? 0) > 0) {
+        return s.safeMode ?? 0;
+      }
+    }
+    return 0;
+  }
+
+  private executeSpawnWaveEvent(
+    world: WorldState,
+    ev: Extract<ScriptedEvent, { kind: "spawn_wave" }>,
+    driversByFaction: Map<string, BotDriver>,
+    errors: string[],
+    waveTag?: string,
+  ): boolean {
+    const ownerId = ev.ownerId ?? ev.seat ?? "red";
+    const roomName = ev.roomName ?? this.defaultRoomName;
+    if (!world.rooms[roomName]) {
+      errors.push(`t=${world.time} spawn_wave: unknown room '${roomName}'`);
+      return false;
+    }
+    if (ev.respectSafeMode) {
+      const sm = this.getRoomSafeModeTicks(world, roomName);
+      if (sm > 0) return false;
+    }
+    const occupied = this.buildOccupiedSet(world, roomName, ownerId);
+    const hasDirectTile =
+      ev.edge === undefined &&
+      ((ev.x !== undefined && ev.y !== undefined) ||
+        ev.creeps.some((c) => c.x !== undefined && c.y !== undefined));
+    const batch = this.spawnWaveBatch(world, {
+      ownerId,
+      roomName,
+      edge: ev.edge ?? "left",
+      positions: ev.positions,
+      nearPos: ev.nearPos,
+      desired: ev.x !== undefined && ev.y !== undefined ? { x: ev.x, y: ev.y } : undefined,
+      allowDirectPos: hasDirectTile,
+      travelDistance: Math.max(0, Math.floor(ev.travelDistance ?? 0)),
+      creeps: ev.creeps,
+      occupied,
+      waveTag,
+      waveBoosts: ev.boosts,
+      waveMemory: ev.memory,
+      driver: driversByFaction.get(ownerId),
+    });
+    const waveEnergy = batch.waveBodyEnergy + batch.waveBoostEnergy;
+    this.attackerSupplyCost.bodyEnergy += batch.waveBodyEnergy;
+    this.attackerSupplyCost.boostEnergy += batch.waveBoostEnergy;
+    this.attackerSupplyCost.energy += waveEnergy;
+    this.attackerSupplyCost.wavesSpawned++;
+    this.attackerSupplyCost.creepsSpawned += batch.waveCreeps;
+    this.waveRecords.push({
+      tick: world.time,
+      ownerId,
+      roomName,
+      creepsSpawned: batch.waveCreeps,
+      energy: waveEnergy,
+      bodyEnergy: batch.waveBodyEnergy,
+      boostEnergy: batch.waveBoostEnergy,
+      compounds: batch.waveCompounds,
+      travelDistance: Math.max(0, Math.floor(ev.travelDistance ?? 0)),
+    });
+    return true;
   }
 
   processTick(world: WorldState, driversByFaction: Map<string, BotDriver>): string[] {
@@ -1186,7 +1361,7 @@ export class EventScheduler {
     }
 
     // 2b. Retry any creeps/powerCreeps queued waiting for outside-reachable edge tiles.
-    this.drainPendingQueues(world);
+    this.drainPendingQueues(world, driversByFaction);
 
     // 3. Execute remaining scripted events for this exact tick.
     if (due && due.length > 0) {
@@ -1196,40 +1371,7 @@ export class EventScheduler {
         }
 
         if (ev.kind === "spawn_wave") {
-          const ownerId = ev.ownerId ?? ev.seat ?? "red";
-          const roomName = ev.roomName ?? this.defaultRoomName;
-          if (!world.rooms[roomName]) {
-            errors.push(`t=${world.time} spawn_wave: unknown room '${roomName}'`);
-            continue;
-          }
-          const occupied = this.buildOccupiedSet(world, roomName, ownerId);
-          const batch = this.spawnWaveBatch(world, {
-            ownerId,
-            roomName,
-            edge: ev.edge ?? "left",
-            positions: ev.positions,
-            nearPos: ev.nearPos,
-            travelDistance: Math.max(0, Math.floor(ev.travelDistance ?? 0)),
-            creeps: ev.creeps,
-            occupied,
-          });
-          const waveEnergy = batch.waveBodyEnergy + batch.waveBoostEnergy;
-          this.attackerSupplyCost.bodyEnergy += batch.waveBodyEnergy;
-          this.attackerSupplyCost.boostEnergy += batch.waveBoostEnergy;
-          this.attackerSupplyCost.energy += waveEnergy;
-          this.attackerSupplyCost.wavesSpawned++;
-          this.attackerSupplyCost.creepsSpawned += batch.waveCreeps;
-          this.waveRecords.push({
-            tick: world.time,
-            ownerId,
-            roomName,
-            creepsSpawned: batch.waveCreeps,
-            energy: waveEnergy,
-            bodyEnergy: batch.waveBodyEnergy,
-            boostEnergy: batch.waveBoostEnergy,
-            compounds: batch.waveCompounds,
-            travelDistance: Math.max(0, Math.floor(ev.travelDistance ?? 0)),
-          });
+          this.executeSpawnWaveEvent(world, ev, driversByFaction, errors);
           continue;
         }
 
@@ -1478,6 +1620,45 @@ export class EventScheduler {
       state.spentEnergy += waveEnergy;
       state.nextWaveTick = world.time + Math.max(1, Math.floor(r.interval));
       if (!canAfford()) state.exhausted = true;
+    }
+
+    // 5. Process repeating spawn_wave events (repeatEvery / repeatCount / untilTick / respectSafeMode).
+    for (let i = 0; i < this.repeatingWaves.length; i++) {
+      const state = this.repeatingWaves[i];
+      if (state.exhausted) continue;
+      const ev = state.ev;
+      if (ev.repeatCount !== undefined && state.wavesSent >= ev.repeatCount) {
+        state.exhausted = true;
+        continue;
+      }
+      if (ev.untilTick !== undefined && world.time > ev.untilTick) {
+        state.exhausted = true;
+        continue;
+      }
+      const roomName = ev.roomName ?? this.defaultRoomName;
+      if (ev.respectSafeMode) {
+        const sm = this.getRoomSafeModeTicks(world, roomName);
+        if (sm > 0) {
+          const safeEnd = world.time + sm;
+          if (state.nextTick < safeEnd) state.nextTick = safeEnd;
+        }
+      }
+      if (world.time < state.nextTick) continue;
+      const waveTag = state.wavesSent > 0 ? `w${state.wavesSent + 1}` : undefined;
+      const ok = this.executeSpawnWaveEvent(world, ev, driversByFaction, errors, waveTag);
+      if (!ok && !world.rooms[roomName]) {
+        state.exhausted = true;
+        continue;
+      }
+      if (!ok) continue;
+      state.wavesSent++;
+      state.nextTick = world.time + Math.max(1, Math.floor(ev.repeatEvery!));
+      if (
+        (ev.repeatCount !== undefined && state.wavesSent >= ev.repeatCount) ||
+        (ev.untilTick !== undefined && state.nextTick > ev.untilTick)
+      ) {
+        state.exhausted = true;
+      }
     }
 
     return errors;

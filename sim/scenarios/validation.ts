@@ -161,6 +161,8 @@ const CREEP_KEYS = new Set([
   "y",
   "body",
   "boosts",
+  "memory",
+  "ticksToLive",
   "roleHint",
 ]);
 
@@ -177,18 +179,19 @@ const SUPPLY_KEYS = new Set([
 const INCOME_CLOSED_KEYS = new Set(["kind"]);
 const INCOME_REMOTE_KEYS = new Set(["kind", "amount", "interval", "roomName", "target"]);
 
-const ROOM_SPEC_KINDS = new Set(["generated", "terrain-file", "pool", "import", "blueprint"]);
+const ROOM_SPEC_KINDS = new Set(["generated", "terrain-file", "pool", "import", "map", "blueprint"]);
 const ROOM_SPEC_KEYS: Record<string, ReadonlySet<string>> = {
   generated: new Set(["kind", "roomName", "seed", "ownerId", "rcl", "tags", "autoNeighbors"]),
   "terrain-file": new Set(["kind", "roomName", "terrainFile", "seed", "sources", "controller", "autoNeighbors"]),
   pool: new Set(["kind", "mapId", "roomName", "mapPoolPath", "terrainDir", "autoNeighbors"]),
   import: new Set(["kind", "roomName", "targetRoomName", "shard", "serverUrl", "cacheDir", "ownerId", "autoNeighbors"]),
+  map: new Set(["kind", "mapId", "mapsDir", "center", "size", "rooms", "includeForeignStructures"]),
   blueprint: new Set(["kind", "blueprint", "autoNeighbors"]),
 };
 const TERRAIN_FILE_CONTROLLER_KEYS = new Set(["x", "y", "ownerId", "level"]);
 const POS_XY_KEYS = new Set(["x", "y"]);
 
-const WAVE_CREEP_KEYS = new Set(["name", "body", "boosts", "x", "y", "roleHint"]);
+const WAVE_CREEP_KEYS = new Set(["name", "body", "boosts", "memory", "x", "y", "roleHint"]);
 const WAVE_ALT_TARGET_KEYS = new Set([
   "targetPos",
   "standPos",
@@ -239,7 +242,11 @@ const EVENT_KINDS = new Set([
 
 const EVENT_KEYS: Record<string, ReadonlySet<string>> = {
   cut_remote_income: new Set(["tick", "kind", "roomName", "seat"]),
-  spawn_wave: new Set(["tick", "kind", "ownerId", "seat", "roomName", "edge", "positions", "nearPos", "travelDistance", "creeps"]),
+  spawn_wave: new Set([
+    "tick", "kind", "ownerId", "seat", "roomName", "edge", "x", "y",
+    "positions", "nearPos", "travelDistance", "boosts", "memory",
+    "repeatEvery", "repeatCount", "untilTick", "respectSafeMode", "creeps",
+  ]),
   spawn_power_creep: new Set(["tick", "kind", "ownerId", "seat", "roomName", "name", "className", "level", "x", "y", "edge", "nearPos", "ops", "powers"]),
   spawn_nuke: new Set(["tick", "kind", "ownerId", "seat", "roomName", "launchRoomName", "x", "y", "timeToLand"]),
   console: new Set(["tick", "kind", "seat", "console"]),
@@ -309,6 +316,7 @@ const BLUEPRINT_STRUCT_KEYS = new Set([
   "ticksToSpawn",
   "destination",
   "safeModeAvailable",
+  "reservation",
 ]);
 const BLUEPRINT_SOURCE_KEYS = new Set(["x", "y", "energyCapacity"]);
 const BLUEPRINT_MINERAL_KEYS = new Set(["x", "y", "mineralType", "mineralAmount", "density"]);
@@ -381,9 +389,49 @@ function validateBlueprint(bp: unknown, path: string): void {
   }
 }
 
+const VALID_BODY_PARTS = new Set(["tough", "work", "carry", "attack", "ranged_attack", "heal", "claim", "move"]);
+
+function validateBodyField(body: unknown, path: string): void {
+  if (Array.isArray(body)) {
+    if (body.length < 1 || body.length > 50) {
+      throw new Error(`Invalid '${path}': expected 1..50 body parts (got ${body.length})`);
+    }
+    for (let i = 0; i < body.length; i++) {
+      const part = String(body[i]);
+      if (!VALID_BODY_PARTS.has(part)) {
+        const nearest = findNearestName(part, VALID_BODY_PARTS);
+        throw new Error(`Unknown body part '${part}' at '${path}[${i}]'.${nearest ? ` Did you mean '${nearest}'?` : ""}`);
+      }
+    }
+    return;
+  }
+  if (isPlainObject(body)) {
+    let total = 0;
+    for (const [part, count] of Object.entries(body)) {
+      if (!VALID_BODY_PARTS.has(part)) {
+        const nearest = findNearestName(part, VALID_BODY_PARTS);
+        throw new Error(`Unknown body part '${part}' at '${path}.${part}'.${nearest ? ` Did you mean '${nearest}'?` : ""}`);
+      }
+      if (typeof count !== "number" || !Number.isInteger(count) || count < 0) {
+        throw new Error(`Invalid body part count at '${path}.${part}': '${String(count)}' (expected non-negative integer)`);
+      }
+      total += count;
+    }
+    if (total < 1 || total > 50) {
+      throw new Error(`Invalid '${path}': total body part count must be 1..50 (got ${total})`);
+    }
+    return;
+  }
+  throw new Error(`Invalid '${path}': expected body part array or part-count map`);
+}
+
 function validateWaveCreep(wc: unknown, path: string): void {
   if (!isPlainObject(wc)) throw new Error(`Expected object at '${path}'`);
   assertKnownKeys(wc, WAVE_CREEP_KEYS, path);
+  if (wc.body !== undefined) validateBodyField(wc.body, `${path}.body`);
+  if (wc.memory !== undefined && !isPlainObject(wc.memory)) {
+    throw new Error(`Expected object at '${path}.memory'`);
+  }
 }
 
 function validatePosArray(arr: unknown, path: string): void {
@@ -420,6 +468,10 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
       const cp = `${p("creeps")}[${i}]`;
       if (!isPlainObject(c)) throw new Error(`Expected object at '${cp}'`);
       assertKnownKeys(c, CREEP_KEYS, cp);
+      if (c.body !== undefined) validateBodyField(c.body, `${cp}.body`);
+      if (c.memory !== undefined && !isPlainObject(c.memory)) {
+        throw new Error(`Expected object at '${cp}.memory'`);
+      }
     }
   }
 
@@ -482,6 +534,21 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
       if (effKind === "spawn_wave") {
         validatePosArray(ev.positions, `${ep}.positions`);
         if (isPlainObject(ev.nearPos)) assertKnownKeys(ev.nearPos, POS_XY_KEYS, `${ep}.nearPos`);
+        if (ev.memory !== undefined && !isPlainObject(ev.memory)) {
+          throw new Error(`Expected object at '${ep}.memory'`);
+        }
+        if (ev.boosts !== undefined && !isPlainObject(ev.boosts)) {
+          throw new Error(`Expected object at '${ep}.boosts'`);
+        }
+        if (ev.repeatEvery !== undefined && (!Number.isInteger(ev.repeatEvery) || ev.repeatEvery < 1)) {
+          throw new Error(`Invalid '${ep}.repeatEvery': '${String(ev.repeatEvery)}' (expected integer >= 1)`);
+        }
+        if (ev.repeatCount !== undefined && (!Number.isInteger(ev.repeatCount) || ev.repeatCount < 1)) {
+          throw new Error(`Invalid '${ep}.repeatCount': '${String(ev.repeatCount)}' (expected integer >= 1)`);
+        }
+        if (ev.untilTick !== undefined && (!Number.isInteger(ev.untilTick) || ev.untilTick < 1)) {
+          throw new Error(`Invalid '${ep}.untilTick': '${String(ev.untilTick)}' (expected integer >= 1)`);
+        }
         if (Array.isArray(ev.creeps)) {
           for (let j = 0; j < ev.creeps.length; j++) {
             validateWaveCreep(ev.creeps[j], `${ep}.creeps[${j}]`);

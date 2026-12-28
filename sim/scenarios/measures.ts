@@ -21,6 +21,8 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "terminationReason", aliases: ["termination_reason"], path: "terminationReason", description: "Specific condition that ended the match." },
   { name: "ticksRun", aliases: ["ticks_run"], path: "ticksRun", description: "Number of simulation ticks executed in this run." },
   { name: "stateHash", aliases: ["state_hash"], path: "stateHash", description: "Deterministic SHA-256 hash of final world state, Memory, and RNG states." },
+  { name: "roomsLoaded", aliases: ["rooms_loaded"], path: "roomsLoaded", description: "Total number of rooms loaded into the simulation world." },
+  { name: "roomsLoadedNames", aliases: ["rooms_loaded_names"], path: "roomsLoadedNames", description: "Sorted list of room names loaded into the simulation world." },
   { name: "rclReached", aliases: ["rcl_reached"], path: "rclReached", description: "Highest controller level reached by the primary (blue) seat." },
   { name: "rclProgress", aliases: ["rcl_progress"], path: "rclProgress", description: "Controller progress at the primary seat's highest RCL." },
   { name: "blueEnergyHarvested", aliases: ["blue_energy_harvested"], path: "blueEnergyHarvested", description: "Total energy harvested by the primary seat." },

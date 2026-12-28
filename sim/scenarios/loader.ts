@@ -14,12 +14,14 @@ import {
 } from "../maps/mapGenerator.ts";
 import { DEFAULT_MAP_POOL_PATH, loadMapPool, loadTerrainFile, resolveMapFromPool } from "../maps/pool.ts";
 import { importRoomFromScreeps } from "../maps/roomImporter.ts";
+import { loadImportedMap } from "../maps/mapImporter.ts";
 import { mergeDefenderSupply, parseStockFlag } from "../runner/events.ts";
 import { assertOpponentContainment } from "../runtime/containment.ts";
 import { ensureOpponentCached } from "../tools/opponents.ts";
 import { buildAttackPlan, parseWavesSpec } from "./attackPlans.ts";
 import { analyzeWeakPoints, pickNukeTarget } from "./weakPoint.ts";
 import { validateScenarioSpecInput } from "./validation.ts";
+import { expandBodySpec } from "./bodySpec.ts";
 import {
   KNOWN_MEASURES,
   extractMeasures,
@@ -155,6 +157,20 @@ async function materializeRoomSpec(
     };
     const rooms = rs.autoNeighbors ? generate3x3FromCenterBlueprint(bp, defaultSeed) : [bp];
     return { rooms, centerRoom: bp.roomName, mapIdLabel: rs.roomName };
+  }
+  if (rs.kind === "map") {
+    const loaded = loadImportedMap(rs.mapId, {
+      mapsDir: rs.mapsDir ? resolveScenarioPath(rs.mapsDir, opts.baseDir) : undefined,
+      center: rs.center,
+      size: rs.size,
+      rooms: rs.rooms,
+      includeForeignStructures: rs.includeForeignStructures,
+    });
+    return {
+      rooms: loaded.blueprints,
+      centerRoom: loaded.centerRoom,
+      mapIdLabel: loaded.manifest.mapId,
+    };
   }
   const bp = rs.blueprint;
   const rooms = rs.autoNeighbors ? generate3x3FromCenterBlueprint(bp, defaultSeed) : [bp];
@@ -411,6 +427,37 @@ export async function resolveScenarioSpec(
     executionMode === "auto" && factions.some((f) => f.isOpponent) ? "vm" : executionMode;
   const effectiveGoal = raw.goal ?? (raw.attackPlan ? "defense" : "economy");
 
+  const normalizedCreeps = (raw.creeps ?? []).map((c, i) => ({
+    ...c,
+    body: expandBodySpec(c.body, `creeps[${i}].body`),
+  }));
+  const normalizedEvents = events?.map((ev, i) =>
+    ev.kind === "spawn_wave"
+      ? {
+          ...ev,
+          creeps: ev.creeps.map((wc, j) => ({
+            ...wc,
+            body: expandBodySpec(wc.body, `events[${i}].creeps[${j}].body`),
+          })),
+        }
+      : ev,
+  );
+  const normalizedReinforcements = reinforcements?.map((r, i) => ({
+    ...r,
+    creeps: r.creeps.map((wc, j) => ({
+      ...wc,
+      body: expandBodySpec(wc.body, `reinforcements[${i}].creeps[${j}].body`),
+    })),
+    ...(r.secondaryCreeps
+      ? {
+          secondaryCreeps: r.secondaryCreeps.map((wc, j) => ({
+            ...wc,
+            body: expandBodySpec(wc.body, `reinforcements[${i}].secondaryCreeps[${j}].body`),
+          })),
+        }
+      : {}),
+  }));
+
   const { base: _dropBase, mapId: _dropMapId, ...rawRest } = raw;
   return {
     ...(materializedFromBaseOrPool ? rawRest : raw),
@@ -428,7 +475,7 @@ export async function resolveScenarioSpec(
     cpuMode: raw.cpuMode ?? "model",
     rooms,
     factions,
-    creeps: raw.creeps ? raw.creeps.slice() : [],
+    creeps: normalizedCreeps,
     ...(!materializedFromBaseOrPool && base ? { base } : {}),
     ...(ramparts ? { ramparts } : {}),
     ...(mapPoolPath ? { mapPoolPath } : {}),
@@ -441,8 +488,8 @@ export async function resolveScenarioSpec(
     ...(raw.recordEvery !== undefined ? { recordEvery: raw.recordEvery } : {}),
     ...(raw.recordRooms ? { recordRooms: raw.recordRooms.slice() } : {}),
     ...(supply ? { supply } : {}),
-    ...(events ? { events } : {}),
-    ...(reinforcements ? { reinforcements } : {}),
+    ...(normalizedEvents ? { events: normalizedEvents } : {}),
+    ...(normalizedReinforcements ? { reinforcements: normalizedReinforcements } : {}),
     ...(endConditions ? { endConditions } : {}),
     ...(raw.stopOnCoreLost !== undefined || endConditions?.stopOnCoreLost !== undefined
       ? { stopOnCoreLost: raw.stopOnCoreLost ?? endConditions?.stopOnCoreLost }
