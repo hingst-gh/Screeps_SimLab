@@ -18,6 +18,7 @@ import {
 } from "../engine/worldState.ts";
 import { getAdjacentRoomName, getRoomLinearDistance } from "../engine/coords.ts";
 import { resolveForeignSegments, resolveTick } from "../engine/tickResolver.ts";
+import type { CpuMode } from "../engine/apiFactory.ts";
 import { CPU_MODEL_VERSION } from "../engine/cpuModel.ts";
 import { isUsingPathfinderFallback } from "../engine/pathfinder.ts";
 import {
@@ -81,7 +82,7 @@ import {
   type CameraFrame,
 } from "../visuals/renderer.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
-import type { EngineMode, ScenarioSpec } from "../scenarios/types.ts";
+import type { EngineMode, OpponentRunMeta, ScenarioSpec } from "../scenarios/types.ts";
 
 export interface SavedSnapshot {
   tick: number;
@@ -102,10 +103,33 @@ export interface StampedLoadInfo {
 }
 
 export interface DefenderCpuSummary {
+  mean: number;
+  p95: number;
+  worst: number;
   avgModel: number;
+  p95Model: number;
   maxModel: number;
   avgWall: number;
+  p95Wall: number;
   maxWall: number;
+}
+
+export interface SeatCpuSummary {
+  mode: CpuMode;
+  limit: number;
+  initialBucket: number;
+  finalBucket: number;
+  minBucket: number;
+  mean: number;
+  p95: number;
+  worst: number;
+  meanModel: number;
+  p95Model: number;
+  worstModel: number;
+  meanWall: number;
+  p95Wall: number;
+  worstWall: number;
+  tickLimitExceededTicks: number;
 }
 
 export interface TileSamplePoint {
@@ -181,7 +205,19 @@ export interface SeatSiegeStats {
   ordersCount: number;
   memoryBytesLast: number;
   avgModelCpu: number;
+  p95ModelCpu: number;
+  worstModelCpu: number;
   avgWallMs: number;
+  p95WallMs: number;
+  worstWallMs: number;
+  p95Cpu: number;
+  worstCpu: number;
+  cpuLimit: number;
+  finalBucket: number;
+  minBucket: number;
+  tickLimitExceededTicks: number;
+  cpu: SeatCpuSummary;
+  opponent?: OpponentRunMeta;
   botErrorsCount: number;
 }
 
@@ -234,6 +270,9 @@ export interface MatchResult {
   avgModelCpu: number;
   avgWallMs: number;
   p95CpuMs: number;
+  worstCpuMs: number;
+  cpuBySeat: Record<string, SeatCpuSummary>;
+  opponents?: Record<string, OpponentRunMeta>;
   nonDeterministic: boolean;
   pathfinderFallback: boolean;
   ruleDiffs: RuleDiff[];
@@ -475,6 +514,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const defenderFaction = spec.factions.find((f) => f.id === "blue") ?? spec.factions[0];
   const defenderId = defenderFaction?.id ?? "blue";
   const seededMemoryByFaction = new Map<string, Record<string, any>>();
+  const initialBucketBySeat = new Map<string, number>();
   for (const f of spec.factions) {
     if (!world.factions[f.id]) {
       world.factions[f.id] = createFactionState(f.id, f.username, {
@@ -489,6 +529,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
     const fac = world.factions[f.id];
     if (f.cpuBucket !== undefined) fac.cpuBucket = f.cpuBucket;
+    initialBucketBySeat.set(f.id, fac.cpuBucket);
+    fac.ledger.minBucket = fac.cpuBucket;
     if (f.gcl !== undefined) fac.gcl = normalizeGcl(f.gcl);
     if (f.gpl !== undefined) fac.gpl = normalizeGpl(f.gpl);
     if (f.initialSegments) {
@@ -2626,6 +2668,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   }
 
   const seatStats: Record<string, SeatSiegeStats> = {};
+  const cpuBySeat: Record<string, SeatCpuSummary> = {};
+  const opponentsMap: Record<string, OpponentRunMeta> = {};
   for (const f of spec.factions) {
     const tr = seatTrackers.get(f.id)!;
     const fac = world.factions[f.id];
@@ -2642,6 +2686,44 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     const ctrl = seatCtrlBest.get(f.id);
     const dmgCreeps = led?.damageDealtCreeps ?? 0;
     const dmgStructs = led?.damageDealtStructures ?? 0;
+    const activeSamples = led?.cpuSamplesMs ?? [];
+    const modelSamplesSeat = led?.modelCpuSamples ?? [];
+    const wallSamplesSeat = led?.wallCpuSamplesMs ?? [];
+    const meanModel = Number((ticksRun > 0 ? (led?.modelCpuTotal ?? 0) / ticksRun : 0).toFixed(4));
+    const p95Model = Number(p95(modelSamplesSeat).toFixed(4));
+    const worstModel = Number((led?.maxModelCpu ?? 0).toFixed(4));
+    const meanWall = Number((ticksRun > 0 ? (led?.jsCpuTotalMs ?? 0) / ticksRun : 0).toFixed(4));
+    const p95Wall = Number(p95(wallSamplesSeat).toFixed(4));
+    const worstWall = Number((led?.maxWallMs ?? 0).toFixed(4));
+    const meanActive = Number((ticksRun > 0 ? (led?.cpuUsedTotalMs ?? 0) / ticksRun : 0).toFixed(4));
+    const p95Active = Number(p95(cpuMode === "model" ? modelSamplesSeat : activeSamples).toFixed(4));
+    const worstActive = Number((led?.maxCpuMs ?? 0).toFixed(4));
+    const initialBucket = initialBucketBySeat.get(f.id) ?? fac?.cpuBucket ?? 0;
+    const finalBucket = fac?.cpuBucket ?? initialBucket;
+    const minBucket = Math.min(initialBucket, finalBucket, led?.minBucket ?? finalBucket);
+    const cpuLimit = fac?.cpuLimit ?? f.cpuLimit ?? 20;
+    const tickLimitExceededTicks = led?.tickLimitExceededTicks ?? 0;
+    const cpuSummary: SeatCpuSummary = {
+      mode: cpuMode,
+      limit: cpuLimit,
+      initialBucket,
+      finalBucket,
+      minBucket,
+      mean: meanActive,
+      p95: p95Active,
+      worst: worstActive,
+      meanModel,
+      p95Model,
+      worstModel,
+      meanWall,
+      p95Wall,
+      worstWall,
+      tickLimitExceededTicks,
+    };
+    cpuBySeat[f.id] = cpuSummary;
+    if (f.opponentMeta) {
+      opponentsMap[f.id] = f.opponentMeta;
+    }
     seatStats[f.id] = {
       seatId: f.id,
       username: f.username,
@@ -2693,11 +2775,24 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       spawnBusyTicks: led?.spawnBusyTicks ?? 0,
       ordersCount: led?.ordersCount ?? 0,
       memoryBytesLast: led?.memoryBytesLast ?? 0,
-      avgModelCpu: Number((ticksRun > 0 ? (led?.modelCpuTotal ?? 0) / ticksRun : 0).toFixed(4)),
-      avgWallMs: Number((ticksRun > 0 ? (led?.jsCpuTotalMs ?? 0) / ticksRun : 0).toFixed(4)),
+      avgModelCpu: meanModel,
+      p95ModelCpu: p95Model,
+      worstModelCpu: worstModel,
+      avgWallMs: meanWall,
+      p95WallMs: p95Wall,
+      worstWallMs: worstWall,
+      p95Cpu: p95Active,
+      worstCpu: worstActive,
+      cpuLimit,
+      finalBucket,
+      minBucket,
+      tickLimitExceededTicks,
+      cpu: cpuSummary,
+      ...(f.opponentMeta ? { opponent: f.opponentMeta } : {}),
       botErrorsCount: fac?.botErrors.length ?? 0,
     };
   }
+  const hasOpponents = Object.keys(opponentsMap).length > 0;
   const structuresLostByType: Record<string, number> = seatStats[defenderId]?.structuresLostByType ?? {};
   const firstLostTickByType: Record<string, number> = seatStats[defenderId]?.firstLostTickByType ?? {};
   const matchSamples: MatchSamples | undefined = sampleEnabled
@@ -2834,19 +2929,33 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
   const samples = bL?.cpuSamplesMs ?? [];
   const modelSamples = bL?.modelCpuSamples ?? [];
+  const wallSamples = bL?.wallCpuSamplesMs ?? [];
   const avgModelCpu = ticksRun > 0 ? (bL?.modelCpuTotal ?? 0) / ticksRun : 0;
   const avgWallMs = ticksRun > 0 ? (bL?.jsCpuTotalMs ?? 0) / ticksRun : 0;
-  const avgCpuMs = cpuMode === "model" ? avgModelCpu : avgWallMs;
-  if (maxDefenderModelCpu === 0 && modelSamples.length > 0) {
+  const avgCpuMs = ticksRun > 0 ? (bL?.cpuUsedTotalMs ?? 0) / ticksRun : 0;
+  const p95CpuVal = Number(p95(cpuMode === "model" ? modelSamples : samples).toFixed(4));
+  const worstCpuVal = Number((bL?.maxCpuMs ?? 0).toFixed(4));
+  const p95ModelVal = Number(p95(modelSamples).toFixed(4));
+  const p95WallVal = Number(p95(wallSamples).toFixed(4));
+  if (maxDefenderModelCpu === 0 && (bL?.maxModelCpu ?? 0) > 0) {
+    maxDefenderModelCpu = bL!.maxModelCpu;
+  } else if (maxDefenderModelCpu === 0 && modelSamples.length > 0) {
     for (const s of modelSamples) if (s > maxDefenderModelCpu) maxDefenderModelCpu = s;
   }
-  if (maxDefenderWallMs === 0 && samples.length > 0) {
-    for (const s of samples) if (s > maxDefenderWallMs) maxDefenderWallMs = s;
+  if (maxDefenderWallMs === 0 && (bL?.maxWallMs ?? 0) > 0) {
+    maxDefenderWallMs = bL!.maxWallMs;
+  } else if (maxDefenderWallMs === 0 && wallSamples.length > 0) {
+    for (const s of wallSamples) if (s > maxDefenderWallMs) maxDefenderWallMs = s;
   }
   const defenderCpu: DefenderCpuSummary = {
+    mean: Number(avgCpuMs.toFixed(4)),
+    p95: p95CpuVal,
+    worst: worstCpuVal,
     avgModel: Number(avgModelCpu.toFixed(4)),
+    p95Model: p95ModelVal,
     maxModel: Number(maxDefenderModelCpu.toFixed(4)),
     avgWall: Number(avgWallMs.toFixed(4)),
+    p95Wall: p95WallVal,
     maxWall: Number(maxDefenderWallMs.toFixed(4)),
   };
   const botTimeMs = Number(
@@ -2901,7 +3010,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     avgCpuMs: Number(avgCpuMs.toFixed(4)),
     avgModelCpu: Number(avgModelCpu.toFixed(4)),
     avgWallMs: Number(avgWallMs.toFixed(4)),
-    p95CpuMs: Number(p95(cpuMode === "model" ? modelSamples : samples).toFixed(4)),
+    p95CpuMs: p95CpuVal,
+    worstCpuMs: worstCpuVal,
+    cpuBySeat,
+    ...(hasOpponents ? { opponents: opponentsMap } : {}),
     nonDeterministic,
     pathfinderFallback: isUsingPathfinderFallback(),
     ruleDiffs,
@@ -2919,6 +3031,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         intentCpuTotal: Number((bL?.intentCpuTotal ?? 0).toFixed(4)),
         intentCountTotal: bL?.intentCountTotal ?? 0,
       },
+      p95CpuMs: p95CpuVal,
+      worstCpuMs: worstCpuVal,
+      cpuBySeat,
+      ...(hasOpponents ? { opponents: opponentsMap } : {}),
       stateHash,
       roomsLoaded: Object.keys(world.rooms).length,
       roomsLoadedNames: Object.keys(world.rooms).sort(),

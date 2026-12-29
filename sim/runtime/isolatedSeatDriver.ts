@@ -324,8 +324,14 @@ export class IsolatedSeatDriver implements BotDriver {
       fac.ledger.intentCountTotal += tickResult.intentCount;
       fac.ledger.modelCpuTotal += tickResult.modelCpu;
       fac.ledger.cpuUsedTotalMs += tickResult.cpuMs;
-      if (fac.ledger.cpuSamplesMs.length < 5000) fac.ledger.cpuSamplesMs.push(tickResult.cpuMs);
-      if (fac.ledger.modelCpuSamples.length < 5000) fac.ledger.modelCpuSamples.push(tickResult.modelCpu);
+      if (fac.ledger.cpuSamplesMs.length < 200000) fac.ledger.cpuSamplesMs.push(tickResult.cpuMs);
+      if (fac.ledger.modelCpuSamples.length < 200000) fac.ledger.modelCpuSamples.push(tickResult.modelCpu);
+      if (fac.ledger.wallCpuSamplesMs.length < 200000) fac.ledger.wallCpuSamplesMs.push(tickResult.jsCpuMs);
+      if (tickResult.cpuMs > fac.ledger.maxCpuMs) fac.ledger.maxCpuMs = tickResult.cpuMs;
+      if (tickResult.modelCpu > fac.ledger.maxModelCpu) fac.ledger.maxModelCpu = tickResult.modelCpu;
+      if (tickResult.jsCpuMs > fac.ledger.maxWallMs) fac.ledger.maxWallMs = tickResult.jsCpuMs;
+      if (fac.cpuBucket < fac.ledger.minBucket) fac.ledger.minBucket = fac.cpuBucket;
+      if (tickResult.tickLimitExceeded) fac.ledger.tickLimitExceededTicks++;
     }
   }
 

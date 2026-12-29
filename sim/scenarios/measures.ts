@@ -52,12 +52,13 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "avgWallMs", aliases: ["avg_wall_ms"], path: "avgWallMs", description: "Average JS wall-clock milliseconds per tick for the primary seat." },
   { name: "avgCpuMs", aliases: ["avg_cpu_ms"], path: "avgCpuMs", description: "Average active CPU per tick (model or wall depending on cpuMode)." },
   { name: "p95CpuMs", aliases: ["p95_cpu_ms"], path: "p95CpuMs", description: "95th percentile active CPU per tick for the primary seat." },
+  { name: "worstCpuMs", aliases: ["worst_cpu_ms"], path: "worstCpuMs", description: "Worst (maximum) single-tick active CPU for the primary seat." },
   { name: "ticksPerSec", aliases: ["ticks_per_sec"], path: "ticksPerSec", description: "Wall-clock simulation throughput in ticks per second." },
   { name: "botErrorsCount", aliases: ["bot_errors_count"], path: "botErrors.length", description: "Total runtime errors thrown by bots during the match." },
   { name: "ruleDiffsCount", aliases: ["rule_diffs_count"], path: "ruleDiffsCount", description: "Total fast-vs-reference engine differences observed under --shadow." },
   { name: "breachTick", aliases: ["breach_tick"], path: "breachTick", description: "First tick a hostile entered the defender interior or broke a core structure (null if held)." },
   { name: "firstLineRampartLostTick", aliases: ["first_line_rampart_lost_tick"], path: "firstLineRampartLostTick", description: "First tick an initial perimeter rampart in the defender room was destroyed." },
-  { name: "firstRampartLostTick", aliases: ["first_rampart_lost_tick"], path: "firstRampartLostTick", description: "Alias for firstLineRampartLostTick." },
+  { name: "firstRampartLostTick", aliases: ["first_rampart_lost_tick"], path: "firstLineRampartLostTick", description: "Alias for firstLineRampartLostTick." },
   { name: "coreLostTick", aliases: ["core_lost_tick"], path: "coreLostTick", description: "First tick any spawn, storage, or terminal was lost by the defender." },
   { name: "firstCoreLostType", aliases: ["first_core_lost_type"], path: "firstCoreLostType", description: "Structure type of the first core structure lost ('spawn', 'storage', or 'terminal')." },
   { name: "spawnLostTick", aliases: ["spawn_lost_tick"], path: "spawnLostTick", description: "First tick any defender spawn was destroyed." },
@@ -151,13 +152,40 @@ export const SEAT_MEASURE_FIELDS: ReadonlyArray<SeatMeasureField> = [
   { field: "ordersCount", description: "Total resolved intents submitted by this seat." },
   { field: "memoryBytesLast", description: "Final serialized Memory byte count for this seat." },
   { field: "avgModelCpu", description: "Average modeled CPU per tick for this seat." },
+  { field: "p95ModelCpu", description: "95th percentile modeled CPU per tick for this seat." },
+  { field: "worstModelCpu", description: "Worst single-tick modeled CPU for this seat." },
   { field: "avgWallMs", description: "Average JS wall-clock ms per tick for this seat." },
+  { field: "p95WallMs", description: "95th percentile wall-clock ms per tick for this seat." },
+  { field: "worstWallMs", description: "Worst single-tick wall-clock ms for this seat." },
+  { field: "p95Cpu", description: "95th percentile active CPU per tick for this seat." },
+  { field: "worstCpu", description: "Worst single-tick active CPU for this seat." },
+  { field: "cpuLimit", description: "Configured per-tick CPU limit for this seat." },
+  { field: "finalBucket", description: "CPU bucket value at match end for this seat." },
+  { field: "minBucket", description: "Lowest CPU bucket value observed for this seat." },
+  { field: "tickLimitExceededTicks", description: "Number of ticks where active CPU exceeded tickLimit." },
   { field: "botErrorsCount", description: "Total runtime errors thrown by this seat's bot." },
 ];
 
 const SEAT_FIELD_SET = new Set(SEAT_MEASURE_FIELDS.map((s) => s.field));
+const SEAT_CPU_FIELDS = new Set([
+  "mode",
+  "limit",
+  "initialBucket",
+  "finalBucket",
+  "minBucket",
+  "mean",
+  "p95",
+  "worst",
+  "meanModel",
+  "p95Model",
+  "worstModel",
+  "meanWall",
+  "p95Wall",
+  "worstWall",
+  "tickLimitExceededTicks",
+]);
 const ATTACKER_SUPPLY_FIELDS = new Set(["energy", "bodyEnergy", "boostEnergy", "wavesSpawned", "creepsSpawned"]);
-const DEFENDER_CPU_FIELDS = new Set(["avgModel", "maxModel", "avgWall", "maxWall"]);
+const DEFENDER_CPU_FIELDS = new Set(["mean", "p95", "worst", "avgModel", "p95Model", "maxModel", "avgWall", "p95Wall", "maxWall"]);
 const SAMPLE_SECTIONS = new Set(["firstTileLostTick", "tileHits", "energyOverTime"]);
 
 function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): void {
@@ -177,7 +205,7 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
   if (parts[0] === "seatStats") {
     if (parts.length < 3 || !parts[1] || !parts[2]) {
       throw new Error(
-        `Invalid measure '${key}'. Expected 'seatStats.<seat>.<field>', 'seatStats.<seat>.structuresLostByType.<type>', or 'seatStats.<seat>.firstLostTickByType.<type>'.`,
+        `Invalid measure '${key}'. Expected 'seatStats.<seat>.<field>', 'seatStats.<seat>.cpu.<field>', 'seatStats.<seat>.structuresLostByType.<type>', or 'seatStats.<seat>.firstLostTickByType.<type>'.`,
       );
     }
     const seatId = parts[1];
@@ -189,10 +217,35 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
     }
     const field = parts[2];
     if ((field === "structuresLostByType" || field === "firstLostTickByType") && parts.length === 4 && parts[3]) return;
+    if (field === "cpu" && parts.length === 4 && SEAT_CPU_FIELDS.has(parts[3])) return;
+    if (field === "cpu" && parts.length === 4) {
+      const nearestCpu = findNearestName(parts[3] ?? "", SEAT_CPU_FIELDS);
+      throw new Error(
+        `Unknown CPU field '${parts[3]}' in measure '${key}'.${nearestCpu ? ` Did you mean 'seatStats.${seatId}.cpu.${nearestCpu}'?` : ""}`,
+      );
+    }
     if (parts.length === 3 && SEAT_FIELD_SET.has(field)) return;
-    const nearestField = findNearestName(field, SEAT_FIELD_SET);
+    const nearestField = findNearestName(field, [...SEAT_FIELD_SET, "cpu"]);
     throw new Error(
       `Unknown seatStats field '${field}' in measure '${key}'.${nearestField ? ` Did you mean 'seatStats.${seatId}.${nearestField}'?` : ""} Run 'npm run sim -- measures' to list valid fields.`,
+    );
+  }
+
+  if (parts[0] === "cpuBySeat") {
+    if (parts.length !== 3 || !parts[1] || !parts[2]) {
+      throw new Error(`Invalid measure '${key}'. Expected 'cpuBySeat.<seat>.<field>'.`);
+    }
+    const seatId = parts[1];
+    if (knownSeats && knownSeats.size > 0 && !knownSeats.has(seatId)) {
+      const nearestSeat = findNearestName(seatId, knownSeats);
+      throw new Error(
+        `Unknown seat '${seatId}' in measure '${key}'.${nearestSeat ? ` Did you mean '${nearestSeat}'?` : ` Available seats: ${Array.from(knownSeats).join(", ")}`}`,
+      );
+    }
+    if (SEAT_CPU_FIELDS.has(parts[2])) return;
+    const nearestCpu = findNearestName(parts[2], SEAT_CPU_FIELDS);
+    throw new Error(
+      `Unknown cpuBySeat field '${parts[2]}' in measure '${key}'.${nearestCpu ? ` Did you mean 'cpuBySeat.${seatId}.${nearestCpu}'?` : ""}`,
     );
   }
 
@@ -229,6 +282,7 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
   const nearestRoot = findNearestName(parts[0], [
     ...Object.keys(KNOWN_MEASURES),
     "seatStats",
+    "cpuBySeat",
     "attackerSupplyCost",
     "defenderCpu",
     "structuresLostByType",
@@ -303,7 +357,9 @@ export function getMeasuresCatalog(): {
       { pattern: "samples.energyOverTime.<roomName>", description: "Array of {tick, storage, terminal, spawns, extensions, towers} energy samples." },
       { pattern: "attackerSupplyCost.<energy|bodyEnergy|boostEnergy|wavesSpawned|creepsSpawned>", description: "Wave/nuke attacker supply totals." },
       { pattern: "attackerSupplyCost.compounds.<resource>", description: "Compound amount used by scripted waves/nukes." },
-      { pattern: "defenderCpu.<avgModel|maxModel|avgWall|maxWall>", description: "Primary defender seat CPU summary stats." },
+      { pattern: "seatStats.<seat>.cpu.<field>", description: "Per-seat CPU summary (mode, limit, initialBucket, finalBucket, minBucket, mean, p95, worst, meanModel, p95Model, worstModel, meanWall, p95Wall, worstWall, tickLimitExceededTicks)." },
+      { pattern: "cpuBySeat.<seat>.<field>", description: "Top-level alias for seatStats.<seat>.cpu.<field>." },
+      { pattern: "defenderCpu.<mean|p95|worst|avgModel|p95Model|maxModel|avgWall|p95Wall|maxWall>", description: "Primary defender seat CPU summary stats." },
     ],
   };
 }

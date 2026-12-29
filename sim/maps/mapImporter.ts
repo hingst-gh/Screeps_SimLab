@@ -127,6 +127,66 @@ function sanitizeNameForNeutralMap(rawName: string, roomNameMap: Map<string, str
   return out;
 }
 
+export function sanitizeImportedMapMemory(
+  rawMemory: Record<string, any>,
+  realToNeutralMap: Map<string, string>,
+  opts?: { withCreeps?: boolean; importedCreepNames?: ReadonlySet<string> },
+): Record<string, any> {
+  const keysSorted = Array.from(realToNeutralMap.keys())
+    .filter((k) => Boolean(k) && realToNeutralMap.get(k) !== undefined)
+    .sort((a, b) => b.length - a.length);
+  const roomRe =
+    keysSorted.length > 0
+      ? new RegExp(`(?<![A-Z0-9])(${keysSorted.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![0-9])`, "g")
+      : null;
+
+  const rewriteStr = (s: string): string => {
+    if (!roomRe) return s;
+    return s.replace(roomRe, (match) => realToNeutralMap.get(match) ?? match);
+  };
+
+  const rewriteDeep = (val: any): any => {
+    if (typeof val === "string") return rewriteStr(val);
+    if (Array.isArray(val)) return val.map((item) => rewriteDeep(item));
+    if (val && typeof val === "object") {
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(val)) {
+        out[rewriteStr(k)] = rewriteDeep(v);
+      }
+      return out;
+    }
+    return val;
+  };
+
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(rawMemory ?? {})) {
+    if (k === "rooms") {
+      const roomsOut: Record<string, any> = {};
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        for (const [rk, rv] of Object.entries(v)) {
+          const neutral = realToNeutralMap.get(rk);
+          if (!neutral) continue;
+          roomsOut[neutral] = rewriteDeep(rv);
+        }
+      }
+      out.rooms = roomsOut;
+    } else if (k === "creeps") {
+      const creepsOut: Record<string, any> = {};
+      if (opts?.withCreeps && opts.importedCreepNames && opts.importedCreepNames.size > 0 && v && typeof v === "object" && !Array.isArray(v)) {
+        for (const [ck, cv] of Object.entries(v)) {
+          const rewrittenName = rewriteStr(ck);
+          if (!opts.importedCreepNames.has(rewrittenName)) continue;
+          creepsOut[rewrittenName] = rewriteDeep(cv);
+        }
+      }
+      out.creeps = creepsOut;
+    } else {
+      out[rewriteStr(k)] = rewriteDeep(v);
+    }
+  }
+  return out;
+}
+
 function assertOddSize(size: number, label = "size"): number {
   if (!Number.isInteger(size) || size < 1 || size > 9 || size % 2 === 0) {
     throw new Error(`Invalid map ${label} '${String(size)}': expected odd integer in {1, 3, 5, 7, 9}`);
@@ -324,9 +384,9 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     }
     memoryPath = join(outDir, "memory.json");
     assertIgnoredCachePath(memoryPath, "imported memory");
-    writeJson(memoryPath, importedMemory);
   }
 
+  const importedCreepNames = new Set<string>();
   const roomsManifest: Record<string, ImportedMapRoomEntry> = {};
   const selfRooms: string[] = [];
 
@@ -512,18 +572,20 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     if (roomOwnership === "self") {
       selfRooms.push(neutralName);
       baseFile = join("rooms", `${neutralName}-base.json`);
+      const extractedCreeps = opts.withCreeps
+        ? extractBaseStampCreeps(objects, {
+            ownerUserId: myUserId,
+            roomNameMap: realToNeutralMap,
+          })
+        : undefined;
+      if (extractedCreeps) {
+        for (const cr of extractedCreeps) importedCreepNames.add(cr.name);
+      }
       const stamp: BaseStampFile = {
         room: neutralName,
         rcl,
         structures: baseStructures,
-        ...(opts.withCreeps
-          ? {
-              creeps: extractBaseStampCreeps(objects, {
-                ownerUserId: myUserId,
-                roomNameMap: realToNeutralMap,
-              }),
-            }
-          : {}),
+        ...(extractedCreeps ? { creeps: extractedCreeps } : {}),
         ...(safeModes !== undefined ? { safeModes } : {}),
         ...(controllerProgress !== undefined ? { controllerProgress } : {}),
         meta: { shard, mapId: neutralId },
@@ -556,6 +618,15 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       ...(roomOwnerId ? { ownerId: roomOwnerId } : {}),
       ...(objectsFetchedAt ? { objectsFetchedAt } : {}),
     };
+  }
+
+  if (importedMemory && memoryPath) {
+    const sanitized = sanitizeImportedMapMemory(importedMemory, realToNeutralMap, {
+      withCreeps: Boolean(opts.withCreeps),
+      importedCreepNames,
+    });
+    assertIgnoredCachePath(memoryPath, "imported memory");
+    writeJson(memoryPath, sanitized);
   }
 
   const manifest: ImportedMapManifest = {

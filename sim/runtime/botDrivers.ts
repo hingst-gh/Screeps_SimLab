@@ -261,6 +261,7 @@ function recordCpu(
   intentCpu: number,
   modelCpu: number,
   cpuMode: CpuMode,
+  tickLimitExceeded = false,
 ): number {
   const wallTotal = jsCpuMs + intentCpu;
   const activeCpu = cpuMode === "model" ? modelCpu : wallTotal;
@@ -271,13 +272,21 @@ function recordCpu(
   f.ledger.intentCountTotal += intentCount;
   f.ledger.modelCpuTotal += modelCpu;
   f.ledger.cpuUsedTotalMs += activeCpu;
-  if (f.ledger.cpuSamplesMs.length < 5000) {
+  if (f.ledger.cpuSamplesMs.length < 200000) {
     f.ledger.cpuSamplesMs.push(activeCpu);
   }
-  if (f.ledger.modelCpuSamples.length < 5000) {
+  if (f.ledger.modelCpuSamples.length < 200000) {
     f.ledger.modelCpuSamples.push(modelCpu);
   }
+  if (f.ledger.wallCpuSamplesMs.length < 200000) {
+    f.ledger.wallCpuSamplesMs.push(jsCpuMs);
+  }
+  if (activeCpu > f.ledger.maxCpuMs) f.ledger.maxCpuMs = activeCpu;
+  if (modelCpu > f.ledger.maxModelCpu) f.ledger.maxModelCpu = modelCpu;
+  if (jsCpuMs > f.ledger.maxWallMs) f.ledger.maxWallMs = jsCpuMs;
   f.cpuBucket = Math.min(10000, Math.max(0, Math.round(f.cpuBucket + f.cpuLimit - activeCpu)));
+  if (f.cpuBucket < f.ledger.minBucket) f.ledger.minBucket = f.cpuBucket;
+  if (tickLimitExceeded) f.ledger.tickLimitExceededTicks++;
   return activeCpu;
 }
 
@@ -741,7 +750,7 @@ export class FastRealmDriver implements BotDriver {
       }
     }
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
-    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
+    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode, tickLimitExceeded);
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
   }
 
@@ -1123,7 +1132,7 @@ export class VmSandboxDriver implements BotDriver {
       }
     }
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
-    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode);
+    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode, tickLimitExceeded);
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
   }
 

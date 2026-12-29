@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { isHoldoutId } from "../maps/pool.ts";
+import { assertIgnoredCachePath } from "../maps/roomImporter.ts";
 
 export const DEFAULT_OPPONENTS_MANIFEST = resolve("sim/opponents.json");
 export const DEFAULT_OPPONENTS_CACHE = resolve(".sim-cache/opponents");
@@ -240,6 +241,7 @@ export function ensureOpponentCached(
 ): CachedOpponentResult {
   const manifestPath = opts?.manifestPath ?? DEFAULT_OPPONENTS_MANIFEST;
   const cacheRoot = resolve(opts?.cacheDir ?? DEFAULT_OPPONENTS_CACHE);
+  assertIgnoredCachePath(cacheRoot, "opponent cache");
   const log = opts?.onLog ?? ((msg: string) => process.stdout.write(`${msg}\n`));
 
   const entries = listOpponents(manifestPath, { allowFileUrlForTest: opts?.allowFileUrlForTest });

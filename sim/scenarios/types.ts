@@ -273,16 +273,28 @@ export interface ScenarioSampleSpec {
   rooms?: string[];
 }
 
+export interface OpponentRunMeta {
+  name: string;
+  commit: string;
+  url: string;
+  licence: string;
+  sha256: string;
+  fromCache: boolean;
+}
+
 export interface FactionControllerSpec {
   id: string;
   username: string;
   allyIds?: string[];
   kind: "cjs" | "scripted";
+  bot?: string; // alias for botPath (supports "opponent:<name>")
   botPath?: string; // for kind === "cjs" (supports "opponent:<name>")
   behavior?: ScriptedBehavior; // for kind === "scripted"
   weights?: Record<string, number>;
   initialMemory?: Record<string, any>;
   initialMemoryFile?: string;
+  memoryFile?: string; // alias for initialMemoryFile
+  cpu?: { limit?: number; bucket?: number };
   cpuLimit?: number;
   cpuBucket?: number;
   globalResetAtTicks?: number[];
@@ -300,6 +312,7 @@ export interface FactionControllerSpec {
   stripStructures?: boolean;
   recordMemoryPath?: string;
   isOpponent?: boolean;
+  opponentMeta?: OpponentRunMeta;
 }
 
 export type ScenarioGoal =
@@ -381,16 +394,22 @@ export interface ScenarioSpec {
   secondaryEntryReason?: string;
 }
 
+export type FactionControllerInput = Omit<FactionControllerSpec, "username" | "kind"> &
+  Partial<Pick<FactionControllerSpec, "username" | "kind">>;
+
 export type ScenarioSpecInput = Omit<
   ScenarioSpec,
-  "suite" | "variantLabel" | "subtitle" | "roomName" | "seed" | "maxTicks" | "goal" | "executionMode" | "rooms" | "factions" | "creeps"
+  "suite" | "variantLabel" | "subtitle" | "roomName" | "seed" | "maxTicks" | "goal" | "executionMode" | "rooms" | "factions" | "seats" | "creeps"
 > &
   Partial<
     Pick<
       ScenarioSpec,
-      "suite" | "variantLabel" | "subtitle" | "roomName" | "seed" | "maxTicks" | "goal" | "executionMode" | "rooms" | "factions" | "creeps"
+      "suite" | "variantLabel" | "subtitle" | "roomName" | "seed" | "maxTicks" | "goal" | "executionMode" | "rooms" | "creeps"
     >
-  >;
+  > & {
+    factions?: FactionControllerInput[];
+    seats?: FactionControllerInput[];
+  };
 
 export interface SweepConfigFile {
   name: string;

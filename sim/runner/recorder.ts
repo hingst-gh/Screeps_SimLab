@@ -27,6 +27,8 @@ export interface ReplaySeatHeader {
   username: string;
   kind: "cjs" | "scripted";
   botHash?: string;
+  opponentName?: string;
+  opponentCommit?: string;
   roomName?: string;
   recordMemoryPath?: string;
 }
@@ -261,6 +263,7 @@ export class MatchRecorder {
         username: f.username,
         kind: f.kind,
         ...(f.kind === "cjs" ? { botHash: hashBotBundle(f.botPath) } : {}),
+        ...(f.opponentMeta ? { opponentName: f.opponentMeta.name, opponentCommit: f.opponentMeta.commit } : {}),
         ...(f.roomName ? { roomName: f.roomName } : {}),
         ...(mp ? { recordMemoryPath: mp } : {}),
       };

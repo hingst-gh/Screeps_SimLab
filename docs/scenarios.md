@@ -673,7 +673,41 @@ npm run sim -- rules [--state done|excluded|missing] [--json]
 
 Open `sim/ui/replay.html` locally (zero network requests) and drop any `.jsonl` or `.jsonl.gz` recording:
 
-- **Multi-room switcher:** room tabs show live creep and death counts alongside a primary room `<select>` (and secondary room `<select>` in `2-Room View`) built from the union of all rooms seen in the header, frames, and deaths.
-- **Deaths panel & jump:** lists `end.deaths` (falling back to frame disappearances on older recordings) with owner/cause filters, Prev/Next buttons, and 3-tick combat breakdown for `killed` creeps. Clicking any death jumps straight to that tick, switches to that room, and marks the tile with a crosshair overlay.
+- **Gzip loading & errors:** `--record` writes a single-member RFC 1952 gzip stream (so Chromium `DecompressionStream("gzip")` decodes it directly); legacy multi-member concatenated `.jsonl.gz` files are also decoded via fallback. Load errors render in an inline banner (`#loadError`) instead of `alert()`.
+- **Multi-room switcher:** room tabs show live creep and death counts alongside a primary room `<select>` (and secondary room `<select>` in `2-Room View`) built only from rooms recorded in header/frames/terrain (unrecorded death rooms are not added as empty tabs).
+- **Deaths panel & jump:** lists `end.deaths` (falling back to frame disappearances on older recordings) with owner/cause filters, Prev/Next buttons, and 3-tick combat breakdown for `killed` creeps. Deaths in unrecorded rooms are labeled `(not recorded)`; clicking or stepping to them moves to that tick and highlights the death while keeping the canvas on a recorded room.
 
+## Opponent Bots on Load (`seats[].bot: "opponent:<name>"`)
 
+Any seat can specify `"bot": "opponent:<name>"` (alias for `botPath`; `kind` defaults to `"cjs"` and `username` defaults to `id` when omitted):
+
+```json
+{ "id": "red", "bot": "opponent:Overmind", "roomName": "W2N2" }
+```
+
+- **Ignored cache only:** `ensureOpponentCached` fetches the pinned commit from `sim/opponents.json` into `.sim-cache/opponents/<name>/<commit>` (refuses non-ignored paths inside the repository via `assertIgnoredCachePath`) with a scrubbed build environment (`buildCleanChildEnv`).
+- **Commit recording:** the fetched `name`, `commit`, `url`, `licence`, `sha256`, and `fromCache` are recorded in `MatchResult.opponents[seatId]`, `seatStats[seatId].opponent`, `finalStatsJson.opponents`, CLI `--json` `topRuns[].opponents`, and the replay header (`opponentName`, `opponentCommit`).
+- **What `--mode vm` isolates vs does NOT isolate:**
+  - Plain `--mode vm` (`VmSandboxDriver`) isolates JS globals (`Game`, `Memory`, `Creep.prototype`, `global`) between seats inside a Node `vm.Context` in the parent process. It does **NOT** provide OS-level process, filesystem, environment, or network isolation, and is NOT a security boundary for untrusted code.
+  - `opponent:<name>` seats run inside `IsolatedSeatDriver` (`unshare --user --net` or `unshare --net` + `node --permission` + scrubbed env + separate child process communicating over NDJSON stdin/stdout). They get **no host environment variables** (anything matching `TOKEN|KEY|SECRET|PASSWORD|AUTH` and all non-minimal vars are stripped), **no outbound network**, and **read-only FS access** restricted to `sim/`, `node_modules/`, `package.json`, and the bot bundle directory.
+  - On hosts without OS network isolation (`unshare --net` / `--user --net` or a `--network none` container), `opponent:<name>` seats are refused unless `--unsafe-opponents` is explicitly passed. `--mode fast` always refuses `opponent:<name>`.
+
+## Bot Memory on Import (`import-map --with-memory`) and Seats (`seats[].memoryFile`)
+
+- **`import-map --with-memory`:** caches the raw `/api/user/memory` response only inside the ignored API cache (`apiCacheDir/memory.json`). The published `outDir/memory.json` is sanitized via `sanitizeImportedMapMemory`:
+  - **`Memory.rooms`:** keeps **only** rooms included in the imported map grid, re-keyed to their neutral names; values are rewritten recursively.
+  - **`Memory.creeps`:** when `--with-creeps` is also passed, keeps **only** entries whose rewritten name matches a creep exported into the imported base stamps; otherwise `Memory.creeps` is `{}`.
+  - **All other top-level keys** (e.g. planner/empire state): retained with mapped room names rewritten recursively (longest-first boundary-safe regex so `W1N1` never corrupts `W1N10`). Unimported rooms and non-imported creeps are excluded.
+- **`seats[].memoryFile`:** alias for `initialMemoryFile`. Loads a JSON object from disk (relative to the scenario file first, then repo root), merges inline `initialMemory` on top (`{ ...fileMem, ...initialMemory }`), and suppresses automatic attachment of imported map `memory.json` on that seat.
+
+## Per-Seat CPU Limit, Bucket, and Statistics (`seats[].cpu`)
+
+Each seat can configure CPU limits using `"cpu": { "limit": N, "bucket": M }` (aliases for `cpuLimit` and `cpuBucket`; conflicts fail validation; `limit > 0`, `bucket` in `[0, 10000]`):
+
+```json
+{ "id": "blue", "bot": "sim/bots/starter-eco/main.js", "cpu": { "limit": 20, "bucket": 5000 } }
+```
+
+- **Reported fields:** every match result includes `cpuBySeat[seatId]` (and `seatStats[seatId].cpu`), plus `worstCpuMs`, `p95CpuMs`, and flat fields on `seatStats[seatId]` (`p95Cpu`, `worstCpu`, `cpuLimit`, `finalBucket`, `minBucket`, `p95ModelCpu`, `worstModelCpu`, `p95WallMs`, `worstWallMs`, `tickLimitExceededTicks`). `defenderCpu` also exposes `mean`, `p95`, `worst`, `p95Model`, and `p95Wall`.
+- **CLI `--json` & measures:** `topRuns[]` includes `p95CpuMs`, `worstCpuMs`, `cpuBySeat`, `opponents`, and `containmentLevel`. All fields are selectable via `measures` (e.g. `worstCpuMs`, `cpuBySeat.blue.p95`, `seatStats.blue.cpu.worst`, `seatStats.blue.minBucket`, `defenderCpu.p95`).
+- **Sample retention:** CPU sample arrays retain up to 200,000 ticks per seat (`worst` and `minBucket` are tracked exact across every tick even beyond the sample cap).

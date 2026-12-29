@@ -61,6 +61,12 @@ export interface FactionLedger {
   intentCountTotal: number;
   cpuSamplesMs: number[];
   modelCpuSamples: number[];
+  wallCpuSamplesMs: number[];
+  maxCpuMs: number;
+  maxModelCpu: number;
+  maxWallMs: number;
+  minBucket: number;
+  tickLimitExceededTicks: number;
 }
 
 export interface BotErrorRecord {
@@ -476,6 +482,12 @@ export function createEmptyLedger(): FactionLedger {
     intentCountTotal: 0,
     cpuSamplesMs: [],
     modelCpuSamples: [],
+    wallCpuSamplesMs: [],
+    maxCpuMs: 0,
+    maxModelCpu: 0,
+    maxWallMs: 0,
+    minBucket: 10000,
+    tickLimitExceededTicks: 0,
   };
 }
 

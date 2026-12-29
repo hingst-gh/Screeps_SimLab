@@ -52,6 +52,7 @@ export interface ResolveScenarioOptions {
   unsafeOpponents?: boolean;
   opponentManifestPath?: string;
   opponentCacheDir?: string;
+  allowFileUrlForTest?: boolean;
   onLog?: (msg: string) => void;
 }
 
@@ -229,7 +230,17 @@ export async function resolveScenarioSpec(
 
   const rawFactions = raw.factions ?? raw.seats ?? [];
   const factions: FactionControllerSpec[] = rawFactions.map((f) => {
-    const next: FactionControllerSpec = { ...f };
+    const rawBot = f.bot ?? f.botPath;
+    const kind = f.kind ?? (rawBot ? "cjs" : "scripted");
+    const username = f.username ?? f.id;
+    const next: FactionControllerSpec = {
+      ...f,
+      kind,
+      username,
+      ...(rawBot !== undefined ? { botPath: rawBot } : {}),
+    };
+    if (next.cpu?.limit !== undefined) next.cpuLimit = next.cpu.limit;
+    if (next.cpu?.bucket !== undefined) next.cpuBucket = next.cpu.bucket;
     if (next.kind === "cjs" && next.botPath) {
       if (next.botPath.startsWith("opponent:")) {
         assertOpponentContainment({
@@ -242,16 +253,26 @@ export async function resolveScenarioSpec(
           manifestPath: opts.opponentManifestPath,
           cacheDir: opts.opponentCacheDir,
           offline,
+          allowFileUrlForTest: opts.allowFileUrlForTest,
           onLog: opts.onLog,
         });
         next.botPath = cached.bundlePath;
         next.isOpponent = true;
+        next.opponentMeta = {
+          name: cached.entry.name,
+          commit: cached.entry.commit,
+          url: cached.entry.url,
+          licence: cached.entry.licence,
+          sha256: cached.sha256,
+          fromCache: cached.fromCache,
+        };
       } else {
         next.botPath = resolveScenarioPath(next.botPath, baseDir);
       }
     }
-    if (next.initialMemoryFile) {
-      const memPath = resolveScenarioPath(next.initialMemoryFile, baseDir);
+    const memFile = next.memoryFile ?? next.initialMemoryFile;
+    if (memFile) {
+      const memPath = resolveScenarioPath(memFile, baseDir);
       if (!existsSync(memPath)) {
         throw new Error(`initialMemoryFile not found for seat '${next.id}': ${memPath}`);
       }
@@ -335,7 +356,7 @@ export async function resolveScenarioSpec(
     const seatRoom = targetSeat?.roomName;
     const isNonSelfRoom = Boolean(seatRoom && importedSelfRooms && importedSelfRooms.size > 0 && !importedSelfRooms.has(seatRoom));
     const isStripped = Boolean(raw.stripStructures) || Boolean(seatRoom && strippedRoomNames.has(seatRoom)) || Boolean(targetSeat?.stripStructures);
-    if (targetSeat && !isNonSelfRoom && !isStripped && !targetSeat.initialMemoryFile && !targetSeat.initialMemory) {
+    if (targetSeat && !isNonSelfRoom && !isStripped && !targetSeat.memoryFile && !targetSeat.initialMemoryFile && !targetSeat.initialMemory) {
       const parsedMem = JSON.parse(readFileSync(importedMapMemoryPath, "utf8"));
       if (parsedMem && typeof parsedMem === "object" && !Array.isArray(parsedMem)) {
         targetSeat.initialMemory = parsedMem;
@@ -545,9 +566,10 @@ export async function resolveScenarioSpec(
       : {}),
   }));
 
-  const { base: _dropBase, mapId: _dropMapId, ...rawRest } = raw;
+  const { base: _dropBase, mapId: _dropMapId, seats: _dropSeats, ...rawRest } = raw;
+  const { seats: _dropSeatsAll, ...rawNoSeats } = raw;
   return {
-    ...(materializedFromBaseOrPool ? rawRest : raw),
+    ...(materializedFromBaseOrPool ? rawRest : rawNoSeats),
     schemaVersion: 1,
     name: raw.name,
     suite: raw.suite ?? (raw.attackPlan ? "siege" : "custom"),
@@ -562,6 +584,7 @@ export async function resolveScenarioSpec(
     cpuMode: raw.cpuMode ?? "model",
     rooms,
     factions,
+    ...(raw.seats ? { seats: factions } : {}),
     creeps: normalizedCreeps,
     ...(!materializedFromBaseOrPool && base ? { base } : {}),
     ...(ramparts ? { ramparts } : {}),

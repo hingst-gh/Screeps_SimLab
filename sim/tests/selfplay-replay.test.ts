@@ -248,7 +248,7 @@ describe("self-play findings & replay recorder", () => {
         roomExit: Game.rooms.W3N2 ? Game.rooms.W3N2.findExitTo("W2N2") : null
       })`;
       const probe = probeContainment();
-      const canIsolate = probe.hasNodePermission || probe.unshareArgs !== null || probe.inContainer;
+      const canIsolate = probe.networkIsolated;
       const spec: ScenarioSpec = {
         name: "terrain-exits",
         suite: "test",
@@ -526,8 +526,11 @@ describe("self-play findings & replay recorder", () => {
       const stripWall = (stats: Record<string, any>) =>
         Object.fromEntries(
           Object.entries(stats).map(([k, v]) => {
-            const { avgWallMs: _w, ...rest } = v;
-            return [k, rest];
+            const { avgWallMs: _w, p95WallMs: _pw, worstWallMs: _ww, cpu, ...rest } = v;
+            const cleanCpu = cpu
+              ? (({ meanWall: _cmw, p95Wall: _cpw, worstWall: _cww, ...crest }) => crest)(cpu)
+              : undefined;
+            return [k, cleanCpu ? { ...rest, cpu: cleanCpu } : rest];
           }),
         );
       assert.deepEqual(stripWall(resOn.seatStats), stripWall(resOff.seatStats));

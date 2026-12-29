@@ -147,10 +147,10 @@ export function assertOpponentContainment(opts?: {
     );
   }
 
-  if (!probe.inContainer && !probe.hasNodePermission && !probe.unshareArgs) {
+  if (!probe.networkIsolated) {
     if (!opts?.unsafeOpponents) {
       throw new Error(
-        "Opponent seats require containment (node --permission, unshare --net / --user --net, or a network-disabled container). Pass --unsafe-opponents only if you accept running untrusted code without OS containment.",
+        "Opponent seats require OS network isolation (unshare --net / --user --net, or a network-disabled container). Pass --unsafe-opponents only if you accept running untrusted code without OS network isolation.",
       );
     }
     const unsafeProbe: ContainmentProbe = { ...probe, level: "unsafe-uncontained" };

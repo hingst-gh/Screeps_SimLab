@@ -135,11 +135,14 @@ const FACTION_KEYS = new Set([
   "username",
   "allyIds",
   "kind",
+  "bot",
   "botPath",
   "behavior",
   "weights",
   "initialMemory",
   "initialMemoryFile",
+  "memoryFile",
+  "cpu",
   "cpuLimit",
   "cpuBucket",
   "globalResetAtTicks",
@@ -157,6 +160,7 @@ const FACTION_KEYS = new Set([
   "stripStructures",
   "recordMemoryPath",
   "isOpponent",
+  "opponentMeta",
 ]);
 
 const FACTION_ROOM_KEYS = new Set([
@@ -504,6 +508,40 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
       }
       if (f.initialMemoryFile !== undefined && (typeof f.initialMemoryFile !== "string" || !f.initialMemoryFile.trim())) {
         throw new Error(`Invalid '${fp}.initialMemoryFile': expected non-empty path string`);
+      }
+      if (f.memoryFile !== undefined && (typeof f.memoryFile !== "string" || !f.memoryFile.trim())) {
+        throw new Error(`Invalid '${fp}.memoryFile': expected non-empty path string`);
+      }
+      if (f.memoryFile !== undefined && f.initialMemoryFile !== undefined && f.memoryFile !== f.initialMemoryFile) {
+        throw new Error(`Conflicting memory fields at '${fp}': 'memoryFile' ('${f.memoryFile}') differs from 'initialMemoryFile' ('${f.initialMemoryFile}')`);
+      }
+      if (f.bot !== undefined && (typeof f.bot !== "string" || !f.bot.trim())) {
+        throw new Error(`Invalid '${fp}.bot': expected non-empty bot path or 'opponent:<name>' string`);
+      }
+      if (f.bot !== undefined && f.botPath !== undefined && f.bot !== f.botPath) {
+        throw new Error(`Conflicting bot fields at '${fp}': 'bot' ('${f.bot}') differs from 'botPath' ('${f.botPath}')`);
+      }
+      if (f.cpu !== undefined) {
+        if (!isPlainObject(f.cpu)) {
+          throw new Error(`Expected object at '${fp}.cpu'`);
+        }
+        assertKnownKeys(f.cpu, new Set(["limit", "bucket"]), `${fp}.cpu`);
+        if (f.cpu.limit !== undefined) {
+          if (typeof f.cpu.limit !== "number" || !Number.isFinite(f.cpu.limit) || f.cpu.limit <= 0) {
+            throw new Error(`Invalid '${fp}.cpu.limit': expected finite number > 0`);
+          }
+          if (f.cpuLimit !== undefined && f.cpuLimit !== f.cpu.limit) {
+            throw new Error(`Conflicting CPU limit at '${fp}': 'cpu.limit' (${f.cpu.limit}) differs from 'cpuLimit' (${f.cpuLimit})`);
+          }
+        }
+        if (f.cpu.bucket !== undefined) {
+          if (typeof f.cpu.bucket !== "number" || !Number.isFinite(f.cpu.bucket) || f.cpu.bucket < 0 || f.cpu.bucket > 10000) {
+            throw new Error(`Invalid '${fp}.cpu.bucket': expected finite number in [0, 10000]`);
+          }
+          if (f.cpuBucket !== undefined && f.cpuBucket !== f.cpu.bucket) {
+            throw new Error(`Conflicting CPU bucket at '${fp}': 'cpu.bucket' (${f.cpu.bucket}) differs from 'cpuBucket' (${f.cpuBucket})`);
+          }
+        }
       }
     }
   }

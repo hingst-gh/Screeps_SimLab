@@ -687,7 +687,7 @@ async function main(): Promise<void> {
       cliSupply = { ...(cliSupply ?? {}), income: parseIncomeFlag(incomeFlag) };
     }
     const rawSeats = multiFlags.seat ?? [];
-    const parsedSeats: Array<{ id: string; botPath: string; isOpponent: boolean }> = [];
+    const parsedSeats: Array<{ id: string; botPath: string; isOpponent: boolean; opponentMeta?: FactionControllerSpec["opponentMeta"] }> = [];
     for (const s of rawSeats) {
       const eq = s.indexOf("=");
       if (eq <= 0 || eq === s.length - 1) {
@@ -706,7 +706,19 @@ async function main(): Promise<void> {
           offline: offlineFlag,
           onLog: asJson ? () => {} : undefined,
         });
-        parsedSeats.push({ id: seatId, botPath: cached.bundlePath, isOpponent: true });
+        parsedSeats.push({
+          id: seatId,
+          botPath: cached.bundlePath,
+          isOpponent: true,
+          opponentMeta: {
+            name: cached.entry.name,
+            commit: cached.entry.commit,
+            url: cached.entry.url,
+            licence: cached.entry.licence,
+            sha256: cached.sha256,
+            fromCache: cached.fromCache,
+          },
+        });
       } else {
         parsedSeats.push({ id: seatId, botPath: seatTarget, isOpponent: false });
       }
@@ -783,6 +795,7 @@ async function main(): Promise<void> {
               kind: "cjs",
               botPath: seat.botPath,
               isOpponent: seat.isOpponent,
+              ...(seat.opponentMeta ? { opponentMeta: seat.opponentMeta } : {}),
             };
           } else {
             factions.push({
@@ -791,6 +804,7 @@ async function main(): Promise<void> {
               kind: "cjs",
               botPath: seat.botPath,
               isOpponent: seat.isOpponent,
+              ...(seat.opponentMeta ? { opponentMeta: seat.opponentMeta } : {}),
             });
           }
         }
@@ -967,6 +981,11 @@ async function main(): Promise<void> {
             borderBounces: r.borderBounces,
             avgModelCpu: r.avgModelCpu,
             avgWallMs: r.avgWallMs,
+            p95CpuMs: r.p95CpuMs,
+            worstCpuMs: r.worstCpuMs,
+            cpuBySeat: r.cpuBySeat,
+            ...(r.opponents ? { opponents: r.opponents } : {}),
+            ...(r.containmentLevel ? { containmentLevel: r.containmentLevel } : {}),
             nonDeterministic: r.nonDeterministic,
             pathfinderFallback: r.pathfinderFallback,
             ruleDiffsCount: r.ruleDiffsCount,
