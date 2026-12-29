@@ -231,6 +231,7 @@ export interface MatchResult {
   engineMode: EngineMode;
   cpuModelVersion: string;
   ticksRun: number;
+  startTick?: number;
   durationMs: number;
   ticksPerSec: number;
   botTimeMs: number;
@@ -508,7 +509,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       enableDecay: spec.enableDecay ?? false,
       idleRoomFastPath: true,
     });
+    if (spec.startTick !== undefined && Number.isFinite(spec.startTick) && spec.startTick >= 1) {
+      world.time = Math.floor(spec.startTick);
+    }
   }
+  const startTime = world.time;
+  const tickOriginOffset = spec.fromState ? 0 : Math.max(0, startTime - 1);
 
   // Create factions first so room loading / base stamps can reference faction metadata cleanly.
   const defenderFaction = spec.factions.find((f) => f.id === "blue") ?? spec.factions[0];
@@ -994,7 +1000,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     defaultRoomName: effectiveRoomName,
     events: spec.events,
     reinforcements: spec.reinforcements,
-    tickOffset: spec.fromState ? 0 : warmupTicks,
+    tickOffset: spec.fromState ? 0 : tickOriginOffset + warmupTicks,
+    tickOriginOffset: spec.fromState ? 0 : tickOriginOffset,
   });
 
   if (spec.supply) {
@@ -1098,6 +1105,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     if (cs.ticksToLive !== undefined && Number.isFinite(cs.ticksToLive) && cs.ticksToLive >= 1) {
       spawned.ticksToLive = Math.floor(cs.ticksToLive);
     }
+    if (cs.store && typeof cs.store === "object") {
+      spawned.store = { ...cs.store };
+    }
     if (cs.memory && typeof cs.memory === "object") {
       mergeSeededCreepMem(cs.ownerId, cs.name, cs.memory);
     }
@@ -1153,6 +1163,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     const initRngState = typeof loadedSnap?.meta?.driverRngStates?.[f.id] === "number"
       ? loadedSnap.meta.driverRngStates[f.id]
       : undefined;
+    const shiftedResetTicks =
+      f.globalResetAtTicks && tickOriginOffset > 0
+        ? f.globalResetAtTicks.map((rt) => rt + tickOriginOffset)
+        : f.globalResetAtTicks;
     let drv: BotDriver;
     if (f.kind === "cjs") {
       if (!f.botPath) throw new Error(`Faction ${f.id} kind=cjs missing botPath`);
@@ -1172,7 +1186,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           initialRngState: initRngState,
           timeoutMs: watchdogMs,
           cpuMode,
-          globalResetAtTicks: f.globalResetAtTicks,
+          globalResetAtTicks: shiftedResetTicks,
           consoleMaxLines: spec.consoleMaxLines,
           consoleMaxChars: spec.consoleMaxChars,
         });
@@ -1186,7 +1200,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           initialRngState: initRngState,
           quiet: true,
           cpuMode,
-          globalResetAtTicks: f.globalResetAtTicks,
+          globalResetAtTicks: shiftedResetTicks,
           consoleMaxLines: spec.consoleMaxLines,
           consoleMaxChars: spec.consoleMaxChars,
         });
@@ -1201,7 +1215,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           quiet: true,
           timeoutMs: watchdogMs,
           cpuMode,
-          globalResetAtTicks: f.globalResetAtTicks,
+          globalResetAtTicks: shiftedResetTicks,
           consoleMaxLines: spec.consoleMaxLines,
           consoleMaxChars: spec.consoleMaxChars,
         });
@@ -1524,7 +1538,6 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const runIndex = opts.runIndex ?? 1;
   const totalRuns = opts.totalRuns ?? 1;
   let engineTimeMs = 0;
-  const startTime = world.time;
   let savedStatePath: string | undefined;
 
   const captureAndSaveState = (): void => {
@@ -1571,6 +1584,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         world,
         defaultRoom: effectiveRoomName,
         defenderId,
+        startTick: startTime,
       })
     : null;
 
@@ -1820,7 +1834,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       }
       prevTileHits.set(wt.key, hits);
     }
-    if (forceSample || (sampleTick > 0 && sampleTick % sampleEvery === 0)) {
+    const relSampleTick = sampleTick - tickOriginOffset;
+    if (forceSample || (relSampleTick > 0 && relSampleTick % sampleEvery === 0)) {
       if (sampleTick !== lastSampleTick) {
         lastSampleTick = sampleTick;
         for (const wt of watchedTiles) {
@@ -2159,9 +2174,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       towerDepletedTick = world.time;
     }
 
+    const relWorldTick = world.time - tickOriginOffset;
     if (justBreached && opts.snapshotsDir) {
       saveSnap("breach");
-    } else if (opts.snapshotEvery && opts.snapshotEvery > 0 && world.time % opts.snapshotEvery === 0) {
+    } else if (opts.snapshotEvery && opts.snapshotEvery > 0 && relWorldTick % opts.snapshotEvery === 0) {
       saveSnap(`tick${world.time}`);
     }
 
@@ -2183,7 +2199,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       recorder.recordTick(world, world.time - 1, driversByFaction);
     }
 
-    if (world.time % 25 === 0) {
+    if (relWorldTick % 25 === 0) {
       const bL = world.factions[defenderId]?.ledger;
       timeseries.push({
         tick: world.time,
@@ -2210,7 +2226,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       });
     }
 
-    if (spec.saveState?.tick !== undefined && !savedStatePath && world.time === spec.saveState.tick + 1) {
+    if (spec.saveState?.tick !== undefined && !savedStatePath && world.time === startTime + spec.saveState.tick) {
       captureAndSaveState();
     }
 
@@ -2541,7 +2557,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           for (const f of Object.values(world.factions)) f.rawMemorySetThisTick = false;
           resolveForeignSegments(world);
         } else {
-          const doShadow = shadowEvery > 0 && world.time % shadowEvery === 0;
+          const doShadow = shadowEvery > 0 && (world.time - tickOriginOffset) % shadowEvery === 0;
           let shadowData: { clone: WorldState; preCreepsByRoom: Map<string, Set<string>> } | null = null;
           let intentsCopy: typeof world.intents = [];
           if (doShadow) {
@@ -2878,7 +2894,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         netEfficiencyScore = Number((1000 - blueStructLost * 150 - blueTowerEnergy * 0.05 - spawnEnergySpent * 0.1).toFixed(2));
         failureDiagnosis =
           terminationReason === "held_max_ticks"
-            ? `Held room for ${world.time} ticks (lost ${blueStructLost} structures, spent ${blueTowerEnergy} tower energy).`
+            ? `Held room for ${ticksRun} ticks (lost ${blueStructLost} structures, spent ${blueTowerEnergy} tower energy).`
             : `Held room; ${terminationReason === "attackers_withdrew" ? "attackers withdrew" : terminationReason === "attacker_spawns_destroyed" ? "attacker spawns destroyed" : "raiders eliminated"} at tick ${world.time} (lost ${blueStructLost} structures, spent ${blueTowerEnergy} tower energy).`;
       } else if (winner === primaryAttackerId) {
         netEfficiencyScore = Number((-500 - blueStructLost * 100 - redDmg * 0.001).toFixed(2));
@@ -2902,7 +2918,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     } else {
       winner = defenderId;
       outcome = allBotErrors.length === 0 ? "survived" : "completed_with_errors";
-      failureDiagnosis = `Cleared/held SK room for ${world.time} ticks; harvested ${blueHarvested}E + ${blueMinerals}M.`;
+      failureDiagnosis = `Cleared/held SK room for ${ticksRun} ticks; harvested ${blueHarvested}E + ${blueMinerals}M.`;
     }
   } else if (spec.goal === "economy") {
     winner = defenderId;
@@ -2972,6 +2988,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     engineMode,
     cpuModelVersion: CPU_MODEL_VERSION,
     ticksRun,
+    startTick: startTime,
     durationMs,
     ticksPerSec,
     botTimeMs,
@@ -3024,6 +3041,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     botErrors: allBotErrors.slice(0, 50),
     notifyCalls: allNotifies.slice(0, 50),
     finalStatsJson: JSON.stringify({
+      startTick: startTime,
       cpuBreakdown: {
         cpuModelVersion: CPU_MODEL_VERSION,
         modelCpuTotal: Number((bL?.modelCpuTotal ?? 0).toFixed(4)),

@@ -211,10 +211,21 @@ describe("Review 10 Control 2 — import-map --with-memory sanitization and seat
     assert.equal(JSON.stringify(raw), snapshot, "input must not be mutated");
     assert.deepEqual(Object.keys(noCreeps.rooms).sort(), ["W11N11", "W11N12"]);
     assert.equal(noCreeps.rooms.W11N11.remote, "W11N12");
-    assert.equal(noCreeps.rooms.W11N11.far, "W1N10", "W1N1 must not corrupt W1N10");
+    assert.equal(noCreeps.rooms.W11N11.far, undefined, "unimported W1N10 must be dropped");
     assert.deepEqual(noCreeps.creeps, {});
-    assert.deepEqual(noCreeps.empire.targets, ["W11N11", "W1N10"]);
-    assert.deepEqual(noCreeps.empire.byRoom, { W11N11: "ok", W1N10: "keep-unchanged" });
+    assert.deepEqual(noCreeps.empire.targets, ["W11N11"]);
+    assert.deepEqual(noCreeps.empire.byRoom, { W11N11: "ok" });
+
+    // Boundary safety when both W1N1 and W1N10 are imported in the grid
+    const mapWith10 = new Map([
+      ["W1N1", "W11N11"],
+      ["W1N2", "W11N12"],
+      ["W1N10", "W11N20"],
+    ]);
+    const with10 = sanitizeImportedMapMemory(raw, mapWith10, { withCreeps: false });
+    assert.equal(with10.rooms.W11N11.far, "W11N20", "W1N1 must not corrupt W1N10");
+    assert.deepEqual(with10.empire.targets, ["W11N11", "W11N20"]);
+    assert.deepEqual(with10.empire.byRoom, { W11N11: "ok", W11N20: "keep-unchanged" });
 
     const withCreeps = sanitizeImportedMapMemory(raw, map, {
       withCreeps: true,
@@ -222,7 +233,7 @@ describe("Review 10 Control 2 — import-map --with-memory sanitization and seat
     });
     assert.deepEqual(Object.keys(withCreeps.creeps), ["harv_W11N11"]);
     assert.equal(withCreeps.creeps.harv_W11N11.room, "W11N11");
-    assert.equal(withCreeps.creeps.harv_W11N11.other, "W1N10");
+    assert.equal(withCreeps.creeps.harv_W11N11.other, undefined);
 
     // End-to-end importMapFromScreeps withMemory: true
     const dir = mkdtempSync(join(tmpdir(), "simlab-r10-c2-"));
@@ -286,7 +297,7 @@ describe("Review 10 Control 2 — import-map --with-memory sanitization and seat
       assert.deepEqual(Object.keys(published.rooms), [imp.manifest.center]);
       assert.ok(!JSON.stringify(published).includes("drop-me"));
       assert.ok(!JSON.stringify(published).includes('"W1N1"'));
-      assert.ok(JSON.stringify(published).includes("W1N10"), "W1N10 must stay untouched");
+      assert.ok(!JSON.stringify(published).includes("W1N10"), "unimported W1N10 must be stripped from published memory.json");
       assert.deepEqual(Object.keys(published.creeps), [`harv_${imp.manifest.center}`]);
 
       // Verify seats[].memoryFile loads and merges beneath inline initialMemory

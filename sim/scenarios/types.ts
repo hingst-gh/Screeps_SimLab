@@ -17,6 +17,7 @@ export interface CreepSpawnSpec {
   boosts?: Record<string, string>;
   memory?: Record<string, any>;
   ticksToLive?: number;
+  store?: Record<string, number>;
   roleHint?: string;
 }
 
@@ -332,6 +333,7 @@ export interface ScenarioSpec {
   roomName: string;
   seed: number;
   maxTicks: number;
+  startTick?: number;
   warmupTicks?: number;
   goal: ScenarioGoal;
   executionMode: ExecutionMode;

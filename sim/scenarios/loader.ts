@@ -101,6 +101,8 @@ async function materializeRoomSpec(
   shapeTags?: string[];
   memoryPath?: string;
   selfRooms?: string[];
+  mapGameTime?: number;
+  mapCreeps?: Array<{ roomName: string; ownerId: string; creep: import("../maps/baseStamp.ts").BaseStampCreepInput }>;
   strippedRoomNames?: string[];
 }> {
   if (rs.kind === "generated") {
@@ -196,6 +198,8 @@ async function materializeRoomSpec(
       centerRoom: loaded.centerRoom,
       mapIdLabel: loaded.manifest.mapId,
       selfRooms: loaded.manifest.selfRooms.slice(),
+      ...(loaded.manifest.gameTime !== undefined ? { mapGameTime: loaded.manifest.gameTime } : {}),
+      ...(loaded.mapCreeps.length > 0 ? { mapCreeps: loaded.mapCreeps } : {}),
       ...(strippedRoomNames.length > 0 ? { strippedRoomNames } : {}),
       ...(loaded.memoryPath ? { memoryPath: loaded.memoryPath } : {}),
     };
@@ -332,19 +336,28 @@ export async function resolveScenarioSpec(
   let shapeTags = raw.shapeTags ? [...raw.shapeTags] : undefined;
   let importedMapMemoryPath: string | undefined;
   let importedSelfRooms: Set<string> | undefined;
+  let importedMapGameTime: number | undefined;
+  let hasMapRoomSpec = false;
+  let attachedImportedMemory = false;
+  const importedMapCreeps: Array<{ roomName: string; ownerId: string; creep: import("../maps/baseStamp.ts").BaseStampCreepInput }> = [];
   const strippedRoomNames = new Set<string>();
 
   if (raw.roomSpecs && raw.roomSpecs.length > 0) {
     for (let i = 0; i < raw.roomSpecs.length; i++) {
+      if (raw.roomSpecs[i].kind === "map") hasMapRoomSpec = true;
       const mat = await materializeRoomSpec(raw.roomSpecs[i], seed, { ...opts, offline });
       rooms = mergeUniqueRooms(rooms, mat.rooms);
       if (i === 0 && !effectiveRoomName) effectiveRoomName = mat.centerRoom;
       if (i === 0 && !mapIdLabel && mat.mapIdLabel) mapIdLabel = mat.mapIdLabel;
       if (i === 0 && !shapeTags && mat.shapeTags) shapeTags = mat.shapeTags;
       if (!importedMapMemoryPath && mat.memoryPath) importedMapMemoryPath = mat.memoryPath;
+      if (importedMapGameTime === undefined && mat.mapGameTime !== undefined) importedMapGameTime = mat.mapGameTime;
       if (mat.selfRooms) {
         if (!importedSelfRooms) importedSelfRooms = new Set<string>();
         for (const sr of mat.selfRooms) importedSelfRooms.add(sr);
+      }
+      if (mat.mapCreeps && mat.mapCreeps.length > 0) {
+        for (const mc of mat.mapCreeps) importedMapCreeps.push(mc);
       }
       if (mat.strippedRoomNames) {
         for (const sr of mat.strippedRoomNames) strippedRoomNames.add(sr);
@@ -360,6 +373,7 @@ export async function resolveScenarioSpec(
       const parsedMem = JSON.parse(readFileSync(importedMapMemoryPath, "utf8"));
       if (parsedMem && typeof parsedMem === "object" && !Array.isArray(parsedMem)) {
         targetSeat.initialMemory = parsedMem;
+        attachedImportedMemory = true;
       }
     }
   }
@@ -539,6 +553,72 @@ export async function resolveScenarioSpec(
     ...c,
     body: expandBodySpec(c.body, `creeps[${i}].body`),
   }));
+  if (importedMapCreeps.length > 0 && !raw.stripStructures) {
+    const explicitSeatClaimingSelfRoom =
+      importedSelfRooms && importedSelfRooms.size > 0
+        ? factions.find(
+            (f) =>
+              (f.roomName && importedSelfRooms!.has(f.roomName)) ||
+              Boolean(f.rooms?.some((rm) => importedSelfRooms!.has(rm.roomName))),
+          )
+        : undefined;
+    const selfOwnerSeat =
+      explicitSeatClaimingSelfRoom ??
+      factions.find((f) => f.id === "self") ??
+      factions.find((f) => f.id === "blue") ??
+      factions[0];
+    const seatClaimsNonSelfRoom = Boolean(
+      !explicitSeatClaimingSelfRoom &&
+        selfOwnerSeat?.roomName &&
+        importedSelfRooms &&
+        importedSelfRooms.size > 0 &&
+        !importedSelfRooms.has(selfOwnerSeat.roomName),
+    );
+    if (selfOwnerSeat && !seatClaimsNonSelfRoom && !selfOwnerSeat.stripStructures) {
+      const explicitStampedRooms = new Set<string>();
+      if (base && selfOwnerSeat.roomName) explicitStampedRooms.add(selfOwnerSeat.roomName);
+      if (selfOwnerSeat.basePath && selfOwnerSeat.roomName) explicitStampedRooms.add(selfOwnerSeat.roomName);
+      for (const rm of selfOwnerSeat.rooms ?? []) {
+        if (rm.basePath || rm.stripStructures) explicitStampedRooms.add(rm.roomName);
+      }
+      const usedNames = new Set<string>(normalizedCreeps.map((c) => c.name));
+      for (let mi = 0; mi < importedMapCreeps.length; mi++) {
+        const mc = importedMapCreeps[mi];
+        if (strippedRoomNames.has(mc.roomName)) continue;
+        if (explicitStampedRooms.has(mc.roomName)) continue;
+        if (base && !selfOwnerSeat.roomName) continue;
+        const body = expandBodySpec(mc.creep.body, `mapCreeps[${mi}].body`);
+        let finalName = mc.creep.name;
+        let suffix = 2;
+        while (usedNames.has(finalName)) {
+          finalName = `${mc.creep.name}_${suffix++}`;
+        }
+        usedNames.add(finalName);
+        normalizedCreeps.push({
+          name: finalName,
+          ownerId: selfOwnerSeat.id,
+          roomName: mc.roomName,
+          x: mc.creep.x,
+          y: mc.creep.y,
+          body,
+          ...(mc.creep.boosts ? { boosts: { ...mc.creep.boosts } } : {}),
+          ...(mc.creep.ticksToLive !== undefined ? { ticksToLive: mc.creep.ticksToLive } : {}),
+          ...(mc.creep.store ? { store: { ...mc.creep.store } } : {}),
+          ...(mc.creep.memory ? { memory: JSON.parse(JSON.stringify(mc.creep.memory)) } : {}),
+        });
+      }
+    }
+  }
+  const attachedAnyMemory =
+    attachedImportedMemory ||
+    factions.some((f) => Boolean(f.memoryFile || f.initialMemoryFile || f.initialMemory));
+  const effectiveStartTick =
+    raw.startTick !== undefined
+      ? Math.max(1, Math.floor(raw.startTick))
+      : hasMapRoomSpec && importedMapGameTime !== undefined && attachedAnyMemory
+        ? importedMapGameTime
+        : undefined;
+
   const normalizedEvents = events?.map((ev, i) =>
     ev.kind === "spawn_wave"
       ? {
@@ -578,6 +658,7 @@ export async function resolveScenarioSpec(
     roomName: effectiveRoomName,
     seed,
     maxTicks,
+    ...(effectiveStartTick !== undefined ? { startTick: effectiveStartTick } : {}),
     goal: effectiveGoal,
     executionMode: effectiveExecutionMode,
     engineMode: raw.engineMode ?? "fast",

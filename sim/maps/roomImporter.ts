@@ -100,6 +100,7 @@ interface RawCachedRoom {
   shard: string;
   terrainEncoded: string;
   objects: any[];
+  gameTime?: number;
 }
 
 export const STORE_BEARING_STRUCTURES = new Set([
@@ -115,6 +116,46 @@ export const STORE_BEARING_STRUCTURES = new Set([
   "nuker",
   "powerSpawn",
 ]);
+
+export const EMBEDDED_ROOM_NAME_RE = /(?<![A-Za-z0-9])([WE]\d{1,3}[NS]\d{1,3})(?![A-Za-z0-9])/g;
+
+/**
+ * Rewrites room names using `roomNameMap` (longest key first with boundary safety so `W1N1`
+ * never corrupts `W1N10`). Set `allowLetterPrefix` for identifiers such as `HW12N34_1`.
+ */
+export function rewriteMappedRoomNames(
+  raw: string,
+  roomNameMap?: ReadonlyMap<string, string>,
+  opts?: { allowLetterPrefix?: boolean },
+): string {
+  if (!roomNameMap || roomNameMap.size === 0 || !raw) return raw;
+  const keysSorted = Array.from(roomNameMap.keys())
+    .filter((k) => Boolean(k) && roomNameMap.get(k) !== undefined)
+    .sort((a, b) => b.length - a.length);
+  if (keysSorted.length === 0) return raw;
+  const escaped = keysSorted.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const prefixGuard = opts?.allowLetterPrefix ? "(?<![0-9])" : "(?<![A-Za-z0-9])";
+  const suffixGuard = opts?.allowLetterPrefix ? "(?![0-9])" : "(?![A-Za-z0-9])";
+  const re = new RegExp(`${prefixGuard}(${escaped})${suffixGuard}`, "g");
+  return raw.replace(re, (match) => roomNameMap.get(match) ?? match);
+}
+
+export function sanitizeNameForNeutralRoomSet(
+  rawName: string,
+  roomNameMap?: ReadonlyMap<string, string>,
+  neutralRooms?: ReadonlySet<string>,
+  sanitizeUnimportedRooms?: boolean,
+): string {
+  let out = rewriteMappedRoomNames(rawName, roomNameMap, { allowLetterPrefix: true });
+  if (sanitizeUnimportedRooms && neutralRooms) {
+    out = out.replace(EMBEDDED_ROOM_NAME_RE, (match) => (neutralRooms.has(match) ? match : "ext"));
+    // Also catch unimported room tokens glued after an ASCII letter prefix (e.g. HW99N99_1).
+    out = out.replace(/(?<=[A-Za-z])([WE]\d{1,3}[NS]\d{1,3})(?![0-9])/g, (match) =>
+      neutralRooms.has(match) ? match : "ext",
+    );
+  }
+  return out;
+}
 
 export function normalizeStore(
   o: any,
@@ -157,34 +198,31 @@ export function normalizeStore(
   return undefined;
 }
 
-function sanitizeCreepNameForNeutralMap(rawName: string, roomNameMap?: Map<string, string>): string {
-  if (!roomNameMap || roomNameMap.size === 0) return rawName;
-  let out = rawName;
-  for (const [realRn, neutralRn] of roomNameMap.entries()) {
-    if (realRn && neutralRn && realRn !== neutralRn && out.includes(realRn)) {
-      out = out.split(realRn).join(neutralRn);
-    }
-  }
-  return out;
-}
-
 /**
  * Extracts live (non-spawning) creeps from Screeps API room objects into BaseStampCreepInput entries,
  * rewriting any real room names inside creep names using `roomNameMap` so neutral exports stay clean.
  */
 export function extractBaseStampCreeps(
   objects: any[],
-  opts?: { ownerUserId?: string; gameTime?: number; roomNameMap?: Map<string, string> },
+  opts?: {
+    ownerUserId?: string;
+    gameTime?: number;
+    roomNameMap?: Map<string, string>;
+    neutralRooms?: ReadonlySet<string>;
+    sanitizeUnimportedRooms?: boolean;
+    rawToFinalName?: Map<string, string>;
+    usedNames?: Set<string>;
+  },
 ): BaseStampCreepInput[] {
   const out: BaseStampCreepInput[] = [];
-  const usedNames = new Set<string>();
+  const usedNames = opts?.usedNames ?? new Set<string>();
   for (const o of objects ?? []) {
     if (!o || o.type !== "creep" || o.spawning) continue;
     if (opts?.ownerUserId && o.user && o.user !== opts.ownerUserId) continue;
     if (opts?.ownerUserId && !o.user) continue;
     if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
 
-    let bodyParts: string[] = [];
+    const bodyParts: string[] = [];
     const boosts: Record<string, string> = {};
     if (Array.isArray(o.body)) {
       for (const bp of o.body) {
@@ -200,14 +238,22 @@ export function extractBaseStampCreeps(
     }
     if (bodyParts.length === 0 || bodyParts.length > 50) continue;
 
-    let baseName = typeof o.name === "string" && o.name.trim() ? o.name.trim() : `creep_${out.length + 1}`;
-    baseName = sanitizeCreepNameForNeutralMap(baseName, opts?.roomNameMap);
+    const rawName = typeof o.name === "string" && o.name.trim() ? o.name.trim() : `creep_${out.length + 1}`;
+    const baseName = sanitizeNameForNeutralRoomSet(
+      rawName,
+      opts?.roomNameMap,
+      opts?.neutralRooms,
+      opts?.sanitizeUnimportedRooms,
+    );
     let finalName = baseName;
     let suffix = 2;
     while (usedNames.has(finalName)) {
       finalName = `${baseName}_${suffix++}`;
     }
     usedNames.add(finalName);
+    if (opts?.rawToFinalName && typeof o.name === "string" && o.name.trim()) {
+      opts.rawToFinalName.set(rawName, finalName);
+    }
 
     let ttl: number | undefined;
     if (typeof o.ticksToLive === "number" && Number.isFinite(o.ticksToLive) && o.ticksToLive >= 1) {
@@ -407,6 +453,7 @@ function buildOutputs(
       ? {
           creeps: extractBaseStampCreeps(raw.objects ?? [], {
             ownerUserId: controllerOwnerId,
+            gameTime: raw.gameTime,
             roomNameMap: opts.neutralId ? new Map([[raw.roomName, mapId]]) : undefined,
           }),
         }
@@ -601,12 +648,27 @@ export async function importRoomFromScreeps(opts: ImportRoomOptions): Promise<Im
       // Terrain alone is still usable if room-objects endpoint fails or requires auth.
     }
 
+    let gameTime: number | undefined;
+    try {
+      const timeUrl = `${serverUrl}/api/game/time?shard=${encodeURIComponent(shard)}`;
+      const timeRes = await fetchFn(timeUrl, { headers });
+      if (timeRes.ok) {
+        const timeData = await timeRes.json();
+        if (typeof timeData?.time === "number" && Number.isInteger(timeData.time) && timeData.time >= 1) {
+          gameTime = timeData.time;
+        }
+      }
+    } catch {
+      // Optional; leave gameTime undefined if unavailable.
+    }
+
     const importedMemory = await fetchOrLoadMemory();
     const raw: RawCachedRoom = {
       roomName: opts.roomName,
       shard,
       terrainEncoded,
       objects,
+      ...(gameTime !== undefined ? { gameTime } : {}),
     };
     writeFileSync(cachePath, JSON.stringify(raw, null, 2), "utf8");
     return buildOutputs(raw, opts, cachePath, false, importedMemory);

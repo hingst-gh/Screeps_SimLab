@@ -20,6 +20,7 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "outcome", path: "outcome", description: "Match outcome classification (e.g. 'held', 'core_lost', 'completed')." },
   { name: "terminationReason", aliases: ["termination_reason"], path: "terminationReason", description: "Specific condition that ended the match." },
   { name: "ticksRun", aliases: ["ticks_run"], path: "ticksRun", description: "Number of simulation ticks executed in this run." },
+  { name: "startTick", aliases: ["start_tick"], path: "startTick", description: "Initial Game.time tick at which the simulation started." },
   { name: "stateHash", aliases: ["state_hash"], path: "stateHash", description: "Deterministic SHA-256 hash of final world state, Memory, and RNG states." },
   { name: "roomsLoaded", aliases: ["rooms_loaded"], path: "roomsLoaded", description: "Total number of rooms loaded into the simulation world." },
   { name: "roomsLoadedNames", aliases: ["rooms_loaded_names"], path: "roomsLoadedNames", description: "Sorted list of room names loaded into the simulation world." },

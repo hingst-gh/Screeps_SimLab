@@ -757,6 +757,7 @@ export class EventScheduler {
   readonly consoleResults: ConsoleEventResult[] = [];
   readonly flagsPlaced: Array<{ tick: number; seat: string; name: string; room: string; x: number; y: number }> = [];
   remoteEnergyDelivered = 0;
+  private tickOriginOffset = 0;
 
   constructor(opts: {
     defaultRoomName: string;
@@ -764,9 +765,11 @@ export class EventScheduler {
     incomeRules?: IncomeRuleState[];
     reinforcements?: WaveReinforcementSpec[];
     tickOffset?: number;
+    tickOriginOffset?: number;
   }) {
     this.defaultRoomName = opts.defaultRoomName;
     const offset = opts.tickOffset && opts.tickOffset > 0 ? Math.floor(opts.tickOffset) : 0;
+    this.tickOriginOffset = opts.tickOriginOffset && opts.tickOriginOffset > 0 ? Math.floor(opts.tickOriginOffset) : 0;
     if (opts.incomeRules) {
       this.incomeRules = opts.incomeRules.map((r) => ({ ...r }));
     }
@@ -1437,9 +1440,10 @@ export class EventScheduler {
     }
 
     // 2. Apply remote income rules scheduled on this tick.
+    const relTick = world.time - this.tickOriginOffset;
     for (let i = 0; i < this.incomeRules.length; i++) {
       const rule = this.incomeRules[i];
-      if (!rule.active || world.time <= 0 || world.time % rule.interval !== 0) continue;
+      if (!rule.active || relTick <= 0 || relTick % rule.interval !== 0) continue;
       let target: StructureState | undefined;
       for (const s of Object.values(world.structures)) {
         if (s.pos.roomName === rule.roomName && s.ownerId === rule.ownerId && s.structureType === rule.target) {

@@ -46,6 +46,7 @@ export interface ReplayHeader {
   recordRooms: string[] | null;
   fromTick: number;
   toTick: number | null;
+  startTick?: number;
   every?: number;
   rooms: string[];
   terrain: Record<string, string>;
@@ -194,6 +195,7 @@ export class MatchRecorder {
   private defenderId: string;
   private fromTick: number;
   private toTick: number | null;
+  private originOffset = 0;
   private every: number;
   private firstRecordedTick: number | null = null;
   private useGzip: boolean;
@@ -209,6 +211,7 @@ export class MatchRecorder {
     world: WorldState;
     defaultRoom: string;
     defenderId: string;
+    startTick?: number;
   }) {
     this.useGzip = opts.record.gzip !== false;
     const rawResolved = resolve(opts.record.path);
@@ -225,6 +228,8 @@ export class MatchRecorder {
     this.defenderId = opts.defenderId;
     this.fromTick = opts.record.fromTick ?? 0;
     this.toTick = opts.record.toTick ?? null;
+    const startTickVal = opts.startTick !== undefined ? Math.max(1, Math.floor(opts.startTick)) : 1;
+    this.originOffset = startTickVal - 1;
     this.every = Math.max(1, Math.floor(opts.record.every ?? 1));
     this.explicitRooms =
       opts.record.rooms && opts.record.rooms.length > 0
@@ -282,6 +287,7 @@ export class MatchRecorder {
       recordRooms: this.explicitRooms ? Array.from(this.explicitRooms).sort() : null,
       fromTick: this.fromTick,
       toTick: this.toTick,
+      ...(startTickVal > 1 ? { startTick: startTickVal } : {}),
       ...(this.every > 1 ? { every: this.every } : {}),
       rooms: headerRooms,
       terrain,
@@ -342,8 +348,9 @@ export class MatchRecorder {
     driversByFaction: Map<string, BotDriver>,
   ): void {
     if (this.closed) return;
-    if (resolvedTick < this.fromTick) return;
-    if (this.toTick !== null && resolvedTick > this.toTick) return;
+    const relTick = resolvedTick - this.originOffset;
+    if (relTick < this.fromTick) return;
+    if (this.toTick !== null && relTick > this.toTick) return;
     if (this.firstRecordedTick === null) {
       this.firstRecordedTick = resolvedTick;
     } else if (this.every > 1 && (resolvedTick - this.firstRecordedTick) % this.every !== 0) {

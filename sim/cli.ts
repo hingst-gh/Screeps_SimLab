@@ -175,7 +175,8 @@ Usage:
                      (Auth token is read strictly from SCREEPS_TOKEN env var; never pass --token.)
   npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--server https://screeps.com]
                      [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N]
-                     [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--refresh] [--offline] [--json]
+                     [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory]
+                     [--memory-mode strip|keys] [--memory-keys a,b,c] [--refresh] [--offline] [--json]
   npm run sim -- replay trace <FILE> --owner <SEAT> [--name-match TEXT] [--room R] [--from N] [--to M] [--every K] [--json]
   npm run sim -- replay structure <FILE> --room <R> --x <X> --y <Y> [--from N] [--to M] [--json]
   npm run sim -- rules [--state done|excluded|missing] [--json]
@@ -1290,15 +1291,24 @@ async function main(): Promise<void> {
       flags,
       new Set([
         "size", "shard", "server", "neutral-id", "out-dir", "api-cache-dir",
-        "rate-ms", "split-ramparts", "with-foreign", "with-creeps", "with-memory", "refresh", "offline", "json", "help",
+        "rate-ms", "split-ramparts", "with-foreign", "with-creeps", "with-memory",
+        "memory-mode", "memory-keys", "refresh", "offline", "json", "help",
       ]),
     );
     const center = positional[1];
     if (!center) {
       throw new Error(
-        "Usage: npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N] [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--refresh] [--offline] [--json]",
+        "Usage: npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N] [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--memory-mode strip|keys] [--memory-keys a,b,c] [--refresh] [--offline] [--json]",
       );
     }
+    const rawMemMode = strFlag(flags, "memory-mode");
+    if (rawMemMode !== undefined && rawMemMode !== "strip" && rawMemMode !== "keys") {
+      throw new Error(`Invalid --memory-mode '${rawMemMode}': expected 'strip' or 'keys'`);
+    }
+    const memoryKeys = (multiFlags["memory-keys"] ?? [])
+      .flatMap((v) => v.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
     const res = await importMapFromScreeps({
       center,
       size: numFlag(flags, "size"),
@@ -1312,6 +1322,8 @@ async function main(): Promise<void> {
       withForeign: Boolean(flags["with-foreign"]),
       withCreeps: Boolean(flags["with-creeps"]),
       withMemory: Boolean(flags["with-memory"]),
+      ...(rawMemMode ? { memoryMode: rawMemMode } : {}),
+      ...(memoryKeys.length > 0 ? { memoryKeys } : {}),
       refresh: Boolean(flags.refresh),
       offline: Boolean(flags.offline),
     });
@@ -1322,18 +1334,21 @@ async function main(): Promise<void> {
         shard: res.manifest.shard,
         center: res.manifest.center,
         size: res.manifest.size,
+        gameTime: res.manifest.gameTime ?? null,
         roomsImported: res.roomsImported,
         selfRooms: res.manifest.selfRooms,
         foreignOwners: res.manifest.foreignOwners,
         withForeign: res.manifest.withForeign,
         withCreeps: Boolean(flags["with-creeps"]),
+        memoryMode: res.manifest.memoryMode ?? null,
+        memoryKeys: res.manifest.memoryKeys ?? null,
         memoryPath: res.memoryPath ?? null,
         outDir: res.outDir,
         manifestPath: res.manifestPath,
         apiCacheDir: res.apiCacheDir,
         apiCalls: res.apiCalls,
       },
-      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}`,
+      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}${res.manifest.gameTime !== undefined ? `, gameTime=${res.manifest.gameTime}` : ""}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}`,
     );
     return;
   }

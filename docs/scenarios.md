@@ -694,10 +694,14 @@ Any seat can specify `"bot": "opponent:<name>"` (alias for `botPath`; `kind` def
 
 ## Bot Memory on Import (`import-map --with-memory`) and Seats (`seats[].memoryFile`)
 
-- **`import-map --with-memory`:** caches the raw `/api/user/memory` response only inside the ignored API cache (`apiCacheDir/memory.json`). The published `outDir/memory.json` is sanitized via `sanitizeImportedMapMemory`:
-  - **`Memory.rooms`:** keeps **only** rooms included in the imported map grid, re-keyed to their neutral names; values are rewritten recursively.
-  - **`Memory.creeps`:** when `--with-creeps` is also passed, keeps **only** entries whose rewritten name matches a creep exported into the imported base stamps; otherwise `Memory.creeps` is `{}`.
-  - **All other top-level keys** (e.g. planner/empire state): retained with mapped room names rewritten recursively (longest-first boundary-safe regex so `W1N1` never corrupts `W1N10`). Unimported rooms and non-imported creeps are excluded.
+- **`import-map --with-memory`:** caches the raw `/api/user/memory` response only inside the ignored API cache (`apiCacheDir/memory.json`). The published `outDir/memory.json` is sanitized via `sanitizeImportedMapMemory` and verified by `assertNoUnimportedRoomsInMemory` (fails `import-map` if any room name outside the neutral grid remains anywhere in keys or string values):
+  - **`--memory-mode strip` (default):**
+    - **`Memory.rooms`:** keeps **only** rooms included in the imported map grid, re-keyed to their neutral names; values are sanitized recursively.
+    - **`Memory.creeps`:** when `--with-creeps` is also passed, keeps **only** entries matching exported creeps across the imported grid (including prefix-named creeps such as `HW12N34_1`); otherwise `Memory.creeps` is `{}`.
+    - **All other top-level keys:** drops every object key, scalar string value, and array entry referencing a room outside the imported grid (checked before neutral rewriting), rewrites mapped rooms longest-first with boundary safety, and anonymizes own username to `self` and foreign player names (from API `users`, player-list keys such as `allies`/`enemies`/`hostiles`/`diplomacy`/`players`, and owner fields) to `player_1`, `player_2`, ...
+  - **`--memory-mode keys --memory-keys a,b,c`:** keeps only the allow-listed top-level keys (still running full room stripping, player anonymization, and the post-sanitization neutrality leak check).
+- **`gameTime` & `startTick`:** `import-map` fetches `/api/game/time` (cached in `apiCacheDir/time.json`) and records `gameTime` in `map.json`. A `map`-kind scenario starts `Game.time` at `gameTime` by default when memory is attached (`startTick` on the scenario overrides it). Event ticks, reinforcements, `maxTicks`, `recordFrom`/`recordTo`, `sample.every`, `saveState.tick`, and `globalResetAtTicks` stay relative to the start (as with `warmupTicks`).
+- **`--with-creeps` on `map`-kind rooms:** `import-map --with-creeps` exports own live creeps across all rooms in the imported grid with remaining `ticksToLive` (`ageTime - gameTime`), `store`, `boosts`, and matching sanitized `Memory.creeps` entries, saved in `map.json` (and `rooms/*-base.json` for owned rooms). Loading a `map`-kind scenario places those creeps owned by the seat claiming `"self"` (skipping stripped or explicitly base-stamped rooms).
 - **`seats[].memoryFile`:** alias for `initialMemoryFile`. Loads a JSON object from disk (relative to the scenario file first, then repo root), merges inline `initialMemory` on top (`{ ...fileMem, ...initialMemory }`), and suppresses automatic attachment of imported map `memory.json` on that seat.
 
 ## Per-Seat CPU Limit, Bucket, and Statistics (`seats[].cpu`)

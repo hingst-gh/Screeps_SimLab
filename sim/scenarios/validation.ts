@@ -68,6 +68,7 @@ const SCENARIO_TOP_KEYS = new Set([
   "roomName",
   "seed",
   "maxTicks",
+  "startTick",
   "goal",
   "executionMode",
   "engineMode",
@@ -187,6 +188,7 @@ const CREEP_KEYS = new Set([
   "boosts",
   "memory",
   "ticksToLive",
+  "store",
   "roleHint",
 ]);
 
@@ -741,6 +743,12 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
   if (raw.recordEvery !== undefined) {
     if (!Number.isInteger(raw.recordEvery) || raw.recordEvery < 1) {
       throw new Error(`Invalid '${p("recordEvery")}': '${String(raw.recordEvery)}' (expected integer >= 1)`);
+    }
+  }
+
+  if (raw.startTick !== undefined) {
+    if (!Number.isInteger(raw.startTick) || raw.startTick < 1) {
+      throw new Error(`Invalid '${p("startTick")}': '${String(raw.startTick)}' (expected integer >= 1)`);
     }
   }
 

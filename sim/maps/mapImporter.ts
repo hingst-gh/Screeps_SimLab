@@ -6,8 +6,17 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { classifyRoomType, formatRoomName, parseRoomName } from "../engine/coords.ts";
 import { closeEdgesToMissingNeighbors, type BlueprintStructure, type RoomBlueprint } from "./mapGenerator.ts";
-import type { BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
-import { assertIgnoredCachePath, decodeScreepsMemoryPayload, extractBaseStampCreeps, normalizeStore, STORE_BEARING_STRUCTURES } from "./roomImporter.ts";
+import type { BaseStampCreepInput, BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
+import {
+  assertIgnoredCachePath,
+  decodeScreepsMemoryPayload,
+  EMBEDDED_ROOM_NAME_RE,
+  extractBaseStampCreeps,
+  normalizeStore,
+  rewriteMappedRoomNames,
+  sanitizeNameForNeutralRoomSet,
+  STORE_BEARING_STRUCTURES,
+} from "./roomImporter.ts";
 
 export interface ImportMapOptions {
   center: string;
@@ -22,6 +31,8 @@ export interface ImportMapOptions {
   withForeign?: boolean;
   withCreeps?: boolean;
   withMemory?: boolean;
+  memoryMode?: "strip" | "keys";
+  memoryKeys?: string[];
   refresh?: boolean;
   offline?: boolean;
   fetchImpl?: typeof fetch;
@@ -34,6 +45,7 @@ export interface ImportedMapRoomEntry {
   sources: RoomBlueprint["sources"];
   minerals: RoomBlueprint["minerals"];
   structures: BlueprintStructure[];
+  creeps?: BaseStampCreepInput[];
   controller?: {
     x: number;
     y: number;
@@ -56,9 +68,12 @@ export interface ImportedMapManifest {
   center: string;
   size: number;
   withForeign: boolean;
+  gameTime?: number;
   selfRooms: string[];
   foreignOwners: string[];
   memoryFile?: string;
+  memoryMode?: "strip" | "keys";
+  memoryKeys?: string[];
   rooms: Record<string, ImportedMapRoomEntry>;
 }
 
@@ -87,6 +102,7 @@ export interface LoadedImportedMap {
   selectedRooms: string[];
   centerRoom: string;
   selfStamps: Record<string, { basePath: string; rampartsPath?: string }>;
+  mapCreeps: Array<{ roomName: string; ownerId: string; creep: BaseStampCreepInput }>;
   foreignOwners: string[];
   memoryPath?: string;
   mapDir: string;
@@ -117,71 +133,440 @@ const IMPORTABLE_MAP_STRUCTURES = new Set([
 
 const NEUTRAL_STRUCTURES = new Set(["keeperLair", "portal", "invaderCore"]);
 
-function sanitizeNameForNeutralMap(rawName: string, roomNameMap: Map<string, string>): string {
-  let out = rawName;
-  for (const [realRn, neutralRn] of roomNameMap.entries()) {
-    if (realRn && neutralRn && realRn !== neutralRn && out.includes(realRn)) {
-      out = out.split(realRn).join(neutralRn);
+const PLAYER_COLLECTION_KEYS = new Set([
+  "allies",
+  "ally",
+  "enemies",
+  "enemy",
+  "hostiles",
+  "hostile",
+  "hostileplayers",
+  "players",
+  "users",
+  "friends",
+  "whitelist",
+  "blacklist",
+  "diplomacy",
+  "standings",
+  "reputation",
+  "treaties",
+  "treaty",
+  "nap",
+  "naps",
+  "nonaggression",
+  "avoidplayers",
+  "ignoreplayers",
+  "trusted",
+  "traders",
+  "alliances",
+  "coalition",
+  "opponents",
+  "rivals",
+  "kos",
+  "killonsight",
+  "neutrals",
+  "friendlyplayers",
+]);
+
+const PLAYER_COLLECTION_STRUCTURAL_KEYS = new Set([
+  "allies",
+  "ally",
+  "enemies",
+  "enemy",
+  "hostiles",
+  "hostile",
+  "friends",
+  "neutrals",
+  "players",
+  "users",
+  "rooms",
+  "updated",
+  "lastupdated",
+  "tick",
+  "time",
+  "version",
+  "ttl",
+  "enabled",
+  "config",
+  "settings",
+  "history",
+  "log",
+  "logs",
+  "events",
+  "stats",
+  "scores",
+  "default",
+  "self",
+  "me",
+  "meta",
+  "whitelist",
+  "blacklist",
+  "diplomacy",
+  "standings",
+  "reputation",
+  "treaties",
+  "nap",
+  "naps",
+  "alliances",
+  "coalition",
+  "opponents",
+  "rivals",
+  "kos",
+  "notes",
+  "note",
+  "status",
+  "reason",
+  "level",
+  "score",
+  "trust",
+  "lastseen",
+  "expire",
+  "expires",
+  "until",
+]);
+
+const PLAYER_SCALAR_KEYS = new Set([
+  "owner",
+  "username",
+  "player",
+  "playername",
+  "ownername",
+  "reservedby",
+  "reserver",
+  "signedby",
+  "attacker",
+  "hostileowner",
+  "sender",
+  "recipient",
+]);
+
+const RESERVED_PLAYER_NAMES = new Set([
+  "Invader",
+  "Source Keeper",
+  "self",
+  "none",
+  "unowned",
+  "neutral",
+  "npc",
+  "unknown",
+]);
+
+const EXACT_ROOM_NAME_RE = /^[WE]\d{1,3}[NS]\d{1,3}$/;
+const ANON_PLAYER_RE = /^(?:player|foreign)_\d+$/;
+
+function normKey(k: string): string {
+  return k.toLowerCase().replace(/[_-]/g, "");
+}
+
+function isCandidatePlayerName(val: string, myUsername?: string): boolean {
+  const s = val.trim();
+  if (!s || s.length < 2) return false;
+  if (RESERVED_PLAYER_NAMES.has(s) || RESERVED_PLAYER_NAMES.has(s.toLowerCase())) return false;
+  if (myUsername && s === myUsername) return false;
+  if (EXACT_ROOM_NAME_RE.test(s)) return false;
+  if (ANON_PLAYER_RE.test(s)) return false;
+  if (/^\d+$/.test(s)) return false;
+  return true;
+}
+
+function hasRoomTokenOutsideSet(raw: string, allowedRooms: ReadonlySet<string>): boolean {
+  if (!raw) return false;
+  EMBEDDED_ROOM_NAME_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = EMBEDDED_ROOM_NAME_RE.exec(raw)) !== null) {
+    if (!allowedRooms.has(m[1])) return true;
+  }
+  return false;
+}
+
+function objectHasDirectUnimportedRoom(
+  obj: Record<string, any>,
+  realRoomsSet: ReadonlySet<string>,
+): boolean {
+  for (const v of Object.values(obj)) {
+    if (typeof v === "string" && hasRoomTokenOutsideSet(v, realRoomsSet)) {
+      return true;
     }
   }
-  return out;
+  if (
+    obj.pos &&
+    typeof obj.pos === "object" &&
+    !Array.isArray(obj.pos) &&
+    typeof obj.pos.roomName === "string" &&
+    hasRoomTokenOutsideSet(obj.pos.roomName, realRoomsSet)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Scans an arbitrary JSON-compatible value for room names outside `allowedNeutralRooms`
+ * (and optionally any real room name inside `forbiddenRealRooms`).
+ */
+export function findUnimportedRoomsInObject(
+  data: unknown,
+  allowedNeutralRooms: ReadonlySet<string>,
+  forbiddenRealRooms?: ReadonlySet<string>,
+): Array<{ path: string; room: string }> {
+  const leaks: Array<{ path: string; room: string }> = [];
+  let forbiddenRe: RegExp | null = null;
+  if (forbiddenRealRooms && forbiddenRealRooms.size > 0) {
+    const sorted = Array.from(forbiddenRealRooms).filter(Boolean).sort((a, b) => b.length - a.length);
+    if (sorted.length > 0) {
+      const escaped = sorted.map((r) => r.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+      forbiddenRe = new RegExp(`(?<![0-9])(${escaped})(?![0-9])`, "g");
+    }
+  }
+
+  const checkString = (s: string, path: string): void => {
+    if (!s || leaks.length >= 200) return;
+    EMBEDDED_ROOM_NAME_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = EMBEDDED_ROOM_NAME_RE.exec(s)) !== null) {
+      const token = m[1];
+      if (!allowedNeutralRooms.has(token)) {
+        leaks.push({ path, room: token });
+        if (leaks.length >= 200) return;
+      }
+    }
+    if (forbiddenRe) {
+      forbiddenRe.lastIndex = 0;
+      let fm: RegExpExecArray | null;
+      while ((fm = forbiddenRe.exec(s)) !== null) {
+        const token = fm[1];
+        if (!allowedNeutralRooms.has(token)) {
+          leaks.push({ path, room: token });
+          if (leaks.length >= 200) return;
+        }
+      }
+    }
+  };
+
+  const walk = (val: unknown, path: string): void => {
+    if (leaks.length >= 200) return;
+    if (typeof val === "string") {
+      checkString(val, path);
+    } else if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) {
+        walk(val[i], `${path}[${i}]`);
+      }
+    } else if (val && typeof val === "object") {
+      for (const [k, v] of Object.entries(val as Record<string, any>)) {
+        checkString(k, `${path}{key:${k}}`);
+        walk(v, path ? `${path}.${k}` : k);
+      }
+    }
+  };
+
+  walk(data, "Memory");
+  return leaks;
+}
+
+/**
+ * Throws if any room name outside `allowedNeutralRooms` (or inside `forbiddenRealRooms`)
+ * remains anywhere in `sanitized`.
+ */
+export function assertNoUnimportedRoomsInMemory(
+  sanitized: Record<string, any>,
+  allowedNeutralRooms: ReadonlySet<string>,
+  forbiddenRealRooms?: ReadonlySet<string>,
+  label = "memory.json",
+): void {
+  const leaks = findUnimportedRoomsInObject(sanitized, allowedNeutralRooms, forbiddenRealRooms);
+  if (leaks.length === 0) return;
+  const sample = leaks
+    .slice(0, 10)
+    .map((l) => `${l.room} at ${l.path}`)
+    .join(", ");
+  throw new Error(
+    `Refusing to publish ${label}: found ${leaks.length} unimported room reference(s) outside the neutral grid (${sample})`,
+  );
 }
 
 export function sanitizeImportedMapMemory(
   rawMemory: Record<string, any>,
   realToNeutralMap: Map<string, string>,
-  opts?: { withCreeps?: boolean; importedCreepNames?: ReadonlySet<string> },
+  opts?: {
+    withCreeps?: boolean;
+    importedCreepNames?: ReadonlySet<string>;
+    rawToNeutralCreepName?: ReadonlyMap<string, string>;
+    memoryMode?: "strip" | "keys";
+    memoryKeys?: ReadonlyArray<string>;
+    myUsername?: string;
+    knownForeignUsernames?: ReadonlyArray<string>;
+  },
 ): Record<string, any> {
-  const keysSorted = Array.from(realToNeutralMap.keys())
-    .filter((k) => Boolean(k) && realToNeutralMap.get(k) !== undefined)
+  const mode = opts?.memoryMode ?? (opts?.memoryKeys && opts.memoryKeys.length > 0 ? "keys" : "strip");
+  if (mode !== "strip" && mode !== "keys") {
+    throw new Error(`Invalid memoryMode '${String(mode)}': expected 'strip' or 'keys'`);
+  }
+  const hasAllowList = Array.isArray(opts?.memoryKeys) && opts.memoryKeys.length > 0;
+  if (mode === "keys" && !hasAllowList) {
+    throw new Error("memoryMode 'keys' requires a non-empty allow-list of top-level keys (--memory-keys a,b,c)");
+  }
+  const allowKeySet = hasAllowList ? new Set(opts!.memoryKeys!.map((k) => k.trim()).filter(Boolean)) : null;
+
+  const realRoomsSet = new Set<string>(realToNeutralMap.keys());
+  const topEntries = Object.entries(rawMemory ?? {}).filter(([k]) => !allowKeySet || allowKeySet.has(k));
+
+  // Pass 1: Collect player usernames (own -> "self", foreign -> "player_1", "player_2", ...).
+  const playerNameMap = new Map<string, string>();
+  const myUsername = opts?.myUsername?.trim() || "";
+  if (myUsername) {
+    playerNameMap.set(myUsername, "self");
+  }
+  let nextPlayerIdx = 1;
+  const assignPlayer = (name: string): void => {
+    const clean = name.trim();
+    if (!isCandidatePlayerName(clean, myUsername) || playerNameMap.has(clean)) return;
+    playerNameMap.set(clean, `player_${nextPlayerIdx++}`);
+  };
+  if (opts?.knownForeignUsernames) {
+    const sortedKnown = Array.from(new Set(opts.knownForeignUsernames.map((u) => u.trim()).filter(Boolean))).sort();
+    for (const u of sortedKnown) assignPlayer(u);
+  }
+
+  const discoveredPlayers = new Set<string>();
+  const recordDiscoveredPlayer = (raw: string): void => {
+    const clean = raw.trim();
+    if (!isCandidatePlayerName(clean, myUsername) || playerNameMap.has(clean)) return;
+    discoveredPlayers.add(clean);
+  };
+  const collectPlayersWalk = (val: any, inPlayerCollection: boolean): void => {
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === "string") {
+          if (inPlayerCollection) recordDiscoveredPlayer(item);
+        } else if (item && typeof item === "object") {
+          collectPlayersWalk(item, inPlayerCollection);
+        }
+      }
+      return;
+    }
+    if (!val || typeof val !== "object") return;
+    for (const [k, v] of Object.entries(val)) {
+      const nk = normKey(k);
+      const isColKey = PLAYER_COLLECTION_KEYS.has(nk);
+      const isScalarKey = PLAYER_SCALAR_KEYS.has(nk);
+      if (isScalarKey && typeof v === "string") {
+        recordDiscoveredPlayer(v);
+      }
+      if (inPlayerCollection && !isColKey && !PLAYER_COLLECTION_STRUCTURAL_KEYS.has(nk) && !EXACT_ROOM_NAME_RE.test(k)) {
+        recordDiscoveredPlayer(k);
+      }
+      if (v && typeof v === "object") {
+        collectPlayersWalk(v, isColKey || (inPlayerCollection && PLAYER_COLLECTION_STRUCTURAL_KEYS.has(nk)));
+      } else if (isColKey && typeof v === "string") {
+        recordDiscoveredPlayer(v);
+      }
+    }
+  };
+  for (const [k, v] of topEntries) {
+    const nk = normKey(k);
+    if (k === "rooms" || k === "creeps") {
+      if (v && typeof v === "object") collectPlayersWalk(v, false);
+    } else if (PLAYER_COLLECTION_KEYS.has(nk)) {
+      collectPlayersWalk(v, true);
+    } else if (PLAYER_SCALAR_KEYS.has(nk) && typeof v === "string") {
+      recordDiscoveredPlayer(v);
+    } else if (v && typeof v === "object") {
+      collectPlayersWalk(v, false);
+    }
+  }
+  for (const name of Array.from(discoveredPlayers).sort()) {
+    assignPlayer(name);
+  }
+
+  const playerNamesForBoundaryReplace = Array.from(playerNameMap.keys())
+    .filter((n) => n.length >= 3)
     .sort((a, b) => b.length - a.length);
-  const roomRe =
-    keysSorted.length > 0
-      ? new RegExp(`(?<![A-Z0-9])(${keysSorted.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![0-9])`, "g")
+  const playerRe =
+    playerNamesForBoundaryReplace.length > 0
+      ? new RegExp(
+          `(?<![A-Za-z0-9_])(${playerNamesForBoundaryReplace.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![A-Za-z0-9_])`,
+          "g",
+        )
       : null;
 
-  const rewriteStr = (s: string): string => {
-    if (!roomRe) return s;
-    return s.replace(roomRe, (match) => realToNeutralMap.get(match) ?? match);
+  const rewriteCleanStr = (raw: string): string => {
+    const exactPlayer = playerNameMap.get(raw);
+    if (exactPlayer) return exactPlayer;
+    let out = rewriteMappedRoomNames(raw, realToNeutralMap);
+    if (playerRe) {
+      out = out.replace(playerRe, (match) => playerNameMap.get(match) ?? match);
+    }
+    return out;
   };
 
-  const rewriteDeep = (val: any): any => {
-    if (typeof val === "string") return rewriteStr(val);
-    if (Array.isArray(val)) return val.map((item) => rewriteDeep(item));
-    if (val && typeof val === "object") {
-      const out: Record<string, any> = {};
-      for (const [k, v] of Object.entries(val)) {
-        out[rewriteStr(k)] = rewriteDeep(v);
+  // Pass 2: Drop unimported room keys/values/array items, rewrite mapped rooms & player names.
+  const sanitizeValue = (val: any): any => {
+    if (typeof val === "string") {
+      return rewriteCleanStr(val);
+    }
+    if (Array.isArray(val)) {
+      const next: any[] = [];
+      for (const item of val) {
+        if (typeof item === "string" && hasRoomTokenOutsideSet(item, realRoomsSet)) {
+          continue;
+        }
+        if (item && typeof item === "object" && !Array.isArray(item) && objectHasDirectUnimportedRoom(item, realRoomsSet)) {
+          continue;
+        }
+        next.push(sanitizeValue(item));
       }
-      return out;
+      return next;
+    }
+    if (val && typeof val === "object") {
+      const next: Record<string, any> = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (hasRoomTokenOutsideSet(k, realRoomsSet)) continue;
+        if (typeof v === "string" && hasRoomTokenOutsideSet(v, realRoomsSet)) continue;
+        const cleanKey = playerNameMap.get(k) ?? rewriteCleanStr(k);
+        next[cleanKey] = sanitizeValue(v);
+      }
+      return next;
     }
     return val;
   };
 
   const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(rawMemory ?? {})) {
+  for (const [k, v] of topEntries) {
     if (k === "rooms") {
       const roomsOut: Record<string, any> = {};
       if (v && typeof v === "object" && !Array.isArray(v)) {
         for (const [rk, rv] of Object.entries(v)) {
           const neutral = realToNeutralMap.get(rk);
           if (!neutral) continue;
-          roomsOut[neutral] = rewriteDeep(rv);
+          roomsOut[neutral] = sanitizeValue(rv);
         }
       }
       out.rooms = roomsOut;
     } else if (k === "creeps") {
       const creepsOut: Record<string, any> = {};
-      if (opts?.withCreeps && opts.importedCreepNames && opts.importedCreepNames.size > 0 && v && typeof v === "object" && !Array.isArray(v)) {
-        for (const [ck, cv] of Object.entries(v)) {
-          const rewrittenName = rewriteStr(ck);
-          if (!opts.importedCreepNames.has(rewrittenName)) continue;
-          creepsOut[rewrittenName] = rewriteDeep(cv);
+      if (opts?.withCreeps && v && typeof v === "object" && !Array.isArray(v)) {
+        const hasAnyMap = Boolean(
+          (opts.rawToNeutralCreepName && opts.rawToNeutralCreepName.size > 0) ||
+            (opts.importedCreepNames && opts.importedCreepNames.size > 0),
+        );
+        if (hasAnyMap) {
+          for (const [ck, cv] of Object.entries(v)) {
+            let finalName = opts.rawToNeutralCreepName?.get(ck);
+            if (!finalName && opts.importedCreepNames) {
+              const rw = rewriteMappedRoomNames(ck, realToNeutralMap, { allowLetterPrefix: true });
+              if (opts.importedCreepNames.has(rw)) finalName = rw;
+            }
+            if (!finalName) continue;
+            creepsOut[finalName] = sanitizeValue(cv);
+          }
         }
       }
       out.creeps = creepsOut;
     } else {
-      out[rewriteStr(k)] = rewriteDeep(v);
+      if (hasRoomTokenOutsideSet(k, realRoomsSet)) continue;
+      if (typeof v === "string" && hasRoomTokenOutsideSet(v, realRoomsSet)) continue;
+      const cleanKey = playerNameMap.get(k) ?? rewriteCleanStr(k);
+      out[cleanKey] = sanitizeValue(v);
     }
   }
   return out;
@@ -271,6 +656,16 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   const offline = Boolean(opts.offline);
   const fetchFn = opts.fetchImpl ?? fetch;
 
+  const memoryKeys = opts.memoryKeys?.map((k) => k.trim()).filter(Boolean);
+  const memoryMode: "strip" | "keys" | undefined =
+    opts.memoryMode ?? (memoryKeys && memoryKeys.length > 0 ? "keys" : opts.withMemory ? "strip" : undefined);
+  if (memoryMode !== undefined && memoryMode !== "strip" && memoryMode !== "keys") {
+    throw new Error(`Invalid memory mode '${String(memoryMode)}': expected 'strip' or 'keys'`);
+  }
+  if (memoryMode === "keys" && (!memoryKeys || memoryKeys.length === 0)) {
+    throw new Error("Memory mode 'keys' requires a non-empty allow-list (--memory-keys a,b,c)");
+  }
+
   const half = (size - 1) / 2;
   const grid: Array<{ realName: string; wx: number; wy: number }> = [];
   const realNames = new Set<string>();
@@ -319,10 +714,12 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   // Fetch or load /api/auth/me cache to distinguish self rooms from foreign rooms.
   const meCachePath = join(apiCacheDir, "me.json");
   let myUserId: string | undefined;
+  let myUsername: string | undefined;
   if (existsSync(meCachePath) && (!refresh || offline || !token)) {
     try {
       const me = JSON.parse(readFileSync(meCachePath, "utf8"));
       if (typeof me?._id === "string" && me._id) myUserId = me._id;
+      if (typeof me?.username === "string" && me.username.trim()) myUsername = me.username.trim();
     } catch {
       // ignore invalid cache file
     }
@@ -331,17 +728,53 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       const me = await throttledFetchJson(`${serverUrl}/api/auth/me`);
       if (typeof me?._id === "string" && me._id) {
         myUserId = me._id;
+        if (typeof me.username === "string" && me.username.trim()) myUsername = me.username.trim();
         writeJson(meCachePath, { _id: me._id, username: me.username ?? "" });
       }
     } catch {
       if (existsSync(meCachePath)) {
         const me = JSON.parse(readFileSync(meCachePath, "utf8"));
         if (typeof me?._id === "string" && me._id) myUserId = me._id;
+        if (typeof me?.username === "string" && me.username.trim()) myUsername = me.username.trim();
+      }
+    }
+  }
+
+  // Fetch or load /api/game/time cache so creeps get exact TTL and maps record gameTime.
+  const timeCachePath = join(apiCacheDir, "time.json");
+  let gameTime: number | undefined;
+  if (existsSync(timeCachePath) && (!refresh || offline)) {
+    try {
+      const cachedTime = JSON.parse(readFileSync(timeCachePath, "utf8"));
+      if (typeof cachedTime?.time === "number" && Number.isInteger(cachedTime.time) && cachedTime.time >= 1) {
+        gameTime = cachedTime.time;
+      }
+    } catch {
+      // ignore invalid cache file
+    }
+  } else if (!offline) {
+    try {
+      const timeData = await throttledFetchJson(`${serverUrl}/api/game/time?shard=${encodeURIComponent(shard)}`);
+      if (typeof timeData?.time === "number" && Number.isInteger(timeData.time) && timeData.time >= 1) {
+        gameTime = timeData.time;
+        writeJson(timeCachePath, { fetchedAt: new Date().toISOString(), shard, time: gameTime });
+      }
+    } catch {
+      if (existsSync(timeCachePath)) {
+        try {
+          const cachedTime = JSON.parse(readFileSync(timeCachePath, "utf8"));
+          if (typeof cachedTime?.time === "number" && Number.isInteger(cachedTime.time) && cachedTime.time >= 1) {
+            gameTime = cachedTime.time;
+          }
+        } catch {
+          // ignore
+        }
       }
     }
   }
 
   const foreignOwnerMap = new Map<string, string>();
+  const knownForeignUsernames = new Set<string>();
   const mapOwner = (rawUser: unknown): { id?: string; kind: "unowned" | "self" | "foreign" } => {
     if (typeof rawUser !== "string" || !rawUser) return { kind: "unowned" };
     if (rawUser === "Invader" || rawUser === "Source Keeper") return { id: rawUser, kind: "unowned" };
@@ -355,8 +788,11 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   };
 
   const realToNeutralMap = new Map<string, string>();
+  const neutralGridRooms = new Set<string>();
   for (const cell of grid) {
-    realToNeutralMap.set(cell.realName, formatRoomName(cell.wx + shift.dx, cell.wy + shift.dy));
+    const neutral = formatRoomName(cell.wx + shift.dx, cell.wy + shift.dy);
+    realToNeutralMap.set(cell.realName, neutral);
+    neutralGridRooms.add(neutral);
   }
 
   let importedMemory: Record<string, any> | undefined;
@@ -387,6 +823,13 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   }
 
   const importedCreepNames = new Set<string>();
+  const rawToNeutralCreepName = new Map<string, string>();
+  const usedCreepNames = new Set<string>();
+  const selfStampsPending: Array<{
+    neutralName: string;
+    baseFile: string;
+    stamp: BaseStampFile;
+  }> = [];
   const roomsManifest: Record<string, ImportedMapRoomEntry> = {};
   const selfRooms: string[] = [];
 
@@ -417,10 +860,14 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
 
     // 2. Objects are cached with fetchedAt ISO timestamp and refreshed only on --refresh.
     let objects: any[] = [];
+    let usersMap: Record<string, any> | undefined;
     let objectsFetchedAt: string | undefined;
     if (existsSync(oPath) && (!refresh || offline)) {
       const cachedO = JSON.parse(readFileSync(oPath, "utf8"));
       objects = Array.isArray(cachedO.objects) ? cachedO.objects : [];
+      if (cachedO.users && typeof cachedO.users === "object" && !Array.isArray(cachedO.users)) {
+        usersMap = cachedO.users;
+      }
       objectsFetchedAt = typeof cachedO.fetchedAt === "string" ? cachedO.fetchedAt : undefined;
     } else if (offline) {
       throw new Error(`Offline mode: missing cached objects for room ${cell.realName}`);
@@ -428,8 +875,27 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       const oUrl = `${serverUrl}/api/game/room-objects?room=${encodeURIComponent(cell.realName)}&shard=${encodeURIComponent(shard)}`;
       const oData = await throttledFetchJson(oUrl);
       objects = Array.isArray(oData?.objects) ? oData.objects : [];
+      if (oData?.users && typeof oData.users === "object" && !Array.isArray(oData.users)) {
+        usersMap = oData.users;
+      }
       objectsFetchedAt = new Date().toISOString();
-      writeJson(oPath, { fetchedAt: objectsFetchedAt, roomName: cell.realName, shard, objects });
+      writeJson(oPath, {
+        fetchedAt: objectsFetchedAt,
+        roomName: cell.realName,
+        shard,
+        objects,
+        ...(usersMap ? { users: usersMap } : {}),
+      });
+    }
+
+    if (usersMap) {
+      for (const [uid, u] of Object.entries(usersMap)) {
+        if (myUserId && uid === myUserId) continue;
+        const uname = typeof u?.username === "string" ? u.username.trim() : "";
+        if (uname && uname !== "Invader" && uname !== "Source Keeper" && uname !== myUsername) {
+          knownForeignUsernames.add(uname);
+        }
+      }
     }
 
     const sources: RoomBlueprint["sources"] = [];
@@ -466,7 +932,9 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
           typeof rawCtrl.reservation.ticksToEnd === "number"
             ? Math.max(0, Math.floor(rawCtrl.reservation.ticksToEnd))
             : typeof rawCtrl.reservation.endTime === "number"
-              ? 3000
+              ? gameTime !== undefined
+                ? Math.max(0, Math.floor(rawCtrl.reservation.endTime - gameTime))
+                : 3000
               : 0;
         if (resOwner.id) reservation = { ownerId: resOwner.id, ticksToEnd: endT };
       }
@@ -513,7 +981,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
           : undefined;
       const sanitizedName =
         typeof o.name === "string" && o.name
-          ? sanitizeNameForNeutralMap(o.name, realToNeutralMap)
+          ? sanitizeNameForNeutralRoomSet(o.name, realToNeutralMap, neutralGridRooms, true)
           : undefined;
 
       const bpStruct: BlueprintStructure = {
@@ -567,30 +1035,37 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       }
     }
 
+    // Export own live creeps across ALL grid rooms (home + adjacent remote/neighbor rooms).
+    const creepOwnerId = myUserId ?? (roomOwnership === "self" ? rawCtrl?.user : undefined);
+    const extractedCreeps =
+      opts.withCreeps && creepOwnerId
+        ? extractBaseStampCreeps(objects, {
+            ownerUserId: creepOwnerId,
+            gameTime,
+            roomNameMap: realToNeutralMap,
+            neutralRooms: neutralGridRooms,
+            sanitizeUnimportedRooms: true,
+            rawToFinalName: rawToNeutralCreepName,
+            usedNames: usedCreepNames,
+          })
+        : [];
+    for (const cr of extractedCreeps) importedCreepNames.add(cr.name);
+
     let baseFile: string | undefined;
     let rampartsFile: string | undefined;
     if (roomOwnership === "self") {
       selfRooms.push(neutralName);
       baseFile = join("rooms", `${neutralName}-base.json`);
-      const extractedCreeps = opts.withCreeps
-        ? extractBaseStampCreeps(objects, {
-            ownerUserId: myUserId,
-            roomNameMap: realToNeutralMap,
-          })
-        : undefined;
-      if (extractedCreeps) {
-        for (const cr of extractedCreeps) importedCreepNames.add(cr.name);
-      }
       const stamp: BaseStampFile = {
         room: neutralName,
         rcl,
         structures: baseStructures,
-        ...(extractedCreeps ? { creeps: extractedCreeps } : {}),
+        ...(opts.withCreeps ? { creeps: extractedCreeps } : {}),
         ...(safeModes !== undefined ? { safeModes } : {}),
         ...(controllerProgress !== undefined ? { controllerProgress } : {}),
         meta: { shard, mapId: neutralId },
       };
-      writeJson(join(outDir, baseFile), stamp);
+      selfStampsPending.push({ neutralName, baseFile, stamp });
       if (splitRamparts) {
         rampartsFile = join("rooms", `${neutralName}-ramparts.json`);
         const overlay: RampartOverlayFile = {
@@ -611,6 +1086,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       sources,
       minerals,
       structures,
+      ...(opts.withCreeps && extractedCreeps.length > 0 ? { creeps: extractedCreeps } : {}),
       ...(ctrlInfo ? { controller: ctrlInfo } : {}),
       ...(baseFile ? { baseFile } : {}),
       ...(rampartsFile ? { rampartsFile } : {}),
@@ -620,13 +1096,56 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     };
   }
 
+  let sanitizedMemory: Record<string, any> | undefined;
   if (importedMemory && memoryPath) {
-    const sanitized = sanitizeImportedMapMemory(importedMemory, realToNeutralMap, {
+    sanitizedMemory = sanitizeImportedMapMemory(importedMemory, realToNeutralMap, {
       withCreeps: Boolean(opts.withCreeps),
       importedCreepNames,
+      rawToNeutralCreepName,
+      memoryMode,
+      memoryKeys,
+      myUsername,
+      knownForeignUsernames: Array.from(knownForeignUsernames),
     });
+    assertNoUnimportedRoomsInMemory(sanitizedMemory, neutralGridRooms, realNames, "memory.json");
+
+    // Back-fill sanitized creep memory entries onto exported creep records.
+    const memCreeps = sanitizedMemory.creeps;
+    if (opts.withCreeps && memCreeps && typeof memCreeps === "object" && !Array.isArray(memCreeps)) {
+      for (const entry of Object.values(roomsManifest)) {
+        if (!entry.creeps) continue;
+        for (const cr of entry.creeps) {
+          if (memCreeps[cr.name] && typeof memCreeps[cr.name] === "object" && !Array.isArray(memCreeps[cr.name])) {
+            cr.memory = JSON.parse(JSON.stringify(memCreeps[cr.name]));
+          }
+        }
+      }
+      for (const pending of selfStampsPending) {
+        if (!pending.stamp.creeps) continue;
+        for (const cr of pending.stamp.creeps) {
+          if (memCreeps[cr.name] && typeof memCreeps[cr.name] === "object" && !Array.isArray(memCreeps[cr.name])) {
+            cr.memory = JSON.parse(JSON.stringify(memCreeps[cr.name]));
+          }
+        }
+      }
+    }
+  }
+
+  // Verify exported creep names/memories contain zero unimported room names before publishing.
+  if (opts.withCreeps) {
+    const exportedCreepsCheck: Record<string, any> = {};
+    for (const [rn, entry] of Object.entries(roomsManifest)) {
+      if (entry.creeps && entry.creeps.length > 0) exportedCreepsCheck[rn] = entry.creeps;
+    }
+    assertNoUnimportedRoomsInMemory(exportedCreepsCheck, neutralGridRooms, realNames, "map.json (creeps)");
+  }
+
+  for (const pending of selfStampsPending) {
+    writeJson(join(outDir, pending.baseFile), pending.stamp);
+  }
+  if (sanitizedMemory && memoryPath) {
     assertIgnoredCachePath(memoryPath, "imported memory");
-    writeJson(memoryPath, sanitized);
+    writeJson(memoryPath, sanitizedMemory);
   }
 
   const manifest: ImportedMapManifest = {
@@ -636,9 +1155,12 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     center: neutralCenter,
     size,
     withForeign,
+    ...(gameTime !== undefined ? { gameTime } : {}),
     selfRooms: selfRooms.sort(),
     foreignOwners: Array.from(foreignOwnerMap.values()).sort(),
     ...(memoryPath ? { memoryFile: "memory.json" } : {}),
+    ...(memoryPath && memoryMode ? { memoryMode } : {}),
+    ...(memoryPath && memoryKeys && memoryKeys.length > 0 ? { memoryKeys } : {}),
     rooms: roomsManifest,
   };
   const manifestPath = join(outDir, "map.json");
@@ -706,6 +1228,7 @@ export function loadImportedMap(
 
   const rawBlueprints: RoomBlueprint[] = [];
   const selfStamps: Record<string, { basePath: string; rampartsPath?: string }> = {};
+  const mapCreeps: Array<{ roomName: string; ownerId: string; creep: BaseStampCreepInput }> = [];
   const foreignOwnersSet = new Set<string>();
   const includeForeign = opts.includeForeignStructures !== false;
 
@@ -720,6 +1243,27 @@ export function loadImportedMap(
     const shouldStrip =
       opts.stripStructures === true ||
       (Array.isArray(opts.stripStructures) && opts.stripStructures.includes(rn));
+    if (!shouldStrip) {
+      if (Array.isArray(entry.creeps) && entry.creeps.length > 0) {
+        for (const cr of entry.creeps) {
+          mapCreeps.push({ roomName: rn, ownerId: "self", creep: JSON.parse(JSON.stringify(cr)) });
+        }
+      } else if (entry.baseFile) {
+        const absBase = join(mapDir, entry.baseFile);
+        if (existsSync(absBase)) {
+          try {
+            const parsedBase = JSON.parse(readFileSync(absBase, "utf8")) as BaseStampFile;
+            if (Array.isArray(parsedBase.creeps) && parsedBase.creeps.length > 0) {
+              for (const cr of parsedBase.creeps) {
+                mapCreeps.push({ roomName: rn, ownerId: "self", creep: JSON.parse(JSON.stringify(cr)) });
+              }
+            }
+          } catch {
+            // ignore unreadable legacy base stamp
+          }
+        }
+      }
+    }
     const structures = entry.structures.filter((s) => {
       if (shouldStrip && s.structureType !== "controller" && !NEUTRAL_STRUCTURES.has(s.structureType)) {
         return false;
@@ -754,6 +1298,7 @@ export function loadImportedMap(
     selectedRooms,
     centerRoom,
     selfStamps,
+    mapCreeps,
     foreignOwners: Array.from(foreignOwnersSet).sort(),
     ...(memoryPath ? { memoryPath } : {}),
     mapDir,
