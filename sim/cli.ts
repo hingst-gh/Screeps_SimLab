@@ -874,9 +874,22 @@ async function main(): Promise<void> {
           const outLines: string[] = [];
           for (const r of results) {
             const runTag = r.runId ?? r.variantLabel;
+            const eventLogCounts = new Map<string, number>();
+            for (const ev of r.consoleResults ?? []) {
+              for (const log of ev.logs ?? []) {
+                const k = `${ev.seat}|${log.tick}|${log.level}|${log.text}`;
+                eventLogCounts.set(k, (eventLogCounts.get(k) ?? 0) + 1);
+              }
+            }
             const bySeat = r.botConsoleLogsBySeat ?? {};
             for (const [seatId, entry] of Object.entries(bySeat)) {
               for (const line of entry.lines) {
+                const k = `${seatId}|${line.tick}|${line.level}|${line.text}`;
+                const rem = eventLogCounts.get(k) ?? 0;
+                if (rem > 0) {
+                  eventLogCounts.set(k, rem - 1);
+                  continue;
+                }
                 outLines.push(`[${runTag}][${seatId}@t${line.tick}][${line.level}] ${line.text}`);
               }
               if (entry.dropped > 0) {
@@ -891,7 +904,10 @@ async function main(): Promise<void> {
               if (ev.error) {
                 outLines.push(`[${runTag}][${ev.seat}@t${ev.tick}][event:error] ${ev.error}`);
               } else if (ev.value !== undefined) {
-                outLines.push(`[${runTag}][${ev.seat}@t${ev.tick}][event:result] ${typeof ev.value === "string" ? ev.value : JSON.stringify(ev.value)}`);
+                const valText = typeof ev.value === "string" ? ev.value : JSON.stringify(ev.value);
+                if (!evLogs.some((l) => l.tick === ev.tick && l.text === valText)) {
+                  outLines.push(`[${runTag}][${ev.seat}@t${ev.tick}][event:result] ${valText}`);
+                }
               }
             }
           }

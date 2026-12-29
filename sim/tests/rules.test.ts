@@ -346,6 +346,87 @@ describe("rules matrix — 3.1 Combat", () => {
     resolveTick(world); // tick 3: nuke deleted
     assert.equal(Object.values(world.nukes).length, 0);
   });
+
+  it("regression (Review 10 Fault 1): same-tick built rampart shields underneath and takes no damage from tower_attack, attack, ranged_attack, or dismantle", async () => {
+    const cases: Array<{ name: string; kind: "tower_attack" | "attack" | "ranged_attack" | "dismantle" }> = [
+      { name: "tower_attack", kind: "tower_attack" },
+      { name: "attack", kind: "attack" },
+      { name: "ranged_attack", kind: "ranged_attack" },
+      { name: "dismantle", kind: "dismantle" },
+    ];
+    for (const tc of cases) {
+      const initWorld = (w: ReturnType<typeof createWorldState>) => {
+        w.factions["blue"] = createFactionState("blue", "blue", { cpuLimit: 20 });
+        w.factions["red"] = createFactionState("red", "red", { cpuLimit: 20 });
+        ensureRoom(w, "W1N1");
+        w.structures["ctrl"] = {
+          id: "ctrl", structureType: "controller", ownerId: "blue", level: 3,
+          pos: { x: 2, y: 2, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+          effects: [], notifyWhenAttacked: true, progress: 0, ticksToDowngrade: 20000,
+        };
+        w.structures["tw"] = {
+          id: "tw", structureType: "tower", ownerId: "blue",
+          pos: { x: 18, y: 23, roomName: "W1N1" }, hits: 3000, hitsMax: 3000,
+          store: { energy: 480 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
+        };
+        w.constructionSites["cs_ramp"] = {
+          id: "cs_ramp", ownerId: "blue", pos: { x: 21, y: 23, roomName: "W1N1" },
+          structureType: "rampart", progress: 0, progressTotal: 1,
+        };
+        const builder = spawnCreepRecord(w, {
+          name: "builder", ownerId: "blue", pos: { x: 20, y: 23, roomName: "W1N1" }, body: ["work", "carry", "move"],
+        });
+        builder.store.energy = 50;
+        const attacker = spawnCreepRecord(w, {
+          name: "attacker", ownerId: "blue", pos: { x: 21, y: 22, roomName: "W1N1" },
+          body: ["attack", "ranged_attack", "work", "move"],
+        });
+        const victim = spawnCreepRecord(w, {
+          name: "victim", ownerId: "red", pos: { x: 21, y: 23, roomName: "W1N1" }, body: ["tough", "move"],
+        });
+        if (tc.kind === "dismantle") {
+          // Put a red extension under the tile so dismantle targets a structure shielded by the newly built rampart.
+          w.structures["ext_under"] = {
+            id: "ext_under", structureType: "extension", ownerId: "red",
+            pos: { x: 21, y: 23, roomName: "W1N1" }, hits: 1000, hitsMax: 1000,
+            store: {}, storeCapacity: 50, effects: [], notifyWhenAttacked: true,
+          };
+        }
+        return { builderId: builder.id, attackerId: attacker.id, victimId: victim.id };
+      };
+
+      const fast = createWorldState(42, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      const refW = createWorldState(42, { enableInvaders: false, enableKeepers: false, enableDecay: false });
+      const ids = initWorld(fast);
+      const refIds = initWorld(refW);
+      assert.deepEqual(ids, refIds, "deterministic creep ids");
+
+      const intents = [
+        { factionId: "blue", kind: "build", actorId: ids.builderId, args: { targetId: "cs_ramp" }, seq: 0 },
+        tc.kind === "tower_attack"
+          ? { factionId: "blue", kind: "tower_attack", actorId: "tw", args: { targetId: ids.victimId }, seq: 1 }
+          : tc.kind === "dismantle"
+            ? { factionId: "blue", kind: "dismantle", actorId: ids.attackerId, args: { targetId: "ext_under" }, seq: 1 }
+            : { factionId: "blue", kind: tc.kind, actorId: ids.attackerId, args: { targetId: ids.victimId }, seq: 1 },
+      ];
+      fast.intents.push(...intents);
+      const ref = await runRefereeTickForRoom(refW, "W1N1", intents);
+      resolveTick(fast);
+
+      assert.deepEqual(diffRoomStates(fast, ref, "W1N1", refW.time, undefined, intents), [], `${tc.name}: fast vs ref diff`);
+      const ramp = Object.values(fast.structures).find((s) => s.structureType === "rampart" && s.pos.x === 21 && s.pos.y === 23);
+      assert.ok(ramp, `${tc.name}: newly built rampart must survive`);
+      assert.equal(ramp.hits, 1, `${tc.name}: newly built rampart must remain at 1 hit`);
+      assert.equal(Object.keys(fast.ruins).length, 0, `${tc.name}: no ruin must be created`);
+      assert.equal(fast.creeps[ids.victimId]?.hits, 200, `${tc.name}: creep underneath must take 0 damage`);
+      if (tc.kind === "tower_attack") {
+        assert.equal(fast.structures["tw"].store.energy, 470, "tower spends TOWER_ENERGY_COST");
+      }
+      if (tc.kind === "dismantle") {
+        assert.equal(fast.structures["ext_under"]?.hits, 1000, "extension underneath dismantle must take 0 damage");
+      }
+    }
+  });
 });
 
 describe("rules matrix — 3.2 Movement and room borders", () => {

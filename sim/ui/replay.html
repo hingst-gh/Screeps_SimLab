@@ -265,6 +265,18 @@
   .cause-badge { font-size: 9px; padding: 1px 4px; border-radius: 3px; font-weight: 700; text-transform: uppercase; color: #0b0f14; }
   .room-select-wrap { display: flex; align-items: center; gap: 5px; margin-right: 4px; }
   .room-select-wrap select { font-size: 11px; padding: 4px 6px; }
+  .load-error {
+    margin: 8px 12px 0;
+    padding: 8px 12px;
+    border-radius: 6px;
+    border: 1px solid rgba(239,68,68,0.65);
+    background: rgba(127,29,29,0.45);
+    color: #fecaca;
+    font-size: 12px;
+    font-family: ui-monospace, monospace;
+    word-break: break-word;
+    flex-shrink: 0;
+  }
 </style>
 </head>
 <body>
@@ -280,6 +292,7 @@
     <span class="meta" id="endMeta"></span>
   </div>
 </header>
+<div id="loadError" class="load-error" role="alert" style="display:none;"></div>
 <div class="main">
   <div class="viewport">
     <div class="room-tabs" id="roomTabsBar">
@@ -369,6 +382,7 @@ const state = {
   frames: [],
   end: null,
   allRooms: [],
+  recordedRooms: new Set(),
   deaths: [],
   deathsByRoom: new Map(),
   selectedDeath: null,
@@ -393,6 +407,20 @@ const state = {
 };
 
 const el = (id) => document.getElementById(id);
+
+function showLoadError(msg) {
+  const banner = el("loadError");
+  if (!banner) return;
+  banner.textContent = msg;
+  banner.style.display = "block";
+}
+
+function clearLoadError() {
+  const banner = el("loadError");
+  if (!banner) return;
+  banner.textContent = "";
+  banner.style.display = "none";
+}
 
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -597,11 +625,14 @@ function causeColor(cause) {
   return "#f59e0b";
 }
 
-function computeAllRooms(header, frames, deaths) {
+function computeAllRooms(header, frames) {
   const set = new Set();
-  if (header && header.defaultRoom) set.add(header.defaultRoom);
   if (header && Array.isArray(header.rooms)) {
     for (let i = 0; i < header.rooms.length; i++) if (header.rooms[i]) set.add(header.rooms[i]);
+  }
+  if (header && header.terrain) {
+    const tKeys = Object.keys(header.terrain);
+    for (let i = 0; i < tKeys.length; i++) if (tKeys[i]) set.add(tKeys[i]);
   }
   for (let fi = 0; fi < frames.length; fi++) {
     const f = frames[fi];
@@ -615,9 +646,7 @@ function computeAllRooms(header, frames, deaths) {
       for (let i = 0; i < f.structures.length; i++) if (f.structures[i].room) set.add(f.structures[i].room);
     }
   }
-  for (let i = 0; i < deaths.length; i++) {
-    if (deaths[i].room) set.add(deaths[i].room);
-  }
+  if (set.size === 0 && header && header.defaultRoom) set.add(header.defaultRoom);
   return Array.from(set).sort();
 }
 
@@ -732,11 +761,12 @@ function renderDeaths() {
     const item = document.createElement("div");
     item.className = "death-item" + (isSel ? " selected" : "");
     const brk = fmtDeathBreakdown(d);
+    const unrec = d.room && !state.recordedRooms.has(d.room) ? " (not recorded)" : "";
     item.innerHTML =
       '<div class="death-top"><span>t=' + d.tick + ' ' + esc(d.name || d.id) +
       ' <span style="color:' + ownerColor(d.owner) + '">[' + esc(d.owner || "?") + ']</span></span>' +
       '<span class="cause-badge" style="background:' + causeColor(d.cause) + '">' + esc(d.cause || "?") + '</span></div>' +
-      '<div class="death-sub">' + esc(d.room || "?") + ' (' + d.x + ',' + d.y + ')' + (brk ? ' | ' + esc(brk) : '') + '</div>';
+      '<div class="death-sub">' + esc(d.room || "?") + unrec + ' (' + d.x + ',' + d.y + ')' + (brk ? ' | ' + esc(brk) : '') + '</div>';
     item.onclick = () => jumpToDeath(d);
     box.appendChild(item);
   }
@@ -747,7 +777,7 @@ function jumpToDeath(death) {
   stopPlayback();
   state.selectedDeath = death;
   state.selectedCreepId = death.id || null;
-  if (death.room && state.allRooms.includes(death.room)) {
+  if (death.room && state.recordedRooms.has(death.room)) {
     if (state.sideBySide && state.secondRoom === death.room) {
       state.secondRoom = state.allRooms.find((r) => r !== death.room) || null;
     }
@@ -772,6 +802,7 @@ function stepDeath(delta) {
 }
 
 function loadReplayObj(parsed, fileName) {
+  clearLoadError();
   stopPlayback();
   state.header = parsed.header;
   state.frames = parsed.frames;
@@ -798,7 +829,8 @@ function loadReplayObj(parsed, fileName) {
   ownerSel.value = "all";
   el("deathCauseFilter").value = "all";
 
-  state.allRooms = computeAllRooms(parsed.header, parsed.frames, state.deaths);
+  state.allRooms = computeAllRooms(parsed.header, parsed.frames);
+  state.recordedRooms = new Set(state.allRooms);
   const rooms = state.allRooms.length > 0 ? state.allRooms : [parsed.header.defaultRoom];
   state.frameIndex = 0;
   state.selectedCreepId = null;
@@ -1297,30 +1329,107 @@ function stepFrame(delta) {
   renderCurrent();
 }
 
+async function gunzipSingle(slice) {
+  const stream = new Blob([slice]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const ab = await new Response(stream).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+async function gunzipBytes(u8) {
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("This browser does not support DecompressionStream for .gz replays.");
+  }
+  let firstErr = null;
+  try {
+    return await gunzipSingle(u8);
+  } catch (err) {
+    firstErr = err;
+  }
+  // Legacy recordings wrote concatenated gzip members (one per flush), which Chromium rejects.
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const parts = [];
+  let total = 0;
+  let start = 0;
+  while (start < u8.length) {
+    if (
+      start + 18 > u8.length ||
+      u8[start] !== 0x1f ||
+      u8[start + 1] !== 0x8b ||
+      u8[start + 2] !== 0x08 ||
+      (u8[start + 3] & 0xe0) !== 0
+    ) {
+      throw firstErr || new Error("Invalid gzip stream.");
+    }
+    const candidates = [];
+    for (let i = start + 18; i <= u8.length - 18; i++) {
+      if (u8[i] === 0x1f && u8[i + 1] === 0x8b && u8[i + 2] === 0x08 && (u8[i + 3] & 0xe0) === 0) {
+        candidates.push(i);
+      }
+    }
+    candidates.push(u8.length);
+    let matched = false;
+    for (const end of candidates) {
+      if (end - start < 18) continue;
+      try {
+        const part = await gunzipSingle(u8.subarray(start, end));
+        const isize = dv.getUint32(end - 4, true);
+        if ((part.byteLength >>> 0) === isize) {
+          parts.push(part);
+          total += part.byteLength;
+          start = end;
+          matched = true;
+          break;
+        }
+      } catch (_err) {
+        // Not a valid member boundary; try the next candidate.
+      }
+    }
+    if (!matched) {
+      throw firstErr || new Error("Failed to decompress gzip replay.");
+    }
+  }
+  if (parts.length === 0) {
+    throw firstErr || new Error("Empty gzip replay.");
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    merged.set(part, offset);
+    offset += part.byteLength;
+  }
+  return merged;
+}
+
 async function handleFile(file) {
   if (!file) return;
+  clearLoadError();
   try {
     const buf = await file.arrayBuffer();
     const u8 = new Uint8Array(buf);
     let text;
     if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) {
-      if (typeof DecompressionStream === "undefined") {
-        throw new Error("This browser does not support DecompressionStream for .gz replays.");
-      }
-      const stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream("gzip"));
-      text = await new Response(stream).text();
+      const unpacked = await gunzipBytes(u8);
+      text = new TextDecoder().decode(unpacked);
     } else {
       text = new TextDecoder().decode(u8);
     }
     const parsed = parseReplayText(text);
     loadReplayObj(parsed, file.name);
   } catch (err) {
-    alert("Failed to load replay: " + (err && err.message ? err.message : String(err)));
+    showLoadError("Failed to load replay: " + (err && err.message ? err.message : String(err)));
   }
 }
 
-el("fileInput").addEventListener("change", (ev) => handleFile(ev.target.files[0]));
-el("fileInputEmpty").addEventListener("change", (ev) => handleFile(ev.target.files[0]));
+el("fileInput").addEventListener("change", (ev) => {
+  const file = ev.target && ev.target.files ? ev.target.files[0] : null;
+  if (ev.target) ev.target.value = "";
+  handleFile(file);
+});
+el("fileInputEmpty").addEventListener("change", (ev) => {
+  const file = ev.target && ev.target.files ? ev.target.files[0] : null;
+  if (ev.target) ev.target.value = "";
+  handleFile(file);
+});
 el("playPauseBtn").addEventListener("click", () => (state.playing ? stopPlayback() : startPlayback()));
 el("stepBackBtn").addEventListener("click", () => stepFrame(-1));
 el("stepFwdBtn").addEventListener("click", () => stepFrame(1));

@@ -6,7 +6,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } f
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { constants as zlibConstants, crc32, deflateRawSync, gunzipSync } from "node:zlib";
 import { encodeTerrain } from "../maps/mapGenerator.ts";
 import { isFriendly, type CreepDeathRecord, type WorldState } from "../engine/worldState.ts";
 import { resolveBotEntry, type BotDriver } from "../runtime/botDrivers.ts";
@@ -195,6 +195,9 @@ export class MatchRecorder {
   private every: number;
   private firstRecordedTick: number | null = null;
   private useGzip: boolean;
+  private gzipCrc = 0;
+  private gzipSize = 0;
+  private gzipFinalized = false;
   private memoryPaths = new Map<string, string>();
   private rawMemCache = new Map<string, { raw: string; parsed: any }>();
 
@@ -211,6 +214,10 @@ export class MatchRecorder {
     const parent = dirname(this.filePath);
     if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
     this.fd = openSync(this.filePath, "w");
+    if (this.useGzip) {
+      // Write a single RFC 1952 gzip header so Chromium DecompressionStream("gzip") decodes the whole file.
+      writeSync(this.fd, Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]));
+    }
 
     this.defaultRoom = opts.defaultRoom;
     this.defenderId = opts.defenderId;
@@ -287,7 +294,10 @@ export class MatchRecorder {
     if (this.closed || this.buffer.length === 0) return;
     const chunk = `${this.buffer.join("\n")}\n`;
     if (this.useGzip) {
-      writeSync(this.fd, gzipSync(Buffer.from(chunk, "utf8")));
+      const buf = Buffer.from(chunk, "utf8");
+      this.gzipCrc = crc32(buf, this.gzipCrc);
+      this.gzipSize = (this.gzipSize + buf.length) >>> 0;
+      writeSync(this.fd, deflateRawSync(buf, { finishFlush: zlibConstants.Z_SYNC_FLUSH }));
     } else {
       writeSync(this.fd, chunk, null, "utf8");
     }
@@ -550,6 +560,14 @@ export class MatchRecorder {
   close(): void {
     if (this.closed) return;
     this.flush();
+    if (this.useGzip && !this.gzipFinalized) {
+      this.gzipFinalized = true;
+      writeSync(this.fd, deflateRawSync(Buffer.alloc(0), { finishFlush: zlibConstants.Z_FINISH }));
+      const trailer = Buffer.alloc(8);
+      trailer.writeUInt32LE(this.gzipCrc >>> 0, 0);
+      trailer.writeUInt32LE(this.gzipSize >>> 0, 4);
+      writeSync(this.fd, trailer);
+    }
     this.closed = true;
     try {
       closeSync(this.fd);

@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { createPrng } from "../engine/prng.ts";
 import { createFactionState, createWorldState, ensureRoom, spawnCreepRecord, type CreepState } from "../engine/worldState.ts";
-import { resolveTick } from "../engine/tickResolver.ts";
+import { resolveTick, TEST_MUTATIONS, setTestMutation, type TestMutation } from "../engine/tickResolver.ts";
+import { findNearestName } from "../scenarios/validation.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { posRange } from "../engine/coords.ts";
 import {
@@ -26,6 +27,7 @@ export interface FuzzOptions {
   cases: number;
   seed: number;
   quiet?: boolean;
+  mutation?: TestMutation;
 }
 
 export interface FuzzResult {
@@ -43,15 +45,67 @@ export interface FuzzResult {
   };
 }
 
-function parseArgs(argv: string[]): { cases: number; seed: number } {
+const KNOWN_FUZZ_FLAGS = new Set(["cases", "seed", "mutation", "list-mutations", "quiet"]);
+const TEST_MUTATION_SET = new Set<string>(TEST_MUTATIONS);
+
+function parseArgs(argv: string[]): {
+  cases: number;
+  seed: number;
+  mutation?: TestMutation;
+  listMutations: boolean;
+  quiet: boolean;
+} {
   let cases = 5000;
   let seed: number | undefined;
+  let mutation: TestMutation | undefined;
+  let listMutations = false;
+  let quiet = false;
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--cases" && argv[i + 1]) cases = Number(argv[++i]);
-    if (argv[i] === "--seed" && argv[i + 1]) seed = Number(argv[++i]);
+    const tok = argv[i];
+    if (!tok.startsWith("--")) {
+      throw new Error(`Unexpected positional argument '${tok}'. Usage: npm run sim:fuzz -- [--cases N] [--seed N] [--mutation NAME] [--list-mutations] [--quiet]`);
+    }
+    const eq = tok.indexOf("=");
+    const flag = eq >= 0 ? tok.slice(2, eq) : tok.slice(2);
+    const inlineVal = eq >= 0 ? tok.slice(eq + 1) : undefined;
+    if (!KNOWN_FUZZ_FLAGS.has(flag)) {
+      const nearest = findNearestName(flag, KNOWN_FUZZ_FLAGS);
+      throw new Error(`Unknown flag '--${flag}'.${nearest ? ` Did you mean '--${nearest}'?` : ` Valid flags: --${Array.from(KNOWN_FUZZ_FLAGS).join(", --")}`}`);
+    }
+    if (flag === "list-mutations") {
+      listMutations = true;
+      continue;
+    }
+    if (flag === "quiet") {
+      quiet = true;
+      continue;
+    }
+    const val = inlineVal !== undefined ? inlineVal : argv[++i];
+    if (val === undefined || val === "") {
+      throw new Error(`Flag '--${flag}' requires a value.`);
+    }
+    if (flag === "cases") {
+      const n = Number(val);
+      if (!Number.isInteger(n) || n <= 0) {
+        throw new Error(`Invalid --cases '${val}': expected a positive integer.`);
+      }
+      cases = n;
+    } else if (flag === "seed") {
+      const n = Number(val);
+      if (!Number.isInteger(n) || !Number.isFinite(n)) {
+        throw new Error(`Invalid --seed '${val}': expected a finite integer.`);
+      }
+      seed = n;
+    } else if (flag === "mutation") {
+      if (!TEST_MUTATION_SET.has(val)) {
+        const nearest = findNearestName(val, TEST_MUTATIONS);
+        throw new Error(`Unknown --mutation '${val}'.${nearest ? ` Did you mean '${nearest}'?` : " Use --list-mutations to see valid names."}`);
+      }
+      mutation = val as TestMutation;
+    }
   }
-  const finalSeed = seed !== undefined && Number.isFinite(seed) ? seed : (randomBytes(4).readUInt32BE(0) || 1);
-  return { cases, seed: finalSeed };
+  const finalSeed = seed !== undefined ? seed : (randomBytes(4).readUInt32BE(0) || 1);
+  return { cases, seed: finalSeed, mutation, listMutations, quiet };
 }
 
 function setCreepHitsConsistent(creep: CreepState, hits: number): void {
@@ -522,12 +576,33 @@ function generateRandomIntentsForTick(
 }
 
 export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
-  const { cases, seed, quiet = false } = opts;
+  const { cases, seed, quiet = false, mutation } = opts;
   const masterRng = createPrng(seed);
   if (!quiet) {
     console.log(`[sim:fuzz] Running ${cases} multi-tick 2-room cases (seed=${seed})`);
     console.log(`[sim:fuzz] ${formatExclusionsNotice()}`);
+    if (mutation && mutation !== "none") {
+      console.log(`[sim:fuzz] Active planted mutation: ${mutation}`);
+    }
   }
+  if (mutation !== undefined) {
+    setTestMutation(mutation);
+  }
+  try {
+    return await runFuzzSuiteInner(cases, seed, masterRng, quiet);
+  } finally {
+    if (mutation !== undefined) {
+      setTestMutation("none");
+    }
+  }
+}
+
+async function runFuzzSuiteInner(
+  cases: number,
+  seed: number,
+  masterRng: () => number,
+  quiet: boolean,
+): Promise<FuzzResult> {
 
   const startMs = performance.now();
   for (let ci = 0; ci < cases; ci++) {
@@ -1918,8 +1993,23 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
-  const { cases, seed } = parseArgs(process.argv.slice(2));
-  runFuzzSuite({ cases, seed })
+  let parsed: ReturnType<typeof parseArgs>;
+  try {
+    parsed = parseArgs(process.argv.slice(2));
+  } catch (err: any) {
+    console.error(err?.message ?? String(err));
+    process.exit(1);
+  }
+  if (parsed.listMutations) {
+    console.log(TEST_MUTATIONS.filter((m) => m !== "none").join("\n"));
+    process.exit(0);
+  }
+  runFuzzSuite({
+    cases: parsed.cases,
+    seed: parsed.seed,
+    mutation: parsed.mutation,
+    quiet: parsed.quiet,
+  })
     .then((res) => process.exit(res.passed ? 0 : 1))
     .catch((err) => {
       console.error(err);

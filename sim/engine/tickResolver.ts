@@ -46,58 +46,60 @@ const OBSTACLE_SET = new Set<string>(C.OBSTACLE_OBJECT_TYPES);
 const sharedIndex = new SpatialIndex();
 
 // Test-only mutation switch used exclusively by the fuzzer self-test in sim/tests/rules.test.ts.
-export type TestMutation =
-  | "none"
-  | "no_hitback"
-  | "per_creep_l3"
-  | "delayed_border"
-  | "lair_4000"
-  | "lair_short"
-  | "no_pull"
-  | "age_corpse_rate"
-  | "suicide_corpse_rate"
-  | "tombstone_decay_plus1"
-  | "s1_rampart_decay"
-  | "s2_setpublic_early"
-  | "s4_site_limit"
-  | "s5_downgrade_active"
-  | "l4_downgrade_progress"
-  | "l4_attack_controller"
-  | "l5_reserve_cap"
-  | "l5_gcl_claim"
-  | "c8_nuke_no_overflow"
-  | "c8_nuke_keeps_safemode"
-  | "c8_nuke_leaves_tombstone"
-  | "l4_levelup_downgrade"
-  | "l4_leveldown_downgrade"
-  | "l4_safemode_threshold"
-  | "s7_tombstone_expire"
-  | "lab_boost_order"
-  | "lab_boost_cost"
-  | "lab_unboost_return"
-  | "lab_unboost_cooldown"
-  | "link_loss_zero"
-  | "link_cooldown_fixed"
-  | "terminal_cost_wrong"
-  | "terminal_cooldown_short"
-  | "pc_ignore_power_enabled"
-  | "pc_no_ops_cost"
-  | "pc_tower_power_noop"
-  | "pc_fortify_allows_damage"
-  | "pc_shield_hits"
-  | "pc_operate_spawn_round"
-  | "pc_disrupt_spawn_noop"
-  | "damage_indestructible"
-  | "s6_source_disrupt_noop"
-  | "l1_energy_structures_ignore"
-  | "l1_renew_keep_boosts"
-  | "l2_renew_allow_claim"
-  | "s8_factory_no_operate_check"
-  | "s8_process_power_no_boost"
-  | "n6_powerbank_no_hitback"
-  | "n6_deposit_no_decay_reset"
-  | "n6_portal_early_decay"
-  | "n5_stronghold_no_collapse";
+export const TEST_MUTATIONS = [
+  "none",
+  "no_hitback",
+  "per_creep_l3",
+  "delayed_border",
+  "lair_4000",
+  "lair_short",
+  "no_pull",
+  "age_corpse_rate",
+  "suicide_corpse_rate",
+  "tombstone_decay_plus1",
+  "s1_rampart_decay",
+  "s2_setpublic_early",
+  "s4_site_limit",
+  "s5_downgrade_active",
+  "l4_downgrade_progress",
+  "l4_attack_controller",
+  "l5_reserve_cap",
+  "l5_gcl_claim",
+  "c8_nuke_no_overflow",
+  "c8_nuke_keeps_safemode",
+  "c8_nuke_leaves_tombstone",
+  "l4_levelup_downgrade",
+  "l4_leveldown_downgrade",
+  "l4_safemode_threshold",
+  "s7_tombstone_expire",
+  "lab_boost_order",
+  "lab_boost_cost",
+  "lab_unboost_return",
+  "lab_unboost_cooldown",
+  "link_loss_zero",
+  "link_cooldown_fixed",
+  "terminal_cost_wrong",
+  "terminal_cooldown_short",
+  "pc_ignore_power_enabled",
+  "pc_no_ops_cost",
+  "pc_tower_power_noop",
+  "pc_fortify_allows_damage",
+  "pc_shield_hits",
+  "pc_operate_spawn_round",
+  "pc_disrupt_spawn_noop",
+  "damage_indestructible",
+  "s6_source_disrupt_noop",
+  "l1_energy_structures_ignore",
+  "l1_renew_keep_boosts",
+  "l2_renew_allow_claim",
+  "s8_factory_no_operate_check",
+  "s8_process_power_no_boost",
+  "n6_powerbank_no_hitback",
+  "n6_deposit_no_decay_reset",
+  "n6_portal_early_decay",
+  "n5_stronghold_no_collapse",
+] as const;
+export type TestMutation = (typeof TEST_MUTATIONS)[number];
 let activeTestMutation: TestMutation = "none";
 
 export function setTestMutation(m: TestMutation): void {
@@ -791,7 +793,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
           if (LOGISTICS_KINDS.has(it.kind)) {
             resolveLogisticsIntent(world, idx, it);
           } else if (COMBAT_KINDS.has(it.kind)) {
-            resolveCombatIntent(world, idx, it, pendingCombat);
+            resolveCombatIntent(world, idx, it, pendingCombat, newlyBuiltStructureIds);
           } else if (WORK_KINDS.has(it.kind)) {
             resolveWorkIntent(
               world,
@@ -805,6 +807,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
               markStructureBuilt,
               markExtractorCooldown,
               markDepositCooldown,
+              newlyBuiltStructureIds,
             );
           } else if (it.kind === "move" || it.kind === "move_follow" || it.kind === "pc_move") {
             const isPc = it.kind === "pc_move";
@@ -2005,6 +2008,7 @@ function resolveCombatIntent(
   idx: SpatialIndex,
   it: IntentRecord,
   pending: { creepDamage: Map<string, number>; creepHeal: Map<string, number> },
+  newlyBuiltStructureIds: Set<string> | null = null,
 ): void {
   const { creepDamage, creepHeal } = pending;
 
@@ -2021,6 +2025,8 @@ function resolveCombatIntent(
   const addStructDmg = (targetId: string, amt: number, attackerFaction: string) => {
     const s = world.structures[targetId];
     if (!s) return;
+    // Match build.js:285-287 & _damage.js:10 — same-tick bulk.insert has no _id on roomObjects entry.
+    if (newlyBuiltStructureIds && newlyBuiltStructureIds.has(targetId)) return;
     if (isStructIndestructible(s)) return;
     if (activeTestMutation === "damage_indestructible" && isIndestructibleStructure(s)) {
       s.hits = (s.hits > 0 ? s.hits : 1000) - amt;
@@ -2498,6 +2504,7 @@ function resolveWorkIntent(
   onStructureBuilt?: (id: string) => void,
   onExtractorHarvest?: (extId: string) => void,
   onDepositHarvest?: (depId: string, cooldown: number) => void,
+  newlyBuiltStructureIds: Set<string> | null = null,
 ): void {
   const c = world.creeps[it.actorId];
   if (!c || c.spawning || c.ownerId !== it.factionId) return;
@@ -2706,7 +2713,7 @@ function resolveWorkIntent(
         if (stored > 0) addStore(c.store, "energy", stored);
         if (gain > stored) dropResource(world, idx, c.pos, "energy", gain - stored);
       }
-      if (!isWallFortified(s)) {
+      if (!isWallFortified(s) && !(newlyBuiltStructureIds && newlyBuiltStructureIds.has(s.id))) {
         s.hits -= actual;
         world.factions[c.ownerId].ledger.damageDealtStructures += actual;
         world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, fromOwner: c.ownerId, toId: s.id, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "dismantle", amount: actual });

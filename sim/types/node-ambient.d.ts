@@ -72,6 +72,7 @@ declare var Buffer: {
   from(data: ArrayLike<number> | ArrayBufferLike): Uint8Array & { toString(enc?: string): string };
   alloc(size: number, fill?: number): Uint8Array & {
     writeUInt32BE(val: number, offset: number): number;
+    writeUInt32LE(val: number, offset: number): number;
     writeUInt8(val: number, offset: number): number;
     readUInt32BE(offset: number): number;
     toString(enc?: string): string;
@@ -122,6 +123,13 @@ declare module "node:os" {
 }
 
 declare module "node:zlib" {
+  export const constants: {
+    Z_SYNC_FLUSH: number;
+    Z_FINISH: number;
+  };
+  export function crc32(data: string | Uint8Array, value?: number): number;
+  export function deflateRawSync(data: string | Uint8Array, opts?: { level?: number; finishFlush?: number }): Uint8Array;
+  export function inflateRawSync(data: Uint8Array, opts?: { info?: boolean }): any;
   export function deflateSync(data: Uint8Array, opts?: { level?: number }): Uint8Array;
   export function gzipSync(data: string | Uint8Array, opts?: { level?: number }): Uint8Array & { toString(enc?: string): string };
   export function gunzipSync(data: Uint8Array): Uint8Array & { toString(enc?: string): string };
