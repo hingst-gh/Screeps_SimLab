@@ -57,6 +57,8 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "ticksPerSec", aliases: ["ticks_per_sec"], path: "ticksPerSec", description: "Wall-clock simulation throughput in ticks per second." },
   { name: "botErrorsCount", aliases: ["bot_errors_count"], path: "botErrors.length", description: "Total runtime errors thrown by bots during the match." },
   { name: "ruleDiffsCount", aliases: ["rule_diffs_count"], path: "ruleDiffsCount", description: "Total fast-vs-reference engine differences observed under --shadow." },
+  { name: "containmentLevel", aliases: ["containment_level"], path: "containmentLevel", description: "OS containment level used for isolated opponent seats (null if no isolated seat ran)." },
+  { name: "opponents", path: "opponents", description: "Map of opponent seat ids to resolved repository/commit/sha256 metadata." },
   { name: "breachTick", aliases: ["breach_tick"], path: "breachTick", description: "First tick a hostile entered the defender interior or broke a core structure (null if held)." },
   { name: "firstLineRampartLostTick", aliases: ["first_line_rampart_lost_tick"], path: "firstLineRampartLostTick", description: "First tick an initial perimeter rampart in the defender room was destroyed." },
   { name: "firstRampartLostTick", aliases: ["first_rampart_lost_tick"], path: "firstLineRampartLostTick", description: "Alias for firstLineRampartLostTick." },

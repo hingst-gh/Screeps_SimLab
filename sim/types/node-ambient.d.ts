@@ -99,6 +99,10 @@ declare module "node:fs" {
   export function openSync(path: string, flags: string, mode?: number): number;
   export function writeSync(fd: number, data: string | Uint8Array, position?: number | null, encoding?: string): number;
   export function closeSync(fd: number): void;
+  export function createWriteStream(
+    path: string | null,
+    opts?: { fd?: number; autoClose?: boolean },
+  ): { write(chunk: string | Uint8Array, cb?: () => void): boolean; end(cb?: () => void): void };
 }
 
 declare module "node:path" {
@@ -136,7 +140,10 @@ declare module "node:zlib" {
 }
 
 declare module "node:crypto" {
-  export function randomBytes(size: number): Uint8Array & { readUInt32BE(offset: number): number };
+  export function randomBytes(size: number): Uint8Array & {
+    readUInt32BE(offset: number): number;
+    toString(encoding?: string): string;
+  };
   export function createHash(algorithm: string): {
     update(data: string | Uint8Array): { digest(encoding: "hex"): string };
     digest(encoding: "hex"): string;
@@ -163,6 +170,7 @@ declare module "node:child_process" {
     stdin: { write(chunk: string): boolean; end(): void } | null;
     stdout: { setEncoding?(enc: string): void; on(event: string, listener: (...args: any[]) => void): any } | null;
     stderr: { setEncoding?(enc: string): void; on(event: string, listener: (...args: any[]) => void): any } | null;
+    stdio: Array<{ setEncoding?(enc: string): void; on(event: string, listener: (...args: any[]) => void): any } | null | undefined>;
     send(message: any): boolean;
     kill(signal?: string): boolean;
     on(event: string, listener: (...args: any[]) => void): any;

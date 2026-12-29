@@ -1,7 +1,9 @@
 // sim/runtime/isolatedSeatWorker.ts — Child process host for a single untrusted `opponent:` seat.
-// Communicates strictly via NDJSON on stdin/stdout; runs the bot inside VmSandboxDriver within
+// Communicates strictly via NDJSON on stdin (fd 0) and dedicated protocol pipe (fd 3);
+// stdout is decoupled from protocol framing. Runs the bot inside VmSandboxDriver within
 // an OS-isolated process (unshare [--user] --net + node --permission + clean env).
 
+import { createWriteStream } from "node:fs";
 import {
   createFactionState,
   createWorldState,
@@ -10,15 +12,14 @@ import {
 import { decodeTerrain } from "../maps/mapGenerator.ts";
 import { VmSandboxDriver } from "./botDrivers.ts";
 
-const rawStdoutWrite = process.stdout.write.bind(process.stdout);
-// Prevent accidental console/stdout pollution from corrupting NDJSON framing.
-(process.stdout as any).write = (chunk: string) => {
-  process.stderr.write(String(chunk));
-  return true;
-};
+const protoStream = createWriteStream(null as unknown as string, { fd: 3, autoClose: false });
+const rawProtoWrite = protoStream.write.bind(protoStream);
+let protoToken = "";
 
-function sendMsg(obj: any): void {
-  rawStdoutWrite(`${JSON.stringify(obj)}\n`);
+function sendMsg(obj: any, cb?: () => void): void {
+  const payload = protoToken ? { ...obj, token: protoToken } : obj;
+  if (cb) rawProtoWrite(`${JSON.stringify(payload)}\n`, cb);
+  else rawProtoWrite(`${JSON.stringify(payload)}\n`);
 }
 
 let world: WorldState | null = null;
@@ -140,6 +141,9 @@ function collectFactionOut(w: WorldState) {
 function handleMessage(msg: any): void {
   try {
     if (msg.type === "init") {
+      if (typeof msg.protoToken === "string" && msg.protoToken) {
+        protoToken = msg.protoToken;
+      }
       factionId = msg.factionId;
       world = createWorldState(msg.seed ?? 1, msg.config ?? { enableInvaders: false, enableKeepers: false, enableDecay: false });
       world.time = msg.time ?? 1;
@@ -214,8 +218,7 @@ function handleMessage(msg: any): void {
       } catch {
         // ignore
       }
-      sendMsg({ type: "bye", id: msg.id });
-      process.exit(0);
+      sendMsg({ type: "bye", id: msg.id }, () => process.exit(0));
     }
   } catch (err: any) {
     sendMsg({ type: "error", id: msg?.id ?? 0, error: err?.stack || err?.message || String(err) });

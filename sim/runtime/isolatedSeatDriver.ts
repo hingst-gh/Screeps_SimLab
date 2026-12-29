@@ -2,16 +2,18 @@
 // seat in a separate OS process (unshare [--user] --net + node --permission + clean env).
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeTerrain } from "../maps/mapGenerator.ts";
 import { computeFactionVision } from "../engine/tickResolver.ts";
-import type { CpuMode } from "../engine/apiFactory.ts";
+import { MEMORY_BYTE_LIMIT, type CpuMode } from "../engine/apiFactory.ts";
 import {
   DEFAULT_CONSOLE_CHAR_LIMIT,
   DEFAULT_CONSOLE_LINE_LIMIT,
+  type IntentRecord,
   type WorldState,
 } from "../engine/worldState.ts";
 import { buildCleanChildEnv } from "../tools/opponents.ts";
@@ -21,6 +23,192 @@ import type { ContainmentProbe } from "./containment.ts";
 interface PendingCall {
   resolve: (msg: any) => void;
   reject: (err: Error) => void;
+}
+
+const CREEP_INTENT_KINDS = new Set([
+  "move",
+  "move_follow",
+  "pull",
+  "harvest",
+  "transfer",
+  "withdraw",
+  "pickup",
+  "drop",
+  "build",
+  "repair",
+  "dismantle",
+  "attack",
+  "ranged_attack",
+  "ranged_mass_attack",
+  "heal",
+  "ranged_heal",
+  "upgrade_controller",
+  "claim_controller",
+  "reserve_controller",
+  "attack_controller",
+  "sign_controller",
+  "generate_safe_mode",
+  "say",
+  "suicide",
+]);
+
+const OWNED_STRUCTURE_INTENT_KINDS = new Set([
+  "spawn_cancel",
+  "spawn_set_directions",
+  "spawn_creep",
+  "renew_creep",
+  "recycle_creep",
+  "rampart_set_public",
+  "activate_safe_mode",
+  "unclaim_controller",
+  "link_transfer",
+  "tower_attack",
+  "tower_heal",
+  "tower_repair",
+  "observe_room",
+  "process_power",
+  "lab_reaction",
+  "lab_reverse_reaction",
+  "lab_boost",
+  "lab_unboost",
+  "terminal_send",
+  "launch_nuke",
+  "factory_produce",
+]);
+
+const POWER_CREEP_INTENT_KINDS = new Set([
+  "pc_spawn",
+  "pc_renew",
+  "pc_upgrade",
+  "pc_delete",
+  "pc_rename",
+  "pc_enable_room",
+  "pc_use_power",
+  "pc_move",
+  "pc_transfer",
+  "pc_withdraw",
+  "pc_pickup",
+  "pc_drop",
+  "pc_say",
+  "pc_suicide",
+]);
+
+const FLAG_MUTATE_INTENT_KINDS = new Set([
+  "remove_flag",
+  "flag_color",
+  "flag_pos",
+]);
+
+const MARKET_OWNED_ORDER_INTENT_KINDS = new Set([
+  "market_cancel_order",
+  "market_change_price",
+  "market_extend_order",
+]);
+
+function hasOwnedControllerInRoom(world: WorldState, roomName: string, factionId: string): boolean {
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.structureType === "controller" && s.pos.roomName === roomName && s.ownerId === factionId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasOwnedTerminalInRoom(world: WorldState, roomName: string, factionId: string): boolean {
+  for (const id in world.structures) {
+    const s = world.structures[id];
+    if (s.structureType === "terminal" && s.pos.roomName === roomName && s.ownerId === factionId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates intents received from an isolated opponent child process against the
+ * parent's authoritative WorldState. Rejects unknown/NPC kinds and any intent targeting
+ * an actor not owned by `factionId`, always stamping `factionId` on accepted intents.
+ */
+export function filterIsolatedSeatIntents(
+  world: WorldState,
+  factionId: string,
+  rawIntents: unknown,
+): IntentRecord[] {
+  if (!Array.isArray(rawIntents)) return [];
+  const accepted: IntentRecord[] = [];
+  for (const raw of rawIntents) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const kind = (raw as any).kind;
+    const actorId = (raw as any).actorId;
+    if (typeof kind !== "string" || !kind || typeof actorId !== "string" || !actorId) continue;
+    const rawArgs = (raw as any).args;
+    const args: Record<string, any> =
+      rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+
+    let allowed = false;
+    if (CREEP_INTENT_KINDS.has(kind)) {
+      allowed = world.creeps[actorId]?.ownerId === factionId;
+    } else if (kind === "notify_when_attacked") {
+      allowed =
+        world.creeps[actorId]?.ownerId === factionId ||
+        world.structures[actorId]?.ownerId === factionId ||
+        world.powerCreeps[actorId]?.ownerId === factionId;
+    } else if (OWNED_STRUCTURE_INTENT_KINDS.has(kind)) {
+      allowed = world.structures[actorId]?.ownerId === factionId;
+    } else if (kind === "structure_destroy") {
+      const s = world.structures[actorId];
+      if (s) {
+        allowed =
+          s.ownerId === factionId ||
+          (!s.ownerId && hasOwnedControllerInRoom(world, s.pos.roomName, factionId));
+      }
+    } else if (kind === "pc_create") {
+      allowed = actorId === factionId;
+    } else if (POWER_CREEP_INTENT_KINDS.has(kind)) {
+      allowed = world.powerCreeps[actorId]?.ownerId === factionId;
+    } else if (kind === "create_site") {
+      allowed = Boolean(world.rooms[actorId]);
+    } else if (kind === "remove_site") {
+      const cs = world.constructionSites[actorId];
+      if (cs) {
+        allowed =
+          cs.ownerId === factionId ||
+          hasOwnedControllerInRoom(world, cs.pos.roomName, factionId);
+      }
+    } else if (kind === "create_flag") {
+      allowed =
+        Boolean(world.rooms[actorId]) &&
+        typeof args.name === "string" &&
+        args.name.length > 0;
+    } else if (FLAG_MUTATE_INTENT_KINDS.has(kind)) {
+      allowed = world.flags[`${factionId}:${actorId}`]?.ownerId === factionId;
+    } else if (kind === "market_create_order") {
+      allowed = actorId === factionId;
+    } else if (MARKET_OWNED_ORDER_INTENT_KINDS.has(kind)) {
+      allowed =
+        actorId === factionId &&
+        typeof args.orderId === "string" &&
+        world.marketOrders[args.orderId]?.ownerId === factionId;
+    } else if (kind === "market_deal") {
+      if (actorId === factionId) {
+        allowed =
+          args.yourRoomName === undefined ||
+          (typeof args.yourRoomName === "string" &&
+            hasOwnedTerminalInRoom(world, args.yourRoomName, factionId));
+      }
+    }
+
+    if (!allowed) continue;
+    accepted.push({
+      kind,
+      actorId,
+      args,
+      factionId,
+      seq: world.intentSeq++,
+    });
+  }
+  return accepted;
 }
 
 function filterMapByRooms<T extends { pos: { roomName: string } }>(
@@ -46,6 +234,7 @@ export class IsolatedSeatDriver implements BotDriver {
 
   private child: ChildProcess;
   private tempHome: string;
+  private protoToken: string;
   private pending = new Map<number, PendingCall>();
   private nextId = 1;
   private buf = "";
@@ -77,6 +266,7 @@ export class IsolatedSeatDriver implements BotDriver {
     this.factionId = opts.factionId;
     this.worldRef = opts.world;
     this.containment = opts.containment;
+    this.protoToken = randomBytes(16).toString("hex");
     this.lastCpuMode = opts.cpuMode ?? "model";
     this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
     this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
@@ -87,6 +277,9 @@ export class IsolatedSeatDriver implements BotDriver {
     const workerScript = fileURLToPath(new URL("./isolatedSeatWorker.ts", import.meta.url));
     const simDir = resolve(dirname(workerScript), "..");
     const repoRoot = resolve(simDir, "..");
+    const runtimeDir = join(simDir, "runtime");
+    const engineDir = join(simDir, "engine");
+    const mapGeneratorFile = join(simDir, "maps", "mapGenerator.ts");
     const nodeModulesDir = join(repoRoot, "node_modules");
     const packageJsonPath = join(repoRoot, "package.json");
 
@@ -99,7 +292,9 @@ export class IsolatedSeatDriver implements BotDriver {
     if (this.containment.hasNodePermission) {
       nodeArgs.push(
         "--permission",
-        `--allow-fs-read=${simDir}`,
+        `--allow-fs-read=${runtimeDir}`,
+        `--allow-fs-read=${engineDir}`,
+        `--allow-fs-read=${mapGeneratorFile}`,
         `--allow-fs-read=${nodeModulesDir}`,
         `--allow-fs-read=${packageJsonPath}`,
         `--allow-fs-read=${botDir}`,
@@ -115,18 +310,27 @@ export class IsolatedSeatDriver implements BotDriver {
       ? [...this.containment.unshareArgs, process.execPath, ...nodeArgs]
       : nodeArgs;
 
+    // fd 0 = stdin (parent->child), fd 1 = stdout (diagnostic only, never parsed),
+    // fd 2 = stderr (diagnostic only), fd 3 = dedicated child->parent NDJSON protocol pipe.
     this.child = spawn(cmd, args, {
       cwd: repoRoot,
       env: cleanEnv,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
     });
 
     this.child.stdout?.setEncoding?.("utf8");
     this.child.stderr?.setEncoding?.("utf8");
+    // Drain child stdout solely into diagnostics so a VM-escaped bundle writing to stdout cannot spoof protocol frames.
+    this.child.stdout?.on("data", (chunk: any) => {
+      this.stderrTail = (this.stderrTail + `[stdout] ${String(chunk)}`).slice(-2000);
+    });
     this.child.stderr?.on("data", (chunk: any) => {
       this.stderrTail = (this.stderrTail + String(chunk)).slice(-2000);
     });
-    this.child.stdout?.on("data", (chunk: any) => {
+
+    const protoStream = this.child.stdio[3];
+    protoStream?.setEncoding?.("utf8");
+    protoStream?.on("data", (chunk: any) => {
       this.buf += String(chunk);
       let nl = this.buf.indexOf("\n");
       while (nl >= 0) {
@@ -135,11 +339,15 @@ export class IsolatedSeatDriver implements BotDriver {
         if (line.length > 0) {
           try {
             const msg = JSON.parse(line);
-            const call = this.pending.get(msg.id);
-            if (call) {
-              this.pending.delete(msg.id);
-              if (msg.type === "error") call.reject(new Error(msg.error));
-              else call.resolve(msg);
+            if (!msg || typeof msg !== "object" || msg.token !== this.protoToken) {
+              this.stderrTail = (this.stderrTail + `\n[proto] rejected untrusted frame`).slice(-2000);
+            } else {
+              const call = this.pending.get(msg.id);
+              if (call) {
+                this.pending.delete(msg.id);
+                if (msg.type === "error") call.reject(new Error(msg.error));
+                else call.resolve(msg);
+              }
             }
           } catch (e: any) {
             this.stderrTail = (this.stderrTail + `\n[ndjson] ${e?.message ?? e}: ${line.slice(0, 200)}`).slice(-2000);
@@ -162,6 +370,7 @@ export class IsolatedSeatDriver implements BotDriver {
     const fac = opts.world.factions[opts.factionId];
     this.readyPromise = this.request({
       type: "init",
+      protoToken: this.protoToken,
       factionId: opts.factionId,
       username: fac?.username ?? opts.factionId,
       allyIds: fac?.allyIds ?? [],
@@ -286,19 +495,39 @@ export class IsolatedSeatDriver implements BotDriver {
   private applyFactionOut(world: WorldState, out: any, tickResult?: TickRunResult): void {
     const fac = world.factions[this.factionId];
     if (!fac || !out) return;
-    fac.rawMemory = out.rawMemory ?? fac.rawMemory;
+    if (typeof out.rawMemory === "string" && out.rawMemory.length <= MEMORY_BYTE_LIMIT) {
+      fac.rawMemory = out.rawMemory;
+    }
     fac.rawMemorySetThisTick = Boolean(out.rawMemorySetThisTick);
-    if (out.segments) fac.segments = { ...out.segments };
+    if (out.segments && typeof out.segments === "object" && !Array.isArray(out.segments)) {
+      fac.segments = { ...out.segments };
+    }
     if (Array.isArray(out.activeSegments)) fac.activeSegments = out.activeSegments;
     if (Array.isArray(out.publicSegments)) fac.publicSegments = out.publicSegments;
     fac.defaultPublicSegment = out.defaultPublicSegment ?? null;
     fac.activeForeignSegmentRequest = out.activeForeignSegmentRequest ?? null;
     if (out.interShardSegment !== undefined) fac.interShardSegment = out.interShardSegment;
-    fac.observedRoomsNextTick = new Set(Array.isArray(out.observedRoomsNextTick) ? out.observedRoomsNextTick : []);
-    fac.cpuBucket = out.cpuBucket ?? fac.cpuBucket;
+    let observerCount = 0;
+    for (const sid in world.structures) {
+      const s = world.structures[sid];
+      if (s.ownerId === this.factionId && s.structureType === "observer") observerCount++;
+    }
+    const nextObserved = new Set<string>();
+    if (observerCount > 0 && Array.isArray(out.observedRoomsNextTick)) {
+      for (const rn of out.observedRoomsNextTick) {
+        if (nextObserved.size >= observerCount) break;
+        if (typeof rn === "string" && world.rooms[rn]) nextObserved.add(rn);
+      }
+    }
+    fac.observedRoomsNextTick = nextObserved;
+    if (typeof out.cpuBucket === "number" && Number.isFinite(out.cpuBucket)) {
+      fac.cpuBucket = Math.max(0, Math.min(10000, out.cpuBucket));
+    }
     fac.nonDeterministic = fac.nonDeterministic || Boolean(out.nonDeterministic);
     if (typeof out.rngState === "number") this.lastRngState = out.rngState;
-    fac.ledger.memoryBytesLast = out.memoryBytesLast ?? fac.ledger.memoryBytesLast;
+    if (typeof out.memoryBytesLast === "number" && Number.isFinite(out.memoryBytesLast)) {
+      fac.ledger.memoryBytesLast = Math.max(0, Math.min(MEMORY_BYTE_LIMIT, out.memoryBytesLast));
+    }
     if (Array.isArray(out.botConsoleLogs)) {
       for (const l of out.botConsoleLogs) {
         if (fac.botConsoleLogs.length < this.consoleMaxLines) fac.botConsoleLogs.push(l);
@@ -342,10 +571,9 @@ export class IsolatedSeatDriver implements BotDriver {
     const doReset = this.pendingReset;
     this.pendingReset = false;
     const reply = await this.request({ type: "tick", doReset, ...snap });
-    if (Array.isArray(reply.intents)) {
-      for (const it of reply.intents) {
-        world.intents.push({ ...it, factionId: this.factionId, seq: world.intentSeq++ });
-      }
+    const accepted = filterIsolatedSeatIntents(world, this.factionId, reply.intents);
+    for (let i = 0; i < accepted.length; i++) {
+      world.intents.push(accepted[i]);
     }
     const tickResult: TickRunResult = reply.tickResult;
     this.applyFactionOut(world, reply.factionOut, tickResult);
