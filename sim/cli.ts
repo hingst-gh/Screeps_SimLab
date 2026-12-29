@@ -24,6 +24,8 @@ import { runMatrix, runMatrixMerge } from "./runner/matrixRunner.ts";
 import { loadScenarioFile, formatMeasuresList, getMeasuresCatalog, validateMeasureNames } from "./scenarios/loader.ts";
 import { findNearestName } from "./scenarios/validation.ts";
 import { addToOpponentPool, loadPoolManifest } from "./runner/opponentPool.ts";
+import { loadReplayFile } from "./runner/recorder.ts";
+import { exportReplayStructure, exportReplayTrace, formatReplayStructure, formatReplayTrace } from "./tools/replayInspect.ts";
 import { runPlanBase } from "./maps/planBase.ts";
 import { assertOpponentContainment } from "./runtime/containment.ts";
 import type { BoostTier } from "./scenarios/attackPlans.ts";
@@ -173,6 +175,8 @@ Usage:
   npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--server https://screeps.com]
                      [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N]
                      [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--refresh] [--offline] [--json]
+  npm run sim -- replay trace <FILE> --owner <SEAT> [--name-match TEXT] [--room R] [--from N] [--to M] [--every K] [--json]
+  npm run sim -- replay structure <FILE> --room <R> --x <X> --y <Y> [--from N] [--to M] [--json]
 
 Stock presets: ${listStockPresets().join(", ")} (aliases: rcl8, rcl8-t3)
 Suites: ${BUILTIN_SUITES.map((s) => s.name).join(", ")}
@@ -953,6 +957,7 @@ async function main(): Promise<void> {
             botConsoleDropped: r.botConsoleDropped ?? 0,
             consoleResults: r.consoleResults ?? [],
             seatStats: r.seatStats,
+            deaths: r.deaths ?? [],
             stateHash: r.stateHash,
             roomsLoaded: r.roomsLoaded,
             roomsLoadedNames: r.roomsLoadedNames,
@@ -1294,6 +1299,78 @@ async function main(): Promise<void> {
       `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}`,
     );
     return;
+  }
+
+  if (cmd === "replay") {
+    const sub = positional[1];
+    const file = positional[2];
+    if (sub === "trace") {
+      validateFlags("replay trace", flags, new Set(["owner", "name-match", "room", "from", "to", "every", "json", "help"]));
+      const owner = strFlag(flags, "owner");
+      if (!file || !owner) {
+        throw new Error(
+          "Usage: npm run sim -- replay trace <FILE> --owner <SEAT> [--name-match TEXT] [--room R] [--from N] [--to M] [--every K] [--json]",
+        );
+      }
+      const fromTick = numFlag(flags, "from");
+      const toTick = numFlag(flags, "to");
+      const every = numFlag(flags, "every");
+      if (every !== undefined && (!Number.isInteger(every) || every < 1)) {
+        throw new Error(`Invalid --every '${String(flags.every)}': expected integer >= 1`);
+      }
+      if (flags.from !== undefined && fromTick === undefined) {
+        throw new Error(`Invalid --from '${String(flags.from)}': expected finite integer`);
+      }
+      if (flags.to !== undefined && toTick === undefined) {
+        throw new Error(`Invalid --to '${String(flags.to)}': expected finite integer`);
+      }
+      const replay = loadReplayFile(file);
+      const res = exportReplayTrace(replay, {
+        owner,
+        nameMatch: strFlag(flags, "name-match"),
+        room: strFlag(flags, "room"),
+        fromTick,
+        toTick,
+        every,
+      });
+      outputJsonOrTable(asJson, res, formatReplayTrace(res));
+      return;
+    }
+    if (sub === "structure") {
+      validateFlags("replay structure", flags, new Set(["room", "x", "y", "from", "to", "json", "help"]));
+      const room = strFlag(flags, "room");
+      const x = numFlag(flags, "x");
+      const y = numFlag(flags, "y");
+      if (
+        !file ||
+        !room ||
+        x === undefined ||
+        y === undefined ||
+        !Number.isInteger(x) ||
+        !Number.isInteger(y) ||
+        x < 0 ||
+        x > 49 ||
+        y < 0 ||
+        y > 49
+      ) {
+        throw new Error(
+          "Usage: npm run sim -- replay structure <FILE> --room <R> --x <0..49> --y <0..49> [--from N] [--to M] [--json]",
+        );
+      }
+      const fromTick = numFlag(flags, "from");
+      const toTick = numFlag(flags, "to");
+      if (flags.from !== undefined && fromTick === undefined) {
+        throw new Error(`Invalid --from '${String(flags.from)}': expected finite integer`);
+      }
+      if (flags.to !== undefined && toTick === undefined) {
+        throw new Error(`Invalid --to '${String(flags.to)}': expected finite integer`);
+      }
+      const replay = loadReplayFile(file);
+      const res = exportReplayStructure(replay, { room, x, y, fromTick, toTick });
+      outputJsonOrTable(asJson, res, formatReplayStructure(res));
+      return;
+    }
+    throw new Error(`Unknown replay subcommand '${String(sub ?? "")}'. Expected 'trace' or 'structure'.`);
   }
 
   throw new Error(`Unknown subcommand '${cmd}'. Run 'npm run sim -- --help' for usage.`);

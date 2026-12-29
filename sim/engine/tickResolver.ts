@@ -22,6 +22,7 @@ import {
   spawnCreepRecord,
   sumStore,
   validateConstructionSitePlacement,
+  type CreepDeathCause,
   type WorldState,
   type IntentRecord,
   type CreepState,
@@ -421,6 +422,7 @@ const STRUCT_AND_ROOM_INTENT_KINDS = new Set([
 
 export function resolveTick(world: WorldState, skipNpcAi = false): void {
   world.lastBeams = [];
+  world.lastDeaths = [];
   const rooms = world.rooms;
   for (const rn in rooms) {
     const room = rooms[rn];
@@ -588,6 +590,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   let newlyCreatedSiteIds: Set<string> | null = null;
   let newlyBuiltContainerIds: Set<string> | null = null;
   let newlyBuiltRoadIds: Set<string> | null = null;
+  let newlyBuiltStructureIds: Set<string> | null = null;
   const markContainerBuilt = (id: string) => {
     if (!newlyBuiltContainerIds) newlyBuiltContainerIds = new Set<string>();
     newlyBuiltContainerIds.add(id);
@@ -595,6 +598,10 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
   const markRoadBuilt = (id: string) => {
     if (!newlyBuiltRoadIds) newlyBuiltRoadIds = new Set<string>();
     newlyBuiltRoadIds.add(id);
+  };
+  const markStructureBuilt = (id: string) => {
+    if (!newlyBuiltStructureIds) newlyBuiltStructureIds = new Set<string>();
+    newlyBuiltStructureIds.add(id);
   };
   if (idx.spawns.length > 0) {
     let checkedRooms: Set<string> | null = null;
@@ -725,7 +732,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
           } else if (COMBAT_KINDS.has(it.kind)) {
             resolveCombatIntent(world, idx, it, pendingCombat);
           } else if (WORK_KINDS.has(it.kind)) {
-            resolveWorkIntent(world, idx, it, upgradedPerController, upgradedControllerIds, pendingUpgradeBlocked, markContainerBuilt, markRoadBuilt);
+            resolveWorkIntent(world, idx, it, upgradedPerController, upgradedControllerIds, pendingUpgradeBlocked, markContainerBuilt, markRoadBuilt, markStructureBuilt);
           } else if (it.kind === "move" || it.kind === "move_follow" || it.kind === "pc_move") {
             const isPc = it.kind === "pc_move";
             const actor = isPc ? world.powerCreeps[it.actorId] : world.creeps[it.actorId];
@@ -769,7 +776,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
                 : activeTestMutation === "suicide_corpse_rate"
                   ? 0.1
                   : C.CREEP_CORPSE_RATE;
-              killCreep(world, idx, c, dropRate, startTtlByCreep.get(c.id), "recycled");
+              killCreep(world, idx, c, dropRate, startTtlByCreep.get(c.id), "suicide");
             }
           } else if (it.kind === "pull") {
             if (activeTestMutation === "no_pull") continue;
@@ -1246,6 +1253,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
         preTombstones,
         preRuins,
         killedByNukePcIds,
+        newlyBuiltStructureIds,
       );
       nuke.timeToLand = 0; // Kept in room for 1 tick; deleted next tick (nukes/tick.js:80)
     } else {
@@ -1613,13 +1621,13 @@ function resolveCombatIntent(
           const backDmg = C.ATTACK_POWER * calcPartBoostMultiplier(tCreep, C.ATTACK, "attack");
           if (backDmg > 0) {
             addCreepDmg(attacker.id, backDmg, tCreep.ownerId);
-            world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: tCreep.id, toId: attacker.id, fromX: tCreep.pos.x, fromY: tCreep.pos.y, toX: attacker.pos.x, toY: attacker.pos.y, kind: "attack", amount: backDmg });
+            world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: tCreep.id, fromOwner: tCreep.ownerId, toId: attacker.id, fromX: tCreep.pos.x, fromY: tCreep.pos.y, toX: attacker.pos.x, toY: attacker.pos.y, kind: "attack", amount: backDmg });
             logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, tCreep.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: backDmg });
           }
         }
       }
       if (dmg > 0) {
-        world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: ramp ? ramp.id : tCreep.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "attack", amount: dmg });
+        world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: ramp ? ramp.id : tCreep.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "attack", amount: dmg });
         logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tCreep.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
       }
       return;
@@ -1633,7 +1641,7 @@ function resolveCombatIntent(
       } else {
         creepDamage.set(tPc.id, (creepDamage.get(tPc.id) ?? 0) + dmg);
       }
-      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: ramp ? ramp.id : tPc.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tPc.pos.x, toY: tPc.pos.y, kind: "attack", amount: dmg });
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: ramp ? ramp.id : tPc.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tPc.pos.x, toY: tPc.pos.y, kind: "attack", amount: dmg });
       logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tPc.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
       return;
     }
@@ -1653,7 +1661,7 @@ function resolveCombatIntent(
           addCreepDmg(attacker.id, hitBack, "Source Keeper");
           logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, hitTarget.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: hitBack });
         }
-        world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: hitTarget.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "attack", amount: dmg });
+        world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: hitTarget.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "attack", amount: dmg });
         logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: hitTarget.id, attackType: C.EVENT_ATTACK_TYPE_MELEE, damage: dmg });
       }
     }
@@ -1676,7 +1684,7 @@ function resolveCombatIntent(
       } else {
         addCreepDmg(tCreep.id, dmg, attacker.ownerId);
       }
-      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: ramp ? ramp.id : tCreep.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "ranged", amount: dmg });
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: ramp ? ramp.id : tCreep.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tCreep.pos.x, toY: tCreep.pos.y, kind: "ranged", amount: dmg });
       logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tCreep.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       return;
     }
@@ -1689,7 +1697,7 @@ function resolveCombatIntent(
       } else {
         creepDamage.set(tPc.id, (creepDamage.get(tPc.id) ?? 0) + dmg);
       }
-      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: ramp ? ramp.id : tPc.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tPc.pos.x, toY: tPc.pos.y, kind: "ranged", amount: dmg });
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: ramp ? ramp.id : tPc.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: tPc.pos.x, toY: tPc.pos.y, kind: "ranged", amount: dmg });
       logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: tPc.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       return;
     }
@@ -1709,7 +1717,7 @@ function resolveCombatIntent(
           addCreepDmg(attacker.id, hitBack, "Source Keeper");
           logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, hitTarget.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: hitBack });
         }
-        world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: hitTarget.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "ranged", amount: dmg });
+        world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: hitTarget.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "ranged", amount: dmg });
         logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: hitTarget.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       }
     }
@@ -1744,7 +1752,7 @@ function resolveCombatIntent(
         addCreepDmg(attacker.id, hitBack, "Source Keeper");
         logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, s.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: hitBack });
       }
-      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: s.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "ranged_mass", amount: dmg });
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: s.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "ranged_mass", amount: dmg });
       logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: s.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
     }
     const roomCreeps = idx.creepsByRoom.get(attacker.pos.roomName) ?? [];
@@ -1757,7 +1765,7 @@ function resolveCombatIntent(
       if (hasInvulnerableEffect(c.effects)) continue;
       const dmg = Math.round(attackPower * distRate[r]);
       addCreepDmg(c.id, dmg, attacker.ownerId);
-      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: c.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: c.pos.x, toY: c.pos.y, kind: "ranged_mass", amount: dmg });
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: c.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: c.pos.x, toY: c.pos.y, kind: "ranged_mass", amount: dmg });
       logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: c.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
     }
     for (const pc of Object.values(world.powerCreeps)) {
@@ -1768,7 +1776,7 @@ function resolveCombatIntent(
       if (hasInvulnerableEffect(pc.effects)) continue;
       const dmg = Math.round(attackPower * distRate[r]);
       creepDamage.set(pc.id, (creepDamage.get(pc.id) ?? 0) + dmg);
-      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: pc.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: pc.pos.x, toY: pc.pos.y, kind: "ranged_mass", amount: dmg });
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, fromOwner: attacker.ownerId, toId: pc.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: pc.pos.x, toY: pc.pos.y, kind: "ranged_mass", amount: dmg });
       logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: pc.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
     }
   }
@@ -1791,7 +1799,7 @@ function resolveCombatIntent(
     const amt = base * calcPartBoostMultiplier(healer, C.HEAL, it.kind === "heal" ? "heal" : "rangedHeal");
     if (amt <= 0) return;
     addCreepHeal(tId, amt, healer.ownerId);
-    world.lastBeams.push({ roomName: healer.pos.roomName, fromId: healer.id, toId: tId, fromX: healer.pos.x, fromY: healer.pos.y, toX: tPos.x, toY: tPos.y, kind: it.kind === "heal" ? "heal" : "ranged_heal", amount: amt });
+    world.lastBeams.push({ roomName: healer.pos.roomName, fromId: healer.id, fromOwner: healer.ownerId, toId: tId, fromX: healer.pos.x, fromY: healer.pos.y, toX: tPos.x, toY: tPos.y, kind: it.kind === "heal" ? "heal" : "ranged_heal", amount: amt });
     logEvent(world, healer.pos.roomName, C.EVENT_HEAL, healer.id, { targetId: tId, healType: it.kind === "heal" ? C.EVENT_HEAL_TYPE_MELEE : C.EVENT_HEAL_TYPE_RANGED, amount: amt });
   }
 
@@ -1825,7 +1833,7 @@ function resolveCombatIntent(
         } else {
           addCreepDmg(targetCreep.id, dmg, tower.ownerId);
         }
-        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: ramp ? ramp.id : targetCreep.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: tPos.x, toY: tPos.y, kind: "tower_attack", amount: dmg });
+        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, fromOwner: tower.ownerId, toId: ramp ? ramp.id : targetCreep.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: tPos.x, toY: tPos.y, kind: "tower_attack", amount: dmg });
         logEvent(world, tower.pos.roomName, C.EVENT_ATTACK, tower.id, { targetId: ramp ? ramp.id : targetCreep.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       } else if (targetPc && targetPc.pos) {
         if (targetPc.hits <= 0 || targetPc.pos.roomName !== tower.pos.roomName) return;
@@ -1842,7 +1850,7 @@ function resolveCombatIntent(
         } else {
           creepDamage.set(targetPc.id, (creepDamage.get(targetPc.id) ?? 0) + dmg);
         }
-        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: ramp ? ramp.id : targetPc.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: tPos.x, toY: tPos.y, kind: "tower_attack", amount: dmg });
+        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, fromOwner: tower.ownerId, toId: ramp ? ramp.id : targetPc.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: tPos.x, toY: tPos.y, kind: "tower_attack", amount: dmg });
         logEvent(world, tower.pos.roomName, C.EVENT_ATTACK, tower.id, { targetId: ramp ? ramp.id : targetPc.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       } else if (targetStruct && targetStruct.id !== tower.id) {
         if (isStructIndestructible(targetStruct)) return;
@@ -1857,7 +1865,7 @@ function resolveCombatIntent(
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
         world.factions[it.factionId].ledger.towerAttackEnergy += C.TOWER_ENERGY_COST;
         if (!isStructIndestructible(hitTarget) && !isWallFortified(hitTarget)) addStructDmg(hitTarget.id, dmg, tower.ownerId);
-        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: hitTarget.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "tower_attack", amount: dmg });
+        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, fromOwner: tower.ownerId, toId: hitTarget.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "tower_attack", amount: dmg });
         logEvent(world, tower.pos.roomName, C.EVENT_ATTACK, tower.id, { targetId: hitTarget.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       }
     } else if (it.kind === "tower_heal") {
@@ -1872,7 +1880,7 @@ function resolveCombatIntent(
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
         world.factions[it.factionId].ledger.towerHealEnergy += C.TOWER_ENERGY_COST;
         addCreepHeal(targetCreep.id, amt, tower.ownerId);
-        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: targetCreep.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: targetCreep.pos.x, toY: targetCreep.pos.y, kind: "tower_heal", amount: amt });
+        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, fromOwner: tower.ownerId, toId: targetCreep.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: targetCreep.pos.x, toY: targetCreep.pos.y, kind: "tower_heal", amount: amt });
       } else if (targetPc && targetPc.pos && targetPc.pos.roomName === tower.pos.roomName) {
         const dist = posRange(tower.pos.x, tower.pos.y, targetPc.pos.x, targetPc.pos.y);
         const amt = calcTowerEffect(C.TOWER_POWER_HEAL, dist, opEffect, disEffect);
@@ -1881,7 +1889,7 @@ function resolveCombatIntent(
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
         world.factions[it.factionId].ledger.towerHealEnergy += C.TOWER_ENERGY_COST;
         addCreepHeal(targetPc.id, amt, tower.ownerId);
-        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: targetPc.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: targetPc.pos.x, toY: targetPc.pos.y, kind: "tower_heal", amount: amt });
+        world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, fromOwner: tower.ownerId, toId: targetPc.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: targetPc.pos.x, toY: targetPc.pos.y, kind: "tower_heal", amount: amt });
       }
     } else if (it.kind === "tower_repair") {
       const target = world.structures[it.args.targetId];
@@ -1894,7 +1902,7 @@ function resolveCombatIntent(
       world.factions[it.factionId].ledger.towerRepairEnergy += C.TOWER_ENERGY_COST;
       world.factions[it.factionId].ledger.repairEnergySpent += C.TOWER_ENERGY_COST;
       target.hits = Math.min(target.hitsMax, target.hits + amt);
-      world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: target.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_repair", amount: amt });
+      world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, fromOwner: tower.ownerId, toId: target.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_repair", amount: amt });
     }
   }
 }
@@ -1906,7 +1914,7 @@ function killCreep(
   c: CreepState,
   dropRate: number = C.CREEP_CORPSE_RATE,
   startTtl?: number,
-  reason: "killed" | "expired" | "recycled" = "killed",
+  reason: CreepDeathCause = "killed",
 ): void {
   const ttl = startTtl ?? c.ticksToLive;
   const tombStore: Record<string, number> = {};
@@ -1965,9 +1973,19 @@ function killCreep(
   if (f) {
     f.ledger.creepsLost++;
     if (reason === "expired") f.ledger.creepsExpired++;
-    else if (reason === "recycled") f.ledger.creepsRecycled++;
+    else if (reason === "recycled" || reason === "suicide") f.ledger.creepsRecycled++;
     else f.ledger.creepsKilled++;
   }
+  world.lastDeaths.push({
+    tick: world.time,
+    id: c.id,
+    name: c.name,
+    owner: c.ownerId,
+    room: c.pos.roomName,
+    x: c.pos.x,
+    y: c.pos.y,
+    cause: reason,
+  });
   logEvent(world, c.pos.roomName, C.EVENT_OBJECT_DESTROYED, c.id, { type: "creep" });
   idx.removeCreep(c);
   delete world.creeps[c.id];
@@ -2015,6 +2033,7 @@ function resolveWorkIntent(
   pendingUpgradeBlocked: Map<string, number>,
   onContainerBuilt?: (id: string) => void,
   onRoadBuilt?: (id: string) => void,
+  onStructureBuilt?: (id: string) => void,
 ): void {
   const c = world.creeps[it.actorId];
   if (!c || c.spawning || c.ownerId !== it.factionId) return;
@@ -2115,7 +2134,7 @@ function resolveWorkIntent(
     removeStore(c.store, "energy", buildEffect);
     world.factions[c.ownerId].ledger.buildEnergySpent += buildEffect;
     site.progress += boostedEffect;
-    world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, toId: site.id, fromX: c.pos.x, fromY: c.pos.y, toX: site.pos.x, toY: site.pos.y, kind: "build", amount: boostedEffect });
+    world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, fromOwner: c.ownerId, toId: site.id, fromX: c.pos.x, fromY: c.pos.y, toX: site.pos.x, toY: site.pos.y, kind: "build", amount: boostedEffect });
     logEvent(world, c.pos.roomName, C.EVENT_BUILD, c.id, { targetId: site.id, amount: boostedEffect, energySpent: buildEffect });
     if (site.progress >= site.progressTotal) {
       const ctrl = idx.controllersByRoom.get(site.pos.roomName);
@@ -2162,6 +2181,7 @@ function resolveWorkIntent(
       idx.addStructure(newStruct);
       if (site.structureType === "container" && onContainerBuilt) onContainerBuilt(id);
       if (site.structureType === "road" && onRoadBuilt) onRoadBuilt(id);
+      if (onStructureBuilt) onStructureBuilt(id);
       world.factions[c.ownerId].ledger.structuresBuilt++;
       delete world.constructionSites[site.id];
     }
@@ -2188,7 +2208,7 @@ function resolveWorkIntent(
     removeStore(c.store, "energy", repairCost);
     world.factions[c.ownerId].ledger.repairEnergySpent += repairCost;
     s.hits = Math.min(s.hitsMax, s.hits + boostedEffect);
-    world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, toId: s.id, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "repair", amount: boostedEffect });
+    world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, fromOwner: c.ownerId, toId: s.id, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "repair", amount: boostedEffect });
     logEvent(world, c.pos.roomName, C.EVENT_REPAIR, c.id, { targetId: s.id, amount: boostedEffect, energySpent: repairCost });
   } else if (it.kind === "dismantle") {
     let s = world.structures[it.args.targetId];
@@ -2215,7 +2235,7 @@ function resolveWorkIntent(
       if (!isWallFortified(s)) {
         s.hits -= actual;
         world.factions[c.ownerId].ledger.damageDealtStructures += actual;
-        world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, toId: s.id, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "dismantle", amount: actual });
+        world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, fromOwner: c.ownerId, toId: s.id, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "dismantle", amount: actual });
         logEvent(world, c.pos.roomName, C.EVENT_ATTACK, c.id, { targetId: s.id, attackType: C.EVENT_ATTACK_TYPE_DISMANTLE, damage: actual });
         if (s.hits <= 0) destroyStructure(world, idx, s);
       }
@@ -3044,6 +3064,7 @@ function resolveNukeImpact(
   preTombstones?: Set<string> | null,
   preRuins?: Set<string> | null,
   killedByNukePcIds?: Set<string> | null,
+  newlyBuiltStructureIds?: Set<string> | null,
 ): void {
   const rn = pos.roomName;
 
@@ -3077,13 +3098,23 @@ function resolveNukeImpact(
     const effectiveRoom = preInterRoomByCreep?.get(id) ?? c.pos.roomName;
     if (effectiveRoom !== rn) continue;
     if (activeTestMutation === "c8_nuke_leaves_tombstone") {
-      killCreep(world, idx, c, C.CREEP_CORPSE_RATE, undefined, "killed");
+      killCreep(world, idx, c, C.CREEP_CORPSE_RATE, undefined, "nuke");
     } else {
       const f = world.factions[c.ownerId];
       if (f && c.ownerId !== "Invader" && c.ownerId !== "Source Keeper") {
         f.ledger.creepsLost++;
         f.ledger.creepsKilled++;
       }
+      world.lastDeaths.push({
+        tick: world.time,
+        id: c.id,
+        name: c.name,
+        owner: c.ownerId,
+        room: rn,
+        x: c.pos.x,
+        y: c.pos.y,
+        cause: "nuke",
+      });
       logEvent(world, rn, C.EVENT_OBJECT_DESTROYED, c.id, { type: "creep" });
       delete world.creeps[id];
     }
@@ -3100,6 +3131,7 @@ function resolveNukeImpact(
 
   // 4. Cancel spawn.spawning for all spawns in room (nukes/tick.js:32-36)
   for (const id in world.structures) {
+    if (newlyBuiltStructureIds && newlyBuiltStructureIds.has(id)) continue;
     const s = world.structures[id];
     if (s.pos.roomName === rn && s.structureType === "spawn" && s.spawning != null) {
       s.spawning = null;
@@ -3110,6 +3142,7 @@ function resolveNukeImpact(
   const roomStructs: StructureState[] = [];
   let ctrl: StructureState | undefined;
   for (const id in world.structures) {
+    if (newlyBuiltStructureIds && newlyBuiltStructureIds.has(id)) continue;
     const s = world.structures[id];
     if (s.pos.roomName !== rn) continue;
     if (s.structureType === "controller") {

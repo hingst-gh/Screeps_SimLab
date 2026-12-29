@@ -321,6 +321,7 @@ export type CombatBeamKind =
 export interface CombatBeam {
   roomName: string;
   fromId?: string;
+  fromOwner?: string;
   toId?: string;
   fromX: number;
   fromY: number;
@@ -329,6 +330,34 @@ export interface CombatBeam {
   kind: CombatBeamKind;
   amount?: number;
   color?: string;
+}
+
+export type CreepDeathCause = "killed" | "expired" | "recycled" | "suicide" | "nuke";
+
+export interface CreepDamageHistoryTick {
+  tick: number;
+  tower: Record<string, number>;
+  melee: Record<string, number>;
+  ranged: Record<string, number>;
+  heal: number;
+}
+
+export interface CreepDeathRecord {
+  tick: number;
+  id: string;
+  name: string;
+  owner: string;
+  room: string;
+  x: number;
+  y: number;
+  cause: CreepDeathCause;
+  recentCombat?: CreepDamageHistoryTick[];
+  damageBySource?: {
+    tower: Record<string, number>;
+    melee: Record<string, number>;
+    ranged: Record<string, number>;
+  };
+  healingReceived?: number;
 }
 
 export type RoomStatusValue = "normal" | "closed" | "novice" | "respawn";
@@ -389,6 +418,7 @@ export interface WorldState {
   marketOrders: Record<string, MarketOrderState>;
   transactions: MarketTransactionState[];
   lastBeams: CombatBeam[];
+  lastDeaths: CreepDeathRecord[];
   intents: IntentRecord[];
   intentSeq: number;
 }
@@ -505,6 +535,7 @@ export function createWorldState(
     marketOrders: {},
     transactions: [],
     lastBeams: [],
+    lastDeaths: [],
     intents: [],
     intentSeq: 0,
   };

@@ -733,6 +733,12 @@ export class EventScheduler {
   private incomeRules: IncomeRuleState[] = [];
   private reinforcementRules: ReinforcementRuleState[] = [];
   private repeatingWaves: RepeatingWaveState[] = [];
+  private repeatingConsoles: Array<{
+    ev: Extract<ScriptedEvent, { console: string }>;
+    nextTick: number;
+    runsDone: number;
+    exhausted: boolean;
+  }> = [];
   private pendingEdgeQueue: QueuedWaveCreep[] = [];
   private pendingPowerCreepQueue: QueuedPowerCreep[] = [];
   private defaultRoomName: string;
@@ -795,6 +801,23 @@ export class EventScheduler {
           exhausted: false,
         });
         if (shiftedTick > this.maxWaveTick) this.maxWaveTick = shiftedTick;
+        continue;
+      }
+      if ((rawEv.kind === "console" || "console" in rawEv) && rawEv.repeatEvery !== undefined && rawEv.repeatEvery >= 1) {
+        const ev: Extract<ScriptedEvent, { console: string }> =
+          offset > 0
+            ? {
+                ...rawEv,
+                tick: shiftedTick,
+                ...(rawEv.untilTick !== undefined ? { untilTick: rawEv.untilTick + offset } : {}),
+              }
+            : rawEv;
+        this.repeatingConsoles.push({
+          ev,
+          nextTick: shiftedTick,
+          runsDone: 0,
+          exhausted: false,
+        });
         continue;
       }
       const ev = offset > 0 ? ({ ...rawEv, tick: shiftedTick } as ScriptedEvent) : rawEv;
@@ -1333,7 +1356,70 @@ export class EventScheduler {
     return true;
   }
 
-  processTick(world: WorldState, driversByFaction: Map<string, BotDriver>): string[] {
+  private collectDueRepeatingConsoles(tick: number): Array<Extract<ScriptedEvent, { console: string }>> {
+    const out: Array<Extract<ScriptedEvent, { console: string }>> = [];
+    for (let i = 0; i < this.repeatingConsoles.length; i++) {
+      const state = this.repeatingConsoles[i];
+      if (state.exhausted) continue;
+      const ev = state.ev;
+      if (ev.repeatCount !== undefined && state.runsDone >= ev.repeatCount) {
+        state.exhausted = true;
+        continue;
+      }
+      if (ev.untilTick !== undefined && tick > ev.untilTick) {
+        state.exhausted = true;
+        continue;
+      }
+      if (tick < state.nextTick) continue;
+      out.push(ev);
+      state.runsDone++;
+      state.nextTick = tick + Math.max(1, Math.floor(ev.repeatEvery!));
+      if (
+        (ev.repeatCount !== undefined && state.runsDone >= ev.repeatCount) ||
+        (ev.untilTick !== undefined && state.nextTick > ev.untilTick)
+      ) {
+        state.exhausted = true;
+      }
+    }
+    return out;
+  }
+
+  private runConsoleEventSync(
+    world: WorldState,
+    ev: Extract<ScriptedEvent, { console: string }>,
+    driversByFaction: Map<string, BotDriver>,
+    errors: string[],
+  ): void {
+    const drv = driversByFaction.get(ev.seat);
+    if (!drv || typeof drv.evalConsole !== "function") {
+      const err = `t=${world.time} console [${ev.seat}]: seat does not support console evaluation`;
+      this.consoleResults.push({ tick: world.time, seat: ev.seat, code: ev.console, ok: false, error: err });
+      errors.push(err);
+      return;
+    }
+    const prevLogLen = world.factions[ev.seat]?.botConsoleLogs.length ?? 0;
+    const res = drv.evalConsole(ev.console, world);
+    if (res && typeof (res as any).then === "function") {
+      errors.push(`t=${world.time} console [${ev.seat}]: async seat requires processTickAsync`);
+      return;
+    }
+    const syncRes = res as { ok: boolean; value?: any; error?: string };
+    const logs = world.factions[ev.seat]?.botConsoleLogs.slice(prevLogLen) ?? [];
+    this.consoleResults.push({
+      tick: world.time,
+      seat: ev.seat,
+      code: ev.console,
+      ok: syncRes.ok,
+      value: sanitizeConsoleValue(syncRes.value),
+      error: syncRes.error,
+      logs,
+    });
+    if (!syncRes.ok) {
+      errors.push(`t=${world.time} console [${ev.seat}]: ${syncRes.error ?? "unknown error"}`);
+    }
+  }
+
+  processTick(world: WorldState, driversByFaction: Map<string, BotDriver>, opts?: { skipRepeatingConsoles?: boolean }): string[] {
     const errors: string[] = [];
     const due = this.eventsByTick.get(world.time);
 
@@ -1476,35 +1562,17 @@ export class EventScheduler {
       }
 
       if (ev.kind === "console" || "console" in ev) {
-        const drv = driversByFaction.get(ev.seat);
-        if (!drv || typeof drv.evalConsole !== "function") {
-          const err = `t=${world.time} console [${ev.seat}]: seat does not support console evaluation`;
-          this.consoleResults.push({ tick: world.time, seat: ev.seat, code: ev.console, ok: false, error: err });
-          errors.push(err);
-          continue;
-        }
-        const prevLogLen = world.factions[ev.seat]?.botConsoleLogs.length ?? 0;
-        const res = drv.evalConsole(ev.console, world);
-        if (res && typeof (res as any).then === "function") {
-          errors.push(`t=${world.time} console [${ev.seat}]: async seat requires processTickAsync`);
-          continue;
-        }
-        const syncRes = res as { ok: boolean; value?: any; error?: string };
-        const logs = world.factions[ev.seat]?.botConsoleLogs.slice(prevLogLen) ?? [];
-        this.consoleResults.push({
-          tick: world.time,
-          seat: ev.seat,
-          code: ev.console,
-          ok: syncRes.ok,
-          value: sanitizeConsoleValue(syncRes.value),
-          error: syncRes.error,
-          logs,
-        });
-        if (!syncRes.ok) {
-          errors.push(`t=${world.time} console [${ev.seat}]: ${syncRes.error ?? "unknown error"}`);
-        }
+        this.runConsoleEventSync(world, ev, driversByFaction, errors);
         continue;
       }
+      }
+    }
+
+    // 3b. Process due repeating console events (sync path).
+    if (!opts?.skipRepeatingConsoles && this.repeatingConsoles.length > 0) {
+      const repDue = this.collectDueRepeatingConsoles(world.time);
+      for (const ev of repDue) {
+        this.runConsoleEventSync(world, ev, driversByFaction, errors);
       }
     }
 
@@ -1677,19 +1745,28 @@ export class EventScheduler {
 
   async processTickAsync(world: WorldState, driversByFaction: Map<string, BotDriver>): Promise<string[]> {
     const due = this.eventsByTick.get(world.time);
-    const asyncConsoles = due ? due.filter((e): e is { tick: number; kind?: "console"; seat: string; console: string } => {
+    const repDue = this.repeatingConsoles.length > 0 ? this.collectDueRepeatingConsoles(world.time) : [];
+    const oneShotAsync = due ? due.filter((e): e is Extract<ScriptedEvent, { console: string }> => {
       if (e.kind !== "console" && !("console" in e)) return false;
       const drv = driversByFaction.get(e.seat);
       return Boolean(drv?.isAsync);
     }) : [];
-    if (asyncConsoles.length === 0) {
-      return this.processTick(world, driversByFaction);
+    const repAsync = repDue.filter((e) => Boolean(driversByFaction.get(e.seat)?.isAsync));
+    const repSync = repDue.filter((e) => !driversByFaction.get(e.seat)?.isAsync);
+
+    let errors: string[];
+    if (oneShotAsync.length === 0) {
+      errors = this.processTick(world, driversByFaction, { skipRepeatingConsoles: true });
+    } else {
+      const nonAsync = due!.filter((e) => !oneShotAsync.includes(e as any));
+      this.eventsByTick.set(world.time, nonAsync);
+      errors = this.processTick(world, driversByFaction, { skipRepeatingConsoles: true });
+      this.eventsByTick.set(world.time, due!);
     }
-    const nonAsync = due!.filter((e) => !asyncConsoles.includes(e as any));
-    this.eventsByTick.set(world.time, nonAsync);
-    const errors = this.processTick(world, driversByFaction);
-    this.eventsByTick.set(world.time, due!);
-    for (const ev of asyncConsoles) {
+    for (const ev of repSync) {
+      this.runConsoleEventSync(world, ev, driversByFaction, errors);
+    }
+    for (const ev of [...oneShotAsync, ...repAsync]) {
       const drv = driversByFaction.get(ev.seat)!;
       const prevLogLen = world.factions[ev.seat]?.botConsoleLogs.length ?? 0;
       const res = await drv.evalConsole!(ev.console, world);

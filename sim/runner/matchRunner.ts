@@ -10,6 +10,10 @@ import {
   createWorldState,
   isFriendly,
   spawnCreepRecord,
+  type CombatBeam,
+  type CreepDamageHistoryTick,
+  type CreepDeathCause,
+  type CreepDeathRecord,
   type WorldState,
 } from "../engine/worldState.ts";
 import { getAdjacentRoomName, getRoomLinearDistance } from "../engine/coords.ts";
@@ -249,6 +253,7 @@ export interface MatchResult {
   loadedStamp?: StampedLoadInfo;
   terrainStitches?: TerrainStitchReport[];
   seatStats: Record<string, SeatSiegeStats>;
+  deaths: CreepDeathRecord[];
   recordPath?: string;
   breachTick?: number | null;
   coreLostTick?: number | null;
@@ -1075,6 +1080,84 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const ruleDiffs: RuleDiff[] = [];
   let ruleDiffsTotalCount = 0;
   const lastShadowDiffVal = new Map<string, string>();
+  const deaths: CreepDeathRecord[] = [];
+  const creepCombatHistory = new Map<string, CreepDamageHistoryTick[]>();
+
+  const recordCombatBeamsForTick = (
+    beams: CombatBeam[],
+    resolvedTick: number,
+    validCreepIds: Set<string>,
+  ) => {
+    const perCreep = new Map<string, CreepDamageHistoryTick>();
+    const ensureEntry = (cid: string): CreepDamageHistoryTick => {
+      let e = perCreep.get(cid);
+      if (!e) {
+        e = { tick: resolvedTick, tower: {}, melee: {}, ranged: {}, heal: 0 };
+        perCreep.set(cid, e);
+      }
+      return e;
+    };
+    for (let i = 0; i < beams.length; i++) {
+      const b = beams[i];
+      if (!b.toId || !validCreepIds.has(b.toId)) continue;
+      const amt = typeof b.amount === "number" ? b.amount : 0;
+      if (amt <= 0) continue;
+      const srcOwner = b.fromOwner ?? "unknown";
+      if (b.kind === "tower_attack") {
+        const e = ensureEntry(b.toId);
+        e.tower[srcOwner] = (e.tower[srcOwner] ?? 0) + amt;
+      } else if (b.kind === "attack") {
+        const e = ensureEntry(b.toId);
+        e.melee[srcOwner] = (e.melee[srcOwner] ?? 0) + amt;
+      } else if (b.kind === "ranged" || b.kind === "ranged_mass") {
+        const e = ensureEntry(b.toId);
+        e.ranged[srcOwner] = (e.ranged[srcOwner] ?? 0) + amt;
+      } else if (b.kind === "heal" || b.kind === "ranged_heal" || b.kind === "tower_heal") {
+        const e = ensureEntry(b.toId);
+        e.heal += amt;
+      }
+    }
+    const minTick = resolvedTick - 2;
+    for (const [cid, entry] of perCreep.entries()) {
+      let hist = creepCombatHistory.get(cid);
+      if (!hist) {
+        hist = [];
+        creepCombatHistory.set(cid, hist);
+      }
+      hist.push(entry);
+      while (hist.length > 0 && hist[0].tick < minTick) hist.shift();
+    }
+  };
+
+  const attachRecentCombatAndPush = (d: CreepDeathRecord) => {
+    if (d.cause === "killed") {
+      const rawHist = creepCombatHistory.get(d.id) ?? [];
+      const hist = rawHist.filter((h) => h.tick >= d.tick - 2 && h.tick <= d.tick);
+      const damageBySource: { tower: Record<string, number>; melee: Record<string, number>; ranged: Record<string, number> } = {
+        tower: {},
+        melee: {},
+        ranged: {},
+      };
+      let healingReceived = 0;
+      for (const h of hist) {
+        for (const [k, v] of Object.entries(h.tower)) damageBySource.tower[k] = (damageBySource.tower[k] ?? 0) + v;
+        for (const [k, v] of Object.entries(h.melee)) damageBySource.melee[k] = (damageBySource.melee[k] ?? 0) + v;
+        for (const [k, v] of Object.entries(h.ranged)) damageBySource.ranged[k] = (damageBySource.ranged[k] ?? 0) + v;
+        healingReceived += h.heal;
+      }
+      d.recentCombat = hist.map((h) => ({
+        tick: h.tick,
+        tower: { ...h.tower },
+        melee: { ...h.melee },
+        ranged: { ...h.ranged },
+        heal: h.heal,
+      }));
+      d.damageBySource = damageBySource;
+      d.healingReceived = healingReceived;
+    }
+    creepCombatHistory.delete(d.id);
+    deaths.push(d);
+  };
   const hostileFactions = spec.factions.filter((f) => !isFriendly(world, defenderId, f.id));
   const primaryAttackerId = spec.factions.find((f) => f.id === "red")?.id ?? hostileFactions[0]?.id ?? "red";
 
@@ -2128,7 +2211,17 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
             return true;
           }
           const eStart = performance.now();
+          const preFastCreepIds = new Set<string>(Object.keys(world.creeps));
+          const resolvedTickFast = world.time;
           resolveTick(world);
+          if (world.lastBeams.length > 0) {
+            recordCombatBeamsForTick(world.lastBeams, resolvedTickFast, preFastCreepIds);
+          }
+          if (world.lastDeaths.length > 0) {
+            for (let di = 0; di < world.lastDeaths.length; di++) {
+              attachRecentCombatAndPush(world.lastDeaths[di]);
+            }
+          }
           engineTimeMs += performance.now() - eStart;
           return afterTickBookkeeping(t);
         },
@@ -2225,50 +2318,82 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
             }
           }
           world.lastBeams = [];
+          const preRefCreeps = new Map<string, { name: string; ownerId: string; room: string; x: number; y: number; ttl: number }>();
+          const preNukeRooms = new Set<string>();
+          for (const id in world.nukes) {
+            if (world.nukes[id].timeToLand === 1) preNukeRooms.add(world.nukes[id].pos.roomName);
+          }
           const refResults: Array<{
             rn: string;
             refObjects: Record<string, any>;
             eventLog: any[];
-            preObjMeta: Map<string, { x: number; y: number; type: string }>;
+            preObjMeta: Map<string, { x: number; y: number; type: string; owner?: string }>;
           }> = [];
           for (const rn of activeRooms) {
-            const preObjMeta = new Map<string, { x: number; y: number; type: string }>();
-            if (recorder) {
-              for (const id in world.creeps) {
-                const c = world.creeps[id];
-                if (c.pos.roomName === rn) preObjMeta.set(id, { x: c.pos.x, y: c.pos.y, type: "creep" });
-              }
-              for (const id in world.powerCreeps) {
-                const pc = world.powerCreeps[id];
-                if (pc.pos && pc.pos.roomName === rn) preObjMeta.set(id, { x: pc.pos.x, y: pc.pos.y, type: "powerCreep" });
-              }
-              for (const id in world.structures) {
-                const s = world.structures[id];
-                if (s.pos.roomName === rn) preObjMeta.set(id, { x: s.pos.x, y: s.pos.y, type: s.structureType });
-              }
-              for (const id in world.constructionSites) {
-                const cs = world.constructionSites[id];
-                if (cs.pos.roomName === rn) preObjMeta.set(id, { x: cs.pos.x, y: cs.pos.y, type: "constructionSite" });
+            const preObjMeta = new Map<string, { x: number; y: number; type: string; owner?: string }>();
+            for (const id in world.creeps) {
+              const c = world.creeps[id];
+              if (c.pos.roomName === rn) {
+                preObjMeta.set(id, { x: c.pos.x, y: c.pos.y, type: "creep", owner: c.ownerId });
+                preRefCreeps.set(id, { name: c.name, ownerId: c.ownerId, room: rn, x: c.pos.x, y: c.pos.y, ttl: c.ticksToLive });
               }
             }
+            for (const id in world.powerCreeps) {
+              const pc = world.powerCreeps[id];
+              if (pc.pos && pc.pos.roomName === rn) preObjMeta.set(id, { x: pc.pos.x, y: pc.pos.y, type: "powerCreep", owner: pc.ownerId });
+            }
+            for (const id in world.structures) {
+              const s = world.structures[id];
+              if (s.pos.roomName === rn) preObjMeta.set(id, { x: s.pos.x, y: s.pos.y, type: s.structureType, owner: s.ownerId });
+            }
+            for (const id in world.constructionSites) {
+              const cs = world.constructionSites[id];
+              if (cs.pos.roomName === rn) preObjMeta.set(id, { x: cs.pos.x, y: cs.pos.y, type: "constructionSite", owner: cs.ownerId });
+            }
             const refObjects = await runRefereeTickForRoom(world, rn, intentsCopy);
-            const eventLog = recorder ? getLastRefereeEventLog() : [];
+            const eventLog = getLastRefereeEventLog();
             refResults.push({ rn, refObjects, eventLog, preObjMeta });
           }
           runRefereeMarketTick(refResults.map((r) => r.refObjects), world.time, Object.keys(world.rooms));
           runRefereePowerTick(refResults.map((r) => r.refObjects), world.time);
+          const resolvedTickRef = world.time;
           world.time += 1;
           const allInterRoom: InterRoomMove[] = [];
+          const validRefCreepIds = new Set<string>(preRefCreeps.keys());
           for (const { rn, refObjects, eventLog, preObjMeta } of refResults) {
             const moves = applyRefereeObjectsToWorld(world, rn, refObjects, intentsCopy);
             for (const m of moves) allInterRoom.push(m);
-            if (recorder && eventLog.length > 0) {
+            if (eventLog.length > 0) {
               if (world.rooms[rn]) world.rooms[rn].eventLog = eventLog;
               const beams = extractRefereeBeams(world, rn, preObjMeta, eventLog);
               for (let bi = 0; bi < beams.length; bi++) world.lastBeams.push(beams[bi]);
             }
           }
           if (allInterRoom.length > 0) applyInterRoomMoves(world, allInterRoom);
+          recordCombatBeamsForTick(world.lastBeams, resolvedTickRef, validRefCreepIds);
+          for (const [cid, pre] of preRefCreeps.entries()) {
+            if (world.creeps[cid]) continue;
+            let cause: CreepDeathCause = "killed";
+            if (intentsCopy.some((it) => it.kind === "suicide" && it.actorId === cid)) {
+              cause = "suicide";
+            } else if (intentsCopy.some((it) => it.kind === "recycle_creep" && it.args?.targetId === cid)) {
+              cause = "recycled";
+            } else if (preNukeRooms.has(pre.room)) {
+              cause = "nuke";
+            } else if (pre.ttl <= 1) {
+              cause = "expired";
+            }
+            attachRecentCombatAndPush({
+              tick: resolvedTickRef,
+              id: cid,
+              name: pre.name,
+              owner: pre.ownerId,
+              room: pre.room,
+              x: pre.x,
+              y: pre.y,
+              cause,
+            });
+          }
           for (const f of Object.values(world.factions)) f.rawMemorySetThisTick = false;
           resolveForeignSegments(world);
         } else {
@@ -2297,7 +2422,17 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
             shadowData = cloneActiveRoomsForShadow(world, activeRooms);
             intentsCopy = world.intents.slice();
           }
+          const preFastCreepIds = new Set<string>(Object.keys(world.creeps));
+          const resolvedTickFast = world.time;
           resolveTick(world);
+          if (world.lastBeams.length > 0) {
+            recordCombatBeamsForTick(world.lastBeams, resolvedTickFast, preFastCreepIds);
+          }
+          if (world.lastDeaths.length > 0) {
+            for (let di = 0; di < world.lastDeaths.length; di++) {
+              attachRecentCombatAndPush(world.lastDeaths[di]);
+            }
+          }
           if (shadowData) {
             const refResults: Array<{ rn: string; refObjects: Record<string, any> }> = [];
             for (const rn of Object.keys(shadowData.clone.rooms)) {
@@ -2592,7 +2727,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   }
 
   if (recorder) {
-    recorder.finish({ tick: world.time - 1, winner, outcome, terminationReason });
+    recorder.finish({ tick: world.time - 1, winner, outcome, terminationReason, deaths });
   }
 
   const samples = bL?.cpuSamplesMs ?? [];
@@ -2698,6 +2833,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       consoleResults: scheduler.consoleResults,
       flagsPlaced: scheduler.flagsPlaced,
       seatStats,
+      deaths,
       breachTick: firstBreachTick,
       firstRampartLostTick,
       firstLineRampartLostTick,
@@ -2751,6 +2887,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     remoteEnergyDelivered: scheduler.remoteEnergyDelivered,
     consoleResults: scheduler.consoleResults,
     seatStats,
+    deaths,
     ...(terrainStitches.length > 0 ? { terrainStitches } : {}),
     ...(recorder ? { recordPath: recorder.filePath } : {}),
     ...(savedStatePath ? { savedStatePath } : {}),

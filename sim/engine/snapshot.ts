@@ -222,6 +222,7 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
     marketOrders: deepClone(snap.marketOrders),
     transactions: deepClone(snap.transactions),
     lastBeams: deepClone(snap.lastBeams),
+    lastDeaths: [],
     intents: deepClone(snap.intents),
     intentSeq: snap.intentSeq,
   };

@@ -29,6 +29,12 @@ SCREEPS_TOKEN=... npm run sim -- import-room W1N1 --shard shard3 --split-rampart
 
 # Import a neutral N×N map section (odd size 1..9, default 5) into .sim-cache/maps/<neutralId>
 SCREEPS_TOKEN=... npm run sim -- import-map W1N1 --size 5 --shard shard3 --split-ramparts --with-foreign --with-creeps --with-memory
+
+# Trace matching creeps per tick from a recording (text or --json)
+npm run sim -- replay trace path/to/match.jsonl.gz --owner red [--name-match raider] [--room W2N2] --from 1 --to 200 [--every 1] [--json]
+
+# Inspect structure hits over time and totals by actor/action from a recording
+npm run sim -- replay structure path/to/match.jsonl.gz --room W2N2 --x 25 --y 22 [--from 1] [--to 200] [--json]
 ```
 
 ## Schema Overview
@@ -64,7 +70,7 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `stock` | `string \| string[]` | Preset name (`rcl8-boosted`, `rcl8-t2`, `rcl8-t1`, `rcl8-unboosted`, `rcl6-boosted`; aliases `rcl8`, `rcl8-t3`) and/or `key=value` overrides (e.g. `"rcl8-boosted,storage.energy=800000"`). |
 | `supply` | `DefenderSupplySpec` | Explicit `storage`, `terminal`, `towers`, `spawns`, `extensions`, `labs`, and `income` (`closed` or `remote`). |
 | `safeModes` | `number` | Overrides controller `safeModeAvailable`. When omitted, uses the base stamp file's value (default `1` for owned controllers). |
-| `events` | `ScriptedEvent[]` | Timed events: `spawn_wave` (supports `ownerId`/`seat`, `roomName`, `edge` or explicit `x`/`y`, `boosts`, `memory`, `repeatEvery`, `repeatCount`, `untilTick`, `respectSafeMode`, and `creeps` with `BodySpec` and per-creep `memory`/`boosts`), `spawn_power_creep`, `spawn_nuke`, `cut_remote_income`, `console`, `flag`. With `fromState`, event `tick` values are absolute `Game.time`. |
+| `events` | `ScriptedEvent[]` | Timed events: `spawn_wave` (supports `ownerId`/`seat`, `roomName`, `edge` or explicit `x`/`y`, `boosts`, `memory`, `repeatEvery`, `repeatCount`, `untilTick`, `respectSafeMode`, and `creeps` with `BodySpec` and per-creep `memory`/`boosts`), `spawn_power_creep`, `spawn_nuke`, `cut_remote_income`, `console` (supports optional `repeatEvery`, `repeatCount`, `untilTick`), `flag`. With `fromState`, event `tick` values are absolute `Game.time`. |
 | `reinforcements` | `WaveReinforcementSpec[]` | Dynamic wave spawner (`count`, `budget`, or `continuous`) with safe-mode waiting and target switching. |
 | `attackPlan` | `ScenarioAttackPlanSpec` | Declarative built-in attack plan (`planName`, `ownerId`, `defenderId`, `boostTier`, `size`, `waves`, `entryRank`, `seed`, etc.). |
 | `fromState` | `string` | Path to a saved `WorldSnapshot` JSON to resume/branch from (preserves rooms, structures, creeps, Memory, segments, RNG state). Event ticks and reported ticks remain absolute `Game.time`, while `maxTicks` counts ticks from the resume point. |
@@ -79,6 +85,8 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `measures` | `string[]` | Validated metric names (or dotted paths like `seatStats.blue.structuresLost`, `seatStats.blue.ownedRooms`, `seatStats.blue.firstLostTickByType.rampart`, `firstLostTickByType.rampart`, `samples.firstTileLostTick.<key>`, `samples.tileHits.<key>`, `samples.energyOverTime.<room>`, `finalStorageEnergy`, `finalSpawnEnergy`, `finalTowerEnergy`, `minStorageEnergy`, `minSpawnEnergy`, `minTowerEnergy`, `stateHash`, `roomsLoaded`, `roomsLoadedNames`) extracted into `measuredValues` and matrix summaries. Run `npm run sim -- measures` for the full list. |
 
 Note on console output: `--json` writes only JSON to stdout in both `fast` and `vm` modes. Per-seat bot logs are returned in `topRuns[].botConsoleBySeat`, event console logs in `topRuns[].consoleResults[].logs`, and `--console-out FILE` writes all console output to a file (JSON when ending in `.json`, otherwise line-formatted text).
+
+Note on `deaths`: every match result (plus `finalStatsJson`, `topRuns[].deaths` in `--json`, and the replay `end` record) includes `deaths[]` with `{ tick, id, name, owner, room, x, y, cause }` where `cause` is `"killed" | "expired" | "recycled" | "suicide" | "nuke"`. For `"killed"` creeps it also attaches `recentCombat` (last 3 ticks ending on `tick`, each `{ tick, tower, melee, ranged, heal }`), `damageBySource` (`{ tower, melee, ranged }` keyed by attacker owner), and `healingReceived`.
 
 ### `roomSpecs` Variants
 
@@ -609,3 +617,34 @@ File-swapping matrix example:
 ```
 
 Note: `siege-matrix` is a specialized preset on top of `ScenarioSpec` that adds weak-point rank sweeping, calibration rows, overlay geometry diagnostics, and holdout splits.
+
+## Replay Inspection (`replay trace` & `replay structure`)
+
+- **Trace matching creeps per tick:**
+  ```bash
+  npm run sim -- replay trace match.jsonl.gz --owner red --name-match squad_ --room W2N2 --from 1 --to 200 --every 1 [--json]
+  ```
+  Outputs each matching creep's `tick`, `room`, `(x, y)`, `hits`/`hitsMax`, `liveParts`, `did` (movement + actions), `took` (`tower`, `melee`, `ranged`, `totalDamage`, `heal`), and a `[DEAD]` row on the tick it disappears.
+
+- **Structure hits & actor totals on a tile:**
+  ```bash
+  npm run sim -- replay structure match.jsonl.gz --room W2N2 --x 25 --y 22 --from 1 --to 200 [--json]
+  ```
+  Outputs structures seen on `(room, x, y)`, hits over time (`history`), `totalsByAction` (`dismantle`, `ranged`, `melee`, `towerAttack`, `towerRepair`, `builderRepair`), and `totalsByActor` (resolved actor name, owner, damage, and repair totals).
+
+## Repeating `console` Events
+
+`console` events accept optional `repeatEvery`, `repeatCount`, and `untilTick` fields (same semantics as `spawn_wave`, shifted automatically by `warmupTicks`):
+
+```json
+{
+  "tick": 20,
+  "kind": "console",
+  "seat": "blue",
+  "console": "console.log(Game.time, Object.keys(Game.creeps).length);",
+  "repeatEvery": 20,
+  "repeatCount": 10,
+  "untilTick": 200
+}
+```
+

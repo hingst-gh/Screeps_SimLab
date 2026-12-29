@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { encodeTerrain } from "../maps/mapGenerator.ts";
-import { isFriendly, type WorldState } from "../engine/worldState.ts";
+import { isFriendly, type CreepDeathRecord, type WorldState } from "../engine/worldState.ts";
 import { resolveBotEntry, type BotDriver } from "../runtime/botDrivers.ts";
 import type { ScenarioSpec } from "../scenarios/types.ts";
 
@@ -99,6 +99,7 @@ export interface ReplayAction {
   kind: string;
   room: string;
   fromId?: string;
+  fromOwner?: string;
   toId?: string;
   fromX: number;
   fromY: number;
@@ -132,6 +133,7 @@ export interface ReplayEndRecord {
   winner: string;
   outcome: string;
   terminationReason: string;
+  deaths?: CreepDeathRecord[];
 }
 
 export interface LoadedReplay {
@@ -497,6 +499,7 @@ export class MatchRecorder {
         toY: b.toY,
       };
       if (b.fromId) act.fromId = b.fromId;
+      if (b.fromOwner) act.fromOwner = b.fromOwner;
       if (b.toId) act.toId = b.toId;
       if (b.amount !== undefined) act.amount = b.amount;
       actions.push(act);
@@ -529,7 +532,7 @@ export class MatchRecorder {
     if (this.buffer.length >= 25) this.flush();
   }
 
-  finish(summary: { tick: number; winner: string; outcome: string; terminationReason: string }): void {
+  finish(summary: { tick: number; winner: string; outcome: string; terminationReason: string; deaths?: CreepDeathRecord[] }): void {
     if (this.closed || this.ended) return;
     this.ended = true;
     const endRec: ReplayEndRecord = {
@@ -538,6 +541,7 @@ export class MatchRecorder {
       winner: summary.winner,
       outcome: summary.outcome,
       terminationReason: summary.terminationReason,
+      ...(summary.deaths ? { deaths: summary.deaths } : {}),
     };
     this.buffer.push(JSON.stringify(endRec));
     this.flush();

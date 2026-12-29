@@ -141,7 +141,15 @@ export type ScriptedEvent =
       y: number;
       timeToLand: number;
     }
-  | { tick: number; kind?: "console"; seat: string; console: string }
+  | {
+      tick: number;
+      kind?: "console";
+      seat: string;
+      console: string;
+      repeatEvery?: number;
+      repeatCount?: number;
+      untilTick?: number;
+    }
   | {
       tick: number;
       kind?: "flag";

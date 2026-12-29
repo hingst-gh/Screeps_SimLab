@@ -266,7 +266,7 @@ const EVENT_KEYS: Record<string, ReadonlySet<string>> = {
   ]),
   spawn_power_creep: new Set(["tick", "kind", "ownerId", "seat", "roomName", "name", "className", "level", "x", "y", "edge", "nearPos", "ops", "powers"]),
   spawn_nuke: new Set(["tick", "kind", "ownerId", "seat", "roomName", "launchRoomName", "x", "y", "timeToLand"]),
-  console: new Set(["tick", "kind", "seat", "console"]),
+  console: new Set(["tick", "kind", "seat", "console", "repeatEvery", "repeatCount", "untilTick"]),
   flag: new Set(["tick", "kind", "seat", "flag"]),
 };
 const FLAG_KEYS = new Set(["name", "room", "x", "y", "color", "secondaryColor"]);
@@ -590,6 +590,16 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
         }
       } else if (effKind === "spawn_power_creep") {
         if (isPlainObject(ev.nearPos)) assertKnownKeys(ev.nearPos, POS_XY_KEYS, `${ep}.nearPos`);
+      } else if (effKind === "console") {
+        if (ev.repeatEvery !== undefined && (!Number.isInteger(ev.repeatEvery) || ev.repeatEvery < 1)) {
+          throw new Error(`Invalid '${ep}.repeatEvery': '${String(ev.repeatEvery)}' (expected integer >= 1)`);
+        }
+        if (ev.repeatCount !== undefined && (!Number.isInteger(ev.repeatCount) || ev.repeatCount < 1)) {
+          throw new Error(`Invalid '${ep}.repeatCount': '${String(ev.repeatCount)}' (expected integer >= 1)`);
+        }
+        if (ev.untilTick !== undefined && (!Number.isInteger(ev.untilTick) || ev.untilTick < 1)) {
+          throw new Error(`Invalid '${ep}.untilTick': '${String(ev.untilTick)}' (expected integer >= 1)`);
+        }
       } else if (effKind === "flag" && isPlainObject(ev.flag)) {
         assertKnownKeys(ev.flag, FLAG_KEYS, `${ep}.flag`);
       }

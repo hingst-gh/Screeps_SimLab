@@ -699,22 +699,22 @@ export function getLastRefereeEventLog(): any[] {
 export function extractRefereeBeams(
   world: WorldState,
   roomName: string,
-  preObjMeta: Map<string, { x: number; y: number; type: string }>,
+  preObjMeta: Map<string, { x: number; y: number; type: string; owner?: string }>,
   eventLog: any[],
 ): CombatBeam[] {
   const out: CombatBeam[] = [];
-  const lookup = (id: string | undefined): { x: number; y: number; type: string } | undefined => {
+  const lookup = (id: string | undefined): { x: number; y: number; type: string; owner?: string } | undefined => {
     if (!id) return undefined;
     const pre = preObjMeta.get(id);
     if (pre) return pre;
     const c = world.creeps[id];
-    if (c) return { x: c.pos.x, y: c.pos.y, type: "creep" };
+    if (c) return { x: c.pos.x, y: c.pos.y, type: "creep", owner: c.ownerId };
     const pc = world.powerCreeps[id];
-    if (pc && pc.pos) return { x: pc.pos.x, y: pc.pos.y, type: "powerCreep" };
+    if (pc && pc.pos) return { x: pc.pos.x, y: pc.pos.y, type: "powerCreep", owner: pc.ownerId };
     const s = world.structures[id];
-    if (s) return { x: s.pos.x, y: s.pos.y, type: s.structureType };
+    if (s) return { x: s.pos.x, y: s.pos.y, type: s.structureType, owner: s.ownerId };
     const cs = world.constructionSites[id];
-    if (cs) return { x: cs.pos.x, y: cs.pos.y, type: "constructionSite" };
+    if (cs) return { x: cs.pos.x, y: cs.pos.y, type: "constructionSite", owner: cs.ownerId };
     return undefined;
   };
   for (let i = 0; i < eventLog.length; i++) {
@@ -751,6 +751,7 @@ export function extractRefereeBeams(
       out.push({
         roomName,
         fromId: ev.objectId,
+        ...(from.owner ? { fromOwner: from.owner } : {}),
         toId: targetId,
         fromX: from.x,
         fromY: from.y,

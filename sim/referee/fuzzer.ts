@@ -455,6 +455,14 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
 
     const t1 = new Uint8Array(2500);
     const t2 = new Uint8Array(2500);
+    for (let k = 0; k < 50; k++) {
+      t1[k] = 1;            // W1N1 y=0 (N -> W1N2 missing)
+      t1[49 * 50 + k] = 1;  // W1N1 y=49 (S -> W1N0 missing)
+      t1[k * 50] = 1;       // W1N1 x=0 (W -> W2N1 missing)
+      t2[k] = 1;            // W0N1 y=0 (N -> W0N2 missing)
+      t2[49 * 50 + k] = 1;  // W0N1 y=49 (S -> W0N0 missing)
+      t2[k * 50 + 49] = 1;  // W0N1 x=49 (E -> E0N1 missing)
+    }
     for (let i = 0; i < 6; i++) {
       const wx = 8 + Math.floor(rng() * 10);
       const wy = 8 + Math.floor(rng() * 10);
