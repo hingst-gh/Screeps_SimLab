@@ -153,6 +153,9 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
       scenario_json: scenarioObj !== undefined ? JSON.stringify(scenarioObj) : null,
     });
     opts.db.insertTimeseriesBatch(runId, r.timeseries);
+    if (r.roomEconomy && r.roomEconomy.length > 0) {
+      opts.db.insertRoomEconomyPeriodsBatch(runId, r.roomEconomy);
+    }
     if (r.ruleDiffs.length > 0) {
       opts.db.insertRuleDiffsBatch(runId, r.ruleDiffs);
     }

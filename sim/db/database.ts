@@ -297,6 +297,27 @@ export class SimDatabase {
         svg_path TEXT NOT NULL,
         FOREIGN KEY (run_id) REFERENCES runs(id)
       );
+
+      CREATE TABLE IF NOT EXISTS room_economy_periods (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        room_name TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        period_start INTEGER NOT NULL,
+        period_end INTEGER NOT NULL,
+        energy_harvested INTEGER NOT NULL,
+        spawn_energy_spent INTEGER NOT NULL,
+        build_energy_spent INTEGER NOT NULL,
+        upgrade_energy_spent INTEGER NOT NULL,
+        repair_energy_spent INTEGER NOT NULL,
+        storage_energy INTEGER NOT NULL,
+        storage_total INTEGER NOT NULL,
+        storage_contents_json TEXT NOT NULL,
+        creep_count INTEGER NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES runs(id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_room_economy_run ON room_economy_periods(run_id, room_name, period_end);
     `);
 
     // Add columns safely if opening an older DB
@@ -513,6 +534,111 @@ export class SimDatabase {
     }
   }
 
+  insertRoomEconomyPeriodsBatch(
+    runId: number,
+    rows: Array<{
+      roomName: string;
+      ownerId: string;
+      periodStart: number;
+      periodEnd: number;
+      energyHarvested: number;
+      spawnEnergySpent: number;
+      buildEnergySpent: number;
+      upgradeEnergySpent: number;
+      repairEnergySpent: number;
+      storageEnergy: number;
+      storageTotal: number;
+      storageContents: Record<string, number>;
+      creepCount: number;
+    }>,
+  ): void {
+    if (rows.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO room_economy_periods (
+        run_id, room_name, owner_id, period_start, period_end,
+        energy_harvested, spawn_energy_spent, build_energy_spent,
+        upgrade_energy_spent, repair_energy_spent,
+        storage_energy, storage_total, storage_contents_json, creep_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const r of rows) {
+        stmt.run(
+          runId,
+          r.roomName,
+          r.ownerId,
+          r.periodStart,
+          r.periodEnd,
+          r.energyHarvested,
+          r.spawnEnergySpent,
+          r.buildEnergySpent,
+          r.upgradeEnergySpent,
+          r.repairEnergySpent,
+          r.storageEnergy,
+          r.storageTotal,
+          JSON.stringify(r.storageContents ?? {}),
+          r.creepCount,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  getRoomEconomyPeriods(runId: number): Array<{
+    roomName: string;
+    ownerId: string;
+    periodStart: number;
+    periodEnd: number;
+    energyHarvested: number;
+    spawnEnergySpent: number;
+    buildEnergySpent: number;
+    upgradeEnergySpent: number;
+    repairEnergySpent: number;
+    storageEnergy: number;
+    storageTotal: number;
+    storageContents: Record<string, number>;
+    creepCount: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT room_name, owner_id, period_start, period_end,
+                energy_harvested, spawn_energy_spent, build_energy_spent,
+                upgrade_energy_spent, repair_energy_spent,
+                storage_energy, storage_total, storage_contents_json, creep_count
+         FROM room_economy_periods
+         WHERE run_id = ?
+         ORDER BY room_name, period_end`,
+      )
+      .all(runId) as any[];
+    return rows.map((r) => {
+      let storageContents: Record<string, number> = {};
+      try {
+        storageContents = JSON.parse(r.storage_contents_json || "{}");
+      } catch {
+        storageContents = {};
+      }
+      return {
+        roomName: String(r.room_name),
+        ownerId: String(r.owner_id),
+        periodStart: Number(r.period_start),
+        periodEnd: Number(r.period_end),
+        energyHarvested: Number(r.energy_harvested),
+        spawnEnergySpent: Number(r.spawn_energy_spent),
+        buildEnergySpent: Number(r.build_energy_spent),
+        upgradeEnergySpent: Number(r.upgrade_energy_spent),
+        repairEnergySpent: Number(r.repair_energy_spent),
+        storageEnergy: Number(r.storage_energy),
+        storageTotal: Number(r.storage_total),
+        storageContents,
+        creepCount: Number(r.creep_count),
+      };
+    });
+  }
+
   insertSnapshot(opts: {
     runId: number;
     tick: number;
@@ -534,7 +660,8 @@ export class SimDatabase {
     if (!run) return null;
     const snapshots = this.db.prepare("SELECT * FROM snapshots WHERE run_id = ? ORDER BY tick").all(runId);
     const ruleDiffs = this.db.prepare("SELECT * FROM rule_diffs WHERE run_id = ? ORDER BY tick").all(runId);
-    return { ...run, snapshots, ruleDiffs };
+    const roomEconomy = this.getRoomEconomyPeriods(runId);
+    return { ...run, snapshots, ruleDiffs, roomEconomy };
   }
 
   queryRuns(opts: {
@@ -767,6 +894,37 @@ export function mergeMultipleDatabases(
           pngPath: s.png_path,
           svgPath: s.svg_path,
         });
+      }
+      const econRows = src.runRawReadOnlyQuery(
+        `SELECT room_name, owner_id, period_start, period_end,
+                energy_harvested, spawn_energy_spent, build_energy_spent,
+                upgrade_energy_spent, repair_energy_spent,
+                storage_energy, storage_total, storage_contents_json, creep_count
+         FROM room_economy_periods WHERE run_id = ${Number(r.id)} ORDER BY id ASC`,
+      );
+      if (econRows.length > 0) {
+        dst.insertRoomEconomyPeriodsBatch(
+          newRunId,
+          econRows.map((er) => {
+            let storageContents: Record<string, number> = {};
+            try { storageContents = JSON.parse(er.storage_contents_json || "{}"); } catch { storageContents = {}; }
+            return {
+              roomName: String(er.room_name),
+              ownerId: String(er.owner_id),
+              periodStart: Number(er.period_start),
+              periodEnd: Number(er.period_end),
+              energyHarvested: Number(er.energy_harvested),
+              spawnEnergySpent: Number(er.spawn_energy_spent),
+              buildEnergySpent: Number(er.build_energy_spent),
+              upgradeEnergySpent: Number(er.upgrade_energy_spent),
+              repairEnergySpent: Number(er.repair_energy_spent),
+              storageEnergy: Number(er.storage_energy),
+              storageTotal: Number(er.storage_total),
+              storageContents,
+              creepCount: Number(er.creep_count),
+            };
+          }),
+        );
       }
     }
   };

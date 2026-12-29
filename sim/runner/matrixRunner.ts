@@ -79,6 +79,26 @@ export interface MatrixCellSummary {
   measures: Record<string, number | string | null>;
 }
 
+export interface MatrixMeasureRow {
+  groupKey: string;
+  groupValues: Record<string, string>;
+  runs: number;
+  count: number;
+  numeric: boolean;
+  mean: number | null;
+  min: number | null;
+  max: number | null;
+  valuesSummary: string | null;
+}
+
+export interface MatrixMeasureTable {
+  measure: string;
+  numeric: boolean;
+  rows: MatrixMeasureRow[];
+  text: string;
+  csv: string;
+}
+
 export interface MatrixSummary {
   name: string;
   totalPlanned: number;
@@ -88,6 +108,11 @@ export interface MatrixSummary {
   measures: string[];
   groupBy: string[];
   cells: MatrixCellSummary[];
+  measureTables: MatrixMeasureTable[];
+  summaryCsv: string;
+  summaryTextPath: string;
+  summaryCsvPath: string;
+  measureCsvPaths: Record<string, string>;
   rows: MatrixRowRecord[];
   emittedScenarios: string[];
   tableText: string;
@@ -105,6 +130,11 @@ export interface MatrixMergeSummary {
   measures: string[];
   groupBy: string[];
   cells: MatrixCellSummary[];
+  measureTables: MatrixMeasureTable[];
+  summaryCsv: string;
+  summaryTextPath: string;
+  summaryCsvPath: string;
+  measureCsvPaths: Record<string, string>;
   rows: MatrixRowRecord[];
   tableText: string;
 }
@@ -446,6 +476,7 @@ function readMeasuresFromDbRow(row: any, measures: string[]): Record<string, any
     minSpawnEnergy: stats.minSpawnEnergy ?? null,
     minTowerEnergy: stats.minTowerEnergy ?? null,
     samples: stats.samples ?? null,
+    roomEconomy: stats.roomEconomy ?? null,
   };
   let botErrs: any[] = [];
   try { botErrs = JSON.parse(row.bot_errors_json || "[]"); } catch { botErrs = []; }
@@ -456,12 +487,165 @@ function readMeasuresFromDbRow(row: any, measures: string[]): Record<string, any
   return extractMeasures(mapped as any, measures);
 }
 
+function roundStat(n: number): number {
+  return Number(n.toFixed(4));
+}
+
+function csvEscape(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  const s = String(val);
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function buildMatrixMeasureTables(
+  rows: MatrixRowRecord[],
+  groupBy: string[],
+  measures: string[],
+): MatrixMeasureTable[] {
+  const groups = new Map<string, MatrixRowRecord[]>();
+  for (const r of rows) {
+    const gk = groupBy.map((g) => `${g}=${r.axisValues[g] ?? "-"}`).join("|");
+    const list = groups.get(gk);
+    if (list) list.push(r);
+    else groups.set(gk, [r]);
+  }
+  const sortedKeys = Array.from(groups.keys()).sort();
+
+  return measures.map((measure) => {
+    const rowStats: MatrixMeasureRow[] = sortedKeys.map((gk) => {
+      const grp = groups.get(gk)!;
+      const groupValues: Record<string, string> = {};
+      for (const g of groupBy) groupValues[g] = grp[0].axisValues[g] ?? "-";
+      const vals = grp.map((r) => r.measures[measure]);
+      const present = vals.filter((v) => v !== undefined && v !== null);
+      const numeric = present.length > 0 && present.every((v) => typeof v === "number" && Number.isFinite(v));
+      if (numeric) {
+        const nums = present as number[];
+        const sum = nums.reduce((a, b) => a + b, 0);
+        return {
+          groupKey: gk,
+          groupValues,
+          runs: grp.length,
+          count: nums.length,
+          numeric: true,
+          mean: roundStat(sum / nums.length),
+          min: roundStat(Math.min(...nums)),
+          max: roundStat(Math.max(...nums)),
+          valuesSummary: null,
+        };
+      }
+      const agg = aggregateMeasure(vals);
+      return {
+        groupKey: gk,
+        groupValues,
+        runs: grp.length,
+        count: present.length,
+        numeric: false,
+        mean: null,
+        min: null,
+        max: null,
+        valuesSummary: agg === null ? null : String(agg),
+      };
+    });
+
+    const tableNumeric = rowStats.some((r) => r.numeric) && rowStats.every((r) => r.numeric || r.count === 0);
+    const cols = tableNumeric ? [...groupBy, "runs", "mean", "min", "max"] : [...groupBy, "runs", "values"];
+    const textRows = rowStats.map((r) => {
+      const out = groupBy.map((g) => String(r.groupValues[g] ?? "-"));
+      out.push(String(r.runs));
+      if (tableNumeric) {
+        out.push(r.mean === null ? "-" : String(r.mean));
+        out.push(r.min === null ? "-" : String(r.min));
+        out.push(r.max === null ? "-" : String(r.max));
+      } else {
+        out.push(r.valuesSummary === null ? "-" : r.valuesSummary);
+      }
+      return out;
+    });
+    const widths = cols.map((col, idx) => Math.max(col.length, ...textRows.map((tr) => tr[idx].length), 4));
+    const lines: string[] = [
+      `Measure: ${measure}`,
+      "  " + cols.map((c, i) => c.padEnd(widths[i])).join("  "),
+      ...textRows.map((tr) => "  " + tr.map((v, i) => v.padEnd(widths[i])).join("  ")),
+    ];
+
+    const csvLines: string[] = [cols.map(csvEscape).join(",")];
+    for (const r of rowStats) {
+      const csvRow: unknown[] = groupBy.map((g) => r.groupValues[g] ?? "-");
+      csvRow.push(r.runs);
+      if (tableNumeric) {
+        csvRow.push(r.mean, r.min, r.max);
+      } else {
+        csvRow.push(r.valuesSummary);
+      }
+      csvLines.push(csvRow.map(csvEscape).join(","));
+    }
+
+    return {
+      measure,
+      numeric: tableNumeric,
+      rows: rowStats,
+      text: lines.join("\n"),
+      csv: csvLines.join("\n"),
+    };
+  });
+}
+
+export function buildCombinedMatrixCsv(measureTables: MatrixMeasureTable[], groupBy: string[]): string {
+  const header = ["measure", ...groupBy, "runs", "count", "mean", "min", "max", "values"];
+  const lines: string[] = [header.map(csvEscape).join(",")];
+  for (const mt of measureTables) {
+    for (const r of mt.rows) {
+      const row: unknown[] = [
+        mt.measure,
+        ...groupBy.map((g) => r.groupValues[g] ?? "-"),
+        r.runs,
+        r.count,
+        r.mean,
+        r.min,
+        r.max,
+        r.valuesSummary,
+      ];
+      lines.push(row.map(csvEscape).join(","));
+    }
+  }
+  return lines.join("\n");
+}
+
+function writeMatrixSummaryFiles(
+  dbPath: string,
+  tableText: string,
+  summaryCsv: string,
+  measureTables: MatrixMeasureTable[],
+): { summaryTextPath: string; summaryCsvPath: string; measureCsvPaths: Record<string, string> } {
+  const dir = dirname(dbPath);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const stem = dbPath.replace(/\.sqlite$/i, "");
+  const summaryTextPath = `${stem}.summary.txt`;
+  const summaryCsvPath = `${stem}.summary.csv`;
+  const measureCsvPaths: Record<string, string> = {};
+  writeFileSync(summaryTextPath, `${tableText}\n`, "utf8");
+  writeFileSync(summaryCsvPath, `${summaryCsv}\n`, "utf8");
+  for (const mt of measureTables) {
+    const p = `${stem}.${sanitizeSeg(mt.measure)}.csv`;
+    writeFileSync(p, `${mt.csv}\n`, "utf8");
+    measureCsvPaths[mt.measure] = p;
+  }
+  return { summaryTextPath, summaryCsvPath, measureCsvPaths };
+}
+
 export function formatGenericMatrixTable(summary: {
   name: string;
   groupBy: string[];
   measures: string[];
   cells: MatrixCellSummary[];
+  measureTables?: MatrixMeasureTable[];
 }): string {
+  if (summary.measureTables && summary.measureTables.length > 0) {
+    const header = `Matrix: ${summary.name} (grouped by ${summary.groupBy.join(", ") || "all"})`;
+    return [header, ...summary.measureTables.map((t) => t.text)].join("\n\n");
+  }
   const cols = [...summary.groupBy, "runs", ...summary.measures];
   const rows = summary.cells.map((c) => {
     const out: string[] = [];
@@ -690,9 +874,12 @@ export async function runMatrix(
     });
 
     const cells = buildMatrixCells(rows, groupBy, measures);
+    const measureTables = buildMatrixMeasureTables(rows, groupBy, measures);
     const totalBotErrors = batchOut.results.reduce((a, r) => a + r.botErrors.length, 0);
     const totalRuleDiffs = batchOut.results.reduce((a, r) => a + r.ruleDiffsCount, 0);
-    const tableText = formatGenericMatrixTable({ name: cfg.name, groupBy, measures, cells });
+    const tableText = formatGenericMatrixTable({ name: cfg.name, groupBy, measures, cells, measureTables });
+    const summaryCsv = buildCombinedMatrixCsv(measureTables, groupBy);
+    const written = writeMatrixSummaryFiles(dbPath, tableText, summaryCsv, measureTables);
 
     const summary: MatrixSummary = {
       name: cfg.name,
@@ -703,6 +890,11 @@ export async function runMatrix(
       measures,
       groupBy,
       cells,
+      measureTables,
+      summaryCsv,
+      summaryTextPath: written.summaryTextPath,
+      summaryCsvPath: written.summaryCsvPath,
+      measureCsvPaths: written.measureCsvPaths,
       rows,
       emittedScenarios,
       tableText,
@@ -776,7 +968,10 @@ export function runMatrixMerge(
       : (inferredGroupBy ?? Array.from(seenAxes).filter((n) => n !== "seed"));
     const name = opts.name ?? inferredName ?? "merged-matrix";
     const cells = buildMatrixCells(rows, groupBy, measures);
-    const tableText = formatGenericMatrixTable({ name, groupBy, measures, cells });
+    const measureTables = buildMatrixMeasureTables(rows, groupBy, measures);
+    const tableText = formatGenericMatrixTable({ name, groupBy, measures, cells, measureTables });
+    const summaryCsv = buildCombinedMatrixCsv(measureTables, groupBy);
+    const written = writeMatrixSummaryFiles(dest, tableText, summaryCsv, measureTables);
     return {
       name,
       dbPath: dest,
@@ -787,6 +982,11 @@ export function runMatrixMerge(
       measures,
       groupBy,
       cells,
+      measureTables,
+      summaryCsv,
+      summaryTextPath: written.summaryTextPath,
+      summaryCsvPath: written.summaryCsvPath,
+      measureCsvPaths: written.measureCsvPaths,
       rows,
       tableText,
     };

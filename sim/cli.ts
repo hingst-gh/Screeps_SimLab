@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { SimDatabase, DEFAULT_DB_PATH } from "./db/database.ts";
 import { BUILTIN_SUITES, buildSuite } from "./scenarios/suites.ts";
 import { runBatchWithPool, defaultWorkerCount } from "./runner/pool.ts";
-import { runMatch } from "./runner/matchRunner.ts";
+import { formatRoomEconomyTable, runMatch } from "./runner/matchRunner.ts";
 import { startLiveCameraServer } from "./ui/liveServer.ts";
 import { importRoomFromScreeps } from "./maps/roomImporter.ts";
 import { importMapFromScreeps } from "./maps/mapImporter.ts";
@@ -61,6 +61,7 @@ const BOOLEAN_FLAGS = new Set([
   "with-creeps",
   "with-memory",
   "refresh",
+  "csv",
 ]);
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -140,11 +141,11 @@ Usage:
                      [--record FILE] [--record-rooms A,B] [--record-from N] [--record-to N] [--record-every N] [--record-memory-path PATH]
                      [--db PATH] [--weights JSON] [--scripted-baseline] [--name LABEL] [--json]
   npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume [DB]]
-                     [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR]
+                     [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR] [--csv]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--offline] [--unsafe-opponents] [--fail-on-error] [--fail-on-diff] [--json]
   npm run sim -- matrix merge <a.sqlite> <b.sqlite> [...] [--out merged.sqlite]
-                     [--measures a,b,c] [--group-by a,b] [--name LABEL] [--json]
+                     [--measures a,b,c] [--group-by a,b] [--name LABEL] [--csv] [--json]
   npm run siege -- [--profile routine|full] [--base FILE] [--ramparts A,B,...] [--attacks A,B,...]
                    [--pool DIR] [--maps POOL_JSON] [--terrain-dir DIR] [--map-ids A,B] [--holdout]
                    [--bot PATH | --candidate PATH --prev PATH] [--boost-tier 0..3] [--size N]
@@ -453,12 +454,12 @@ async function main(): Promise<void> {
       validateFlags(
         "matrix merge",
         flags,
-        new Set(["out", "measures", "group-by", "name", "json", "help"]),
+        new Set(["out", "measures", "group-by", "name", "csv", "json", "help"]),
       );
       const inputs = positional.slice(2);
       if (inputs.length < 2) {
         throw new Error(
-          "Usage: npm run sim -- matrix merge <a.sqlite> <b.sqlite> [...] [--out merged.sqlite] [--measures a,b,c] [--group-by a,b] [--name LABEL] [--json]",
+          "Usage: npm run sim -- matrix merge <a.sqlite> <b.sqlite> [...] [--out merged.sqlite] [--measures a,b,c] [--group-by a,b] [--name LABEL] [--csv] [--json]",
         );
       }
       const splitCsv = (key: string): string[] | undefined => {
@@ -471,11 +472,15 @@ async function main(): Promise<void> {
         groupBy: splitCsv("group-by"),
         name: strFlag(flags, "name"),
       });
-      outputJsonOrTable(
-        asJson,
-        merged,
-        `Merged ${inputs.length} databases -> ${merged.dbPath} (runsCopied=${merged.runsCopied}, duplicatesSkipped=${merged.duplicatesSkipped})\n${merged.tableText}`,
-      );
+      if (flags.csv && !asJson) {
+        process.stdout.write(`${merged.summaryCsv}\n`);
+      } else {
+        outputJsonOrTable(
+          asJson,
+          merged,
+          `Merged ${inputs.length} databases -> ${merged.dbPath} (runsCopied=${merged.runsCopied}, duplicatesSkipped=${merged.duplicatesSkipped})\n${merged.tableText}\nSummary CSV: ${merged.summaryCsvPath}`,
+        );
+      }
       return;
     }
 
@@ -483,7 +488,7 @@ async function main(): Promise<void> {
       "matrix",
       flags,
       new Set([
-        "workers", "ticks", "out", "db", "resume", "measures", "group-by", "emit-scenarios",
+        "workers", "ticks", "out", "db", "resume", "measures", "group-by", "emit-scenarios", "csv",
         "mode", "engine", "shadow", "offline", "unsafe-opponents", "fail-on-error", "fail-on-diff", "json", "help",
       ]),
     );
@@ -497,7 +502,7 @@ async function main(): Promise<void> {
       resumeFlag = true;
     }
     if (!cfgPath) {
-      throw new Error("Usage: npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume [DB]] [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR] [--json]");
+      throw new Error("Usage: npm run sim -- matrix <matrix.json> [--workers N] [--ticks N] [--out DIR] [--db PATH] [--resume [DB]] [--measures a,b,c] [--group-by a,b] [--emit-scenarios DIR] [--csv] [--json]");
     }
     const splitCsv = (key: string): string[] | undefined => {
       const vals = (multiFlags[key] ?? []).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
@@ -520,9 +525,13 @@ async function main(): Promise<void> {
       shadowEvery: numFlag(flags, "shadow"),
       offline: Boolean(flags.offline),
       unsafeOpponents: Boolean(flags["unsafe-opponents"]),
-      quiet: asJson,
+      quiet: asJson || Boolean(flags.csv),
     });
-    outputJsonOrTable(asJson, summary, summary.tableText);
+    if (flags.csv && !asJson) {
+      process.stdout.write(`${summary.summaryCsv}\n`);
+    } else {
+      outputJsonOrTable(asJson, summary, `${summary.tableText}\nSummary CSV: ${summary.summaryCsvPath}`);
+    }
     if ((flags["fail-on-error"] && summary.totalBotErrors > 0) || (flags["fail-on-diff"] && summary.totalRuleDiffs > 0)) {
       process.exitCode = 1;
     }
@@ -972,6 +981,7 @@ async function main(): Promise<void> {
             outcome: r.outcome,
             terminationReason: r.terminationReason,
             ticksRun: r.ticksRun,
+            startTick: r.startTick,
             ticksPerSec: r.ticksPerSec,
             botTimeMs: r.botTimeMs,
             engineTimeMs: r.engineTimeMs,
@@ -1003,6 +1013,7 @@ async function main(): Promise<void> {
             netEfficiencyScore: r.netEfficiencyScore,
             failureDiagnosis: r.failureDiagnosis,
             snapshots: r.snapshots.map((s) => s.pngPath),
+            ...(r.roomEconomy && r.roomEconomy.length > 0 ? { roomEconomy: r.roomEconomy } : {}),
             ...(r.loadedStamp ? { loadedStamp: r.loadedStamp } : {}),
             ...(r.terrainStitches && r.terrainStitches.length > 0 ? { terrainStitches: r.terrainStitches } : {}),
             ...(r.recordPath ? { recordPath: r.recordPath } : {}),
@@ -1025,10 +1036,12 @@ async function main(): Promise<void> {
       const consoleLine = consoleOutPath ? `\nConsole log: ${consoleOutPath}` : "";
       const mvFirst = results.find((r) => r.measuredValues)?.measuredValues;
       const mvLine = mvFirst ? `\nMeasures: ${JSON.stringify(mvFirst)}` : "";
+      const econFirst = results.find((r) => r.roomEconomy && r.roomEconomy.length > 0)?.roomEconomy;
+      const econLine = econFirst ? `\n${formatRoomEconomyTable(econFirst)}` : "";
       outputJsonOrTable(
         asJson,
         summary,
-        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}`,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}${econLine}`,
       );
 
       if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0)) {

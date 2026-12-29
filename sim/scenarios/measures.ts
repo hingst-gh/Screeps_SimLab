@@ -93,7 +93,8 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "minStorageEnergy", aliases: ["min_storage_energy"], path: "minStorageEnergy", description: "Minimum total storage energy observed across sampled defender rooms (null if none)." },
   { name: "minSpawnEnergy", aliases: ["min_spawn_energy"], path: "minSpawnEnergy", description: "Minimum total spawn energy observed across sampled defender rooms (null if none)." },
   { name: "minTowerEnergy", aliases: ["min_tower_energy"], path: "minTowerEnergy", description: "Minimum total tower energy observed across sampled defender rooms (null if none)." },
-  { name: "samples", path: "samples", description: "Periodic tile hit, tile loss tick, and room energy time-series samples (when spec.sample is set)." },
+  { name: "roomEconomy", aliases: ["room_economy"], path: "roomEconomy", description: "Per-room periodic economy rows (harvested, spawn, build, upgrade, repair, storage contents, creep count)." },
+  { name: "samples", path: "samples", description: "Periodic tile hit, tile loss tick, room energy, and room economy time-series samples (when spec.sample is set)." },
 ];
 
 export const KNOWN_MEASURES: Record<string, string> = {};
@@ -189,7 +190,7 @@ const SEAT_CPU_FIELDS = new Set([
 ]);
 const ATTACKER_SUPPLY_FIELDS = new Set(["energy", "bodyEnergy", "boostEnergy", "wavesSpawned", "creepsSpawned"]);
 const DEFENDER_CPU_FIELDS = new Set(["mean", "p95", "worst", "avgModel", "p95Model", "maxModel", "avgWall", "p95Wall", "maxWall"]);
-const SAMPLE_SECTIONS = new Set(["firstTileLostTick", "tileHits", "energyOverTime"]);
+const SAMPLE_SECTIONS = new Set(["firstTileLostTick", "tileHits", "energyOverTime", "economyPeriods", "economyByRoom"]);
 
 function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): void {
   if (!key) {
@@ -278,7 +279,7 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
     if (parts.length >= 3 && SAMPLE_SECTIONS.has(parts[1]) && parts.slice(2).join(".")) return;
     const nearest = findNearestName(parts[1] ?? "", SAMPLE_SECTIONS);
     throw new Error(
-      `Unknown measure '${key}'.${nearest ? ` Did you mean 'samples.${nearest}'?` : " Expected samples.<firstTileLostTick|tileHits|energyOverTime>[.<key>]."}`,
+      `Unknown measure '${key}'.${nearest ? ` Did you mean 'samples.${nearest}'?` : " Expected samples.<firstTileLostTick|tileHits|energyOverTime|economyPeriods|economyByRoom>[.<key>]."}`,
     );
   }
 
@@ -358,6 +359,8 @@ export function getMeasuresCatalog(): {
       { pattern: "samples.firstTileLostTick.<tileKey>", description: "First tick a watched tile lost its structure (label or room:x,y)." },
       { pattern: "samples.tileHits.<tileKey>", description: "Array of {tick, hits} samples for a watched tile." },
       { pattern: "samples.energyOverTime.<roomName>", description: "Array of {tick, storage, terminal, spawns, extensions, towers} energy samples." },
+      { pattern: "samples.economyPeriods", description: "Array of per-room periodic economy rows across all sampled rooms." },
+      { pattern: "samples.economyByRoom.<roomName>", description: "Array of per-period economy rows for <roomName>." },
       { pattern: "attackerSupplyCost.<energy|bodyEnergy|boostEnergy|wavesSpawned|creepsSpawned>", description: "Wave/nuke attacker supply totals." },
       { pattern: "attackerSupplyCost.compounds.<resource>", description: "Compound amount used by scripted waves/nukes." },
       { pattern: "seatStats.<seat>.cpu.<field>", description: "Per-seat CPU summary (mode, limit, initialBucket, finalBucket, minBucket, mean, p95, worst, meanModel, p95Model, worstModel, meanWall, p95Wall, worstWall, tickLimitExceededTicks)." },

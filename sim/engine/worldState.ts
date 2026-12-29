@@ -392,6 +392,11 @@ export interface RoomState {
   status?: RoomStatusInfo;
   terrain: Uint8Array; // 2500 bytes, indexed y * 50 + x
   harvestedEnergyTotal: number;
+  econEnergyHarvested: number;
+  econSpawnEnergySpent: number;
+  econBuildEnergySpent: number;
+  econUpgradeEnergySpent: number;
+  econRepairEnergySpent: number;
   eventLog: RoomEventEntry[];
   visuals: Record<string, any[]>;
 }
@@ -626,6 +631,11 @@ export function ensureRoom(world: WorldState, name: string, terrain?: Uint8Array
     roomType: classifyRoomType(name),
     terrain: terrain ?? new Uint8Array(2500),
     harvestedEnergyTotal: 0,
+    econEnergyHarvested: 0,
+    econSpawnEnergySpent: 0,
+    econBuildEnergySpent: 0,
+    econUpgradeEnergySpent: 0,
+    econRepairEnergySpent: 0,
     eventLog: [],
     visuals: {},
   };

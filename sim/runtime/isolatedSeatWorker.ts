@@ -42,6 +42,11 @@ function syncWorldSnapshot(w: WorldState, msg: any): void {
           status: r.status,
           terrain: r.terrainEncoded ? decodeTerrain(r.terrainEncoded) : new Uint8Array(2500),
           harvestedEnergyTotal: r.harvestedEnergyTotal ?? 0,
+          econEnergyHarvested: 0,
+          econSpawnEnergySpent: 0,
+          econBuildEnergySpent: 0,
+          econUpgradeEnergySpent: 0,
+          econRepairEnergySpent: 0,
           eventLog: r.eventLog ?? [],
           visuals: {},
         };

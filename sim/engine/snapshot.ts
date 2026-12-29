@@ -179,6 +179,11 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
     const { terrainEncoded, ...rest } = r;
     rooms[k] = {
       ...deepClone(rest),
+      econEnergyHarvested: rest.econEnergyHarvested ?? 0,
+      econSpawnEnergySpent: rest.econSpawnEnergySpent ?? 0,
+      econBuildEnergySpent: rest.econBuildEnergySpent ?? 0,
+      econUpgradeEnergySpent: rest.econUpgradeEnergySpent ?? 0,
+      econRepairEnergySpent: rest.econRepairEnergySpent ?? 0,
       terrain: decodeTerrain(terrainEncoded),
     };
   }

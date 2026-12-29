@@ -18,10 +18,10 @@ npm run sim -- run economy --bot path/to/main.js --ticks 2000 --save-state sim/s
 npm run sim -- run path/to/branch.json --from-state sim/snapshots/t2000.json --ticks 3000
 
 # Generic cross-product matrix across ScenarioSpec fields or whole files, with --resume support
-npm run sim -- matrix path/to/matrix.json --workers 4 --db out.sqlite --resume [--measures rclReached,blueEnergyHarvested]
+npm run sim -- matrix path/to/matrix.json --workers 4 --db out.sqlite --resume [--measures rclReached,blueEnergyHarvested] [--csv]
 
-# Merge two or more matrix SQLite databases into one deduplicated DB (preserving scenario_json)
-npm run sim -- matrix merge part1.sqlite part2.sqlite --out merged.sqlite [--measures a,b] [--group-by x,y]
+# Merge two or more matrix SQLite databases into one deduplicated DB (preserving scenario_json and room_economy_periods)
+npm run sim -- matrix merge part1.sqlite part2.sqlite --out merged.sqlite [--measures a,b] [--group-by x,y] [--csv]
 
 # Import a live room into base stamp + terrain + optional rampart overlay, creeps, and memory (cache only)
 # Auth token is read ONLY from SCREEPS_TOKEN; never pass --token on the CLI.
@@ -81,8 +81,8 @@ Unknown CLI flags and unknown fields inside scenario or matrix JSON files fail i
 | `recordEvery` | `number` | Record every Nth eligible tick (anchored at the first eligible tick; integer >= 1). |
 | `recordRooms` | `string[]` | Restrict recorded frames to these room names. |
 | `endConditions` | `ScenarioEndConditions` | `{ maxTicks, stopOnCoreLost, stopOnAllSpawnsLost, stopOnRaidersEliminated, stopOnAttackersWithdrew, quietTicks, stopAtRcl, disableEarlyStop }`. |
-| `sample` | `{ every?, tiles?, rooms? }` | Optional periodic sampling into `samples`: `every` (default `50`), `tiles` (`[{ room?, x, y, label?, structureType? }]`), and `rooms` (defaults to defender's owned rooms). Tracks `samples.firstTileLostTick.<key>`, `samples.tileHits.<key>` (array of `{ tick, hits }`), and `samples.energyOverTime.<room>` (array of `{ tick, storage, terminal, spawns, extensions, towers }`). When `structureType` is omitted on a tile with a rampart or wall at tick 0, barrier hits are tracked exclusively so roads underneath do not mask destruction. |
-| `measures` | `string[]` | Validated metric names (or dotted paths like `seatStats.blue.structuresLost`, `seatStats.blue.ownedRooms`, `seatStats.blue.firstLostTickByType.rampart`, `firstLostTickByType.rampart`, `samples.firstTileLostTick.<key>`, `samples.tileHits.<key>`, `samples.energyOverTime.<room>`, `finalStorageEnergy`, `finalSpawnEnergy`, `finalTowerEnergy`, `minStorageEnergy`, `minSpawnEnergy`, `minTowerEnergy`, `stateHash`, `roomsLoaded`, `roomsLoadedNames`) extracted into `measuredValues` and matrix summaries. Run `npm run sim -- measures` for the full list. |
+| `sample` | `{ every?, tiles?, rooms? }` | Optional periodic sampling into `samples` and `roomEconomy`: `every` (default `50`), `tiles` (`[{ room?, x, y, label?, structureType? }]`), and `rooms` (defaults to defender's owned rooms for energy sampling, or all non-NPC owned rooms for `roomEconomy`). Tracks `samples.firstTileLostTick.<key>`, `samples.tileHits.<key>`, `samples.energyOverTime.<room>`, `samples.economyPeriods`, and `samples.economyByRoom.<room>`. When `structureType` is omitted on a tile with a rampart or wall at tick 0, barrier hits are tracked exclusively so roads underneath do not mask destruction. |
+| `measures` | `string[]` | Validated metric names (or dotted paths like `seatStats.blue.structuresLost`, `seatStats.blue.ownedRooms`, `seatStats.blue.firstLostTickByType.rampart`, `firstLostTickByType.rampart`, `samples.firstTileLostTick.<key>`, `samples.tileHits.<key>`, `samples.energyOverTime.<room>`, `samples.economyPeriods`, `samples.economyByRoom.<room>`, `roomEconomy`, `containmentLevel`, `finalStorageEnergy`, `finalSpawnEnergy`, `finalTowerEnergy`, `minStorageEnergy`, `minSpawnEnergy`, `minTowerEnergy`, `stateHash`, `roomsLoaded`, `roomsLoadedNames`) extracted into `measuredValues` and matrix summaries. Run `npm run sim -- measures` for the full list. |
 
 Note on console output: `--json` writes only JSON to stdout in both `fast` and `vm` modes. Per-seat bot logs are returned in `topRuns[].botConsoleBySeat`, event console logs in `topRuns[].consoleResults[].logs`, and `--console-out FILE` writes all console output to a file (JSON when ending in `.json`, otherwise line-formatted text).
 
@@ -716,3 +716,26 @@ Each seat can configure CPU limits using `"cpu": { "limit": N, "bucket": M }` (a
 - **Reported fields:** every match result includes `cpuBySeat[seatId]` (and `seatStats[seatId].cpu`), plus `worstCpuMs`, `p95CpuMs`, and flat fields on `seatStats[seatId]` (`p95Cpu`, `worstCpu`, `cpuLimit`, `finalBucket`, `minBucket`, `p95ModelCpu`, `worstModelCpu`, `p95WallMs`, `worstWallMs`, `tickLimitExceededTicks`). `defenderCpu` also exposes `mean`, `p95`, `worst`, `p95Model`, and `p95Wall`.
 - **CLI `--json` & measures:** `topRuns[]` includes `p95CpuMs`, `worstCpuMs`, `cpuBySeat`, `opponents`, and `containmentLevel`. All fields are selectable via `measures` (e.g. `worstCpuMs`, `cpuBySeat.blue.p95`, `seatStats.blue.cpu.worst`, `seatStats.blue.minBucket`, `defenderCpu.p95`).
 - **Sample retention:** CPU sample arrays retain up to 200,000 ticks per seat (`worst` and `minBucket` are tracked exact across every tick even beyond the sample cap).
+
+## Per-Room Periodic Economy (`roomEconomy` & `room_economy_periods`)
+
+When `sample` is set on a scenario (for example `"sample": { "every": 50 }`), Sim Lab records periodic economy rows for every non-NPC owned room (or the rooms listed in `sample.rooms`) at each `sample.every` boundary relative to the run's start tick, plus any trailing partial period at the end of the match:
+
+- **Fields per row:** `roomName`, `ownerId`, `periodStart`, `periodEnd`, `energyHarvested`, `spawnEnergySpent` (creep spawn + renew energy), `buildEnergySpent`, `upgradeEnergySpent`, `repairEnergySpent` (creep + tower repair), `storageEnergy`, `storageTotal`, `storageContents` (positive resource amounts in storage), and `creepCount` (live creeps owned by the room owner currently in the room, including spawning creeps).
+- **Result & measures:** returned on `MatchResult.roomEconomy`, `finalStatsJson.roomEconomy`, `samples.economyPeriods`, `samples.economyByRoom[roomName]`, and CLI `--json` `topRuns[].roomEconomy`. Selectable via `measures` as `roomEconomy` (alias `room_economy`), `samples.economyPeriods`, or `samples.economyByRoom.<roomName>`. Non-JSON `run` output prints the aligned table automatically when rows are present.
+- **SQLite:** persisted to the `room_economy_periods` table (indexed by `(run_id, room_name, period_end)`), attached to `SimDatabase.getRunById(runId).roomEconomy`, and preserved when merging databases with `matrix merge`.
+- **Counters:** tracked via dedicated monotonic room counters in the fast engine (independent of `harvestedEnergyTotal`, which resets when invaders spawn).
+
+## Matrix Summary Tables, CSV, and `matrix merge`
+
+After `matrix` and `matrix merge`, Sim Lab builds one summary table per requested measure across all seeds for each combination of `groupBy` axes:
+
+- **Numeric measures:** columns `[...groupBy, "runs", "mean", "min", "max"]` (mean/min/max computed across present finite numeric values in each group; `"-"` when a group has no numeric values).
+- **Non-numeric measures:** columns `[...groupBy, "runs", "values"]` showing aggregated scalar summaries.
+- **Files written next to the SQLite DB** (stem = DB path with trailing `.sqlite` stripped):
+  - `<stem>.summary.txt` — combined formatted text tables for all measures.
+  - `<stem>.summary.csv` — combined RFC 4180 CSV with header `measure,<...groupBy>,runs,count,mean,min,max,values`.
+  - `<stem>.<measure>.csv` — one RFC 4180 CSV file per measure matching its summary table.
+- **CLI `--csv`:** passing `--csv` (without `--json`) to `matrix` or `matrix merge` writes the combined summary CSV directly to stdout.
+- **`matrix merge A.sqlite B.sqlite --out merged.sqlite`:** deduplicates runs by `match_key`, preserves `scenario_json` and `room_economy_periods` rows from all input databases, recomputes the per-measure `mean`/`min`/`max` summaries across the merged seeds, and writes the updated `.summary.txt`, `.summary.csv`, and `.<measure>.csv` files.
+

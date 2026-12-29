@@ -146,11 +146,54 @@ export interface RoomEnergySamplePoint {
   towers: number;
 }
 
+export interface RoomEconomyPeriodRow {
+  roomName: string;
+  ownerId: string;
+  periodStart: number;
+  periodEnd: number;
+  energyHarvested: number;
+  spawnEnergySpent: number;
+  buildEnergySpent: number;
+  upgradeEnergySpent: number;
+  repairEnergySpent: number;
+  storageEnergy: number;
+  storageTotal: number;
+  storageContents: Record<string, number>;
+  creepCount: number;
+}
+
+export function formatRoomEconomyTable(rows: RoomEconomyPeriodRow[]): string {
+  if (!rows || rows.length === 0) return "";
+  const cols = ["room", "owner", "period", "harvest", "spawn", "build", "upgrade", "repair", "storageE", "storageTot", "creeps"];
+  const body = rows.map((r) => [
+    r.roomName,
+    r.ownerId,
+    `${r.periodStart}-${r.periodEnd}`,
+    String(r.energyHarvested),
+    String(r.spawnEnergySpent),
+    String(r.buildEnergySpent),
+    String(r.upgradeEnergySpent),
+    String(r.repairEnergySpent),
+    String(r.storageEnergy),
+    String(r.storageTotal),
+    String(r.creepCount),
+  ]);
+  const widths = cols.map((c, i) => Math.max(c.length, ...body.map((b) => b[i].length), 4));
+  const lines = ["Room economy periods:"];
+  lines.push("  " + cols.map((c, i) => c.padEnd(widths[i])).join("  "));
+  for (const b of body) {
+    lines.push("  " + b.map((v, i) => v.padEnd(widths[i])).join("  "));
+  }
+  return lines.join("\n");
+}
+
 export interface MatchSamples {
   every: number;
   firstTileLostTick: Record<string, number | null>;
   tileHits: Record<string, TileSamplePoint[]>;
   energyOverTime: Record<string, RoomEnergySamplePoint[]>;
+  economyPeriods: RoomEconomyPeriodRow[];
+  economyByRoom: Record<string, RoomEconomyPeriodRow[]>;
 }
 
 export interface SeatSiegeStats {
@@ -312,6 +355,7 @@ export interface MatchResult {
   minSpawnEnergy?: number | null;
   minTowerEnergy?: number | null;
   samples?: MatchSamples;
+  roomEconomy?: RoomEconomyPeriodRow[];
   warmupTicks?: number;
   lowestRampartHits?: number | null;
   lowestLineRampartHits?: number | null;
@@ -1866,6 +1910,112 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   }
   updateEnergyScalarsAndSample(Math.max(0, world.time - 1), sampleEnabled);
 
+  const economyPeriods: RoomEconomyPeriodRow[] = [];
+  const economyByRoom: Record<string, RoomEconomyPeriodRow[]> = {};
+  interface EconCounterSnap {
+    harvest: number;
+    spawn: number;
+    build: number;
+    upgrade: number;
+    repair: number;
+  }
+  const prevEconByRoom = new Map<string, EconCounterSnap>();
+  if (sampleEnabled) {
+    for (const rn in world.rooms) {
+      const rm = world.rooms[rn];
+      prevEconByRoom.set(rn, {
+        harvest: rm.econEnergyHarvested,
+        spawn: rm.econSpawnEnergySpent,
+        build: rm.econBuildEnergySpent,
+        upgrade: rm.econUpgradeEnergySpent,
+        repair: rm.econRepairEnergySpent,
+      });
+    }
+  }
+  let econPeriodStart = startTime;
+  let lastEconPeriodEnd = startTime - 1;
+  const explicitSampleRooms = spec.sample?.rooms && spec.sample.rooms.length > 0 ? spec.sample.rooms : null;
+
+  const captureRoomEconomyPeriod = (periodEnd: number): void => {
+    if (!sampleEnabled || periodEnd < econPeriodStart) return;
+    const roomOwners = new Map<string, string>();
+    for (const id in world.structures) {
+      const s = world.structures[id];
+      if (s.structureType === "controller" && s.ownerId && !world.factions[s.ownerId]?.isNpc) {
+        roomOwners.set(s.pos.roomName, s.ownerId);
+      }
+    }
+    const targetRooms: string[] = explicitSampleRooms
+      ? explicitSampleRooms.filter((rn) => Boolean(world.rooms[rn]))
+      : Array.from(roomOwners.keys())
+          .filter((rn) => Boolean(world.rooms[rn]))
+          .sort();
+    for (const rn of targetRooms) {
+      const rm = world.rooms[rn];
+      if (!rm) continue;
+      const ownerId = roomOwners.get(rn) ?? "unowned";
+      const prev = prevEconByRoom.get(rn) ?? { harvest: 0, spawn: 0, build: 0, upgrade: 0, repair: 0 };
+      const energyHarvested = rm.econEnergyHarvested - prev.harvest;
+      const spawnEnergySpent = rm.econSpawnEnergySpent - prev.spawn;
+      const buildEnergySpent = rm.econBuildEnergySpent - prev.build;
+      const upgradeEnergySpent = rm.econUpgradeEnergySpent - prev.upgrade;
+      const repairEnergySpent = rm.econRepairEnergySpent - prev.repair;
+      prevEconByRoom.set(rn, {
+        harvest: rm.econEnergyHarvested,
+        spawn: rm.econSpawnEnergySpent,
+        build: rm.econBuildEnergySpent,
+        upgrade: rm.econUpgradeEnergySpent,
+        repair: rm.econRepairEnergySpent,
+      });
+
+      const rawContents: Record<string, number> = {};
+      let storageEnergy = 0;
+      let storageTotal = 0;
+      for (const id in world.structures) {
+        const s = world.structures[id];
+        if (s.pos.roomName !== rn || s.structureType !== "storage") continue;
+        for (const [res, amt] of Object.entries(s.store ?? {})) {
+          if (typeof amt !== "number" || amt <= 0) continue;
+          rawContents[res] = (rawContents[res] ?? 0) + amt;
+          storageTotal += amt;
+          if (res === "energy") storageEnergy += amt;
+        }
+      }
+      const storageContents: Record<string, number> = {};
+      for (const res of Object.keys(rawContents).sort()) {
+        storageContents[res] = rawContents[res];
+      }
+
+      let creepCount = 0;
+      for (const id in world.creeps) {
+        const c = world.creeps[id];
+        if (c.pos.roomName === rn && (ownerId === "unowned" || c.ownerId === ownerId)) {
+          creepCount++;
+        }
+      }
+
+      const row: RoomEconomyPeriodRow = {
+        roomName: rn,
+        ownerId,
+        periodStart: econPeriodStart,
+        periodEnd,
+        energyHarvested,
+        spawnEnergySpent,
+        buildEnergySpent,
+        upgradeEnergySpent,
+        repairEnergySpent,
+        storageEnergy,
+        storageTotal,
+        storageContents,
+        creepCount,
+      };
+      economyPeriods.push(row);
+      (economyByRoom[rn] ??= []).push(row);
+    }
+    lastEconPeriodEnd = periodEnd;
+    econPeriodStart = periodEnd + 1;
+  };
+
   const afterTickBookkeeping = (t: number): boolean => {
     let blueAlive = 0;
     let greenAlive = 0;
@@ -2119,6 +2269,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
 
     updateEnergyScalarsAndSample(world.time, false);
+    if (sampleEnabled && (t + 1) % sampleEvery === 0) {
+      captureRoomEconomyPeriod(world.time - 1);
+    }
 
     const blueSpawns = defTracker?.spawnsRemaining ?? 0;
     const redSpawns = seatTrackers.get(primaryAttackerId)?.spawnsRemaining ?? 0;
@@ -2627,6 +2780,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
 
     updateEnergyScalarsAndSample(world.time, sampleEnabled);
+    if (sampleEnabled && world.time - 1 > lastEconPeriodEnd) {
+      captureRoomEconomyPeriod(world.time - 1);
+    }
 
     if (opts.snapshotsDir) {
       if (spec.goal === "defense") {
@@ -2812,7 +2968,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const structuresLostByType: Record<string, number> = seatStats[defenderId]?.structuresLostByType ?? {};
   const firstLostTickByType: Record<string, number> = seatStats[defenderId]?.firstLostTickByType ?? {};
   const matchSamples: MatchSamples | undefined = sampleEnabled
-    ? { every: sampleEvery, firstTileLostTick, tileHits: tileHitsMap, energyOverTime }
+    ? { every: sampleEvery, firstTileLostTick, tileHits: tileHitsMap, energyOverTime, economyPeriods, economyByRoom }
     : undefined;
   const attackerLosses = Object.values(world.factions)
     .filter((f) => !f.isNpc && !isFriendly(world, defenderId, f.id))
@@ -3089,6 +3245,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       minSpawnEnergy,
       minTowerEnergy,
       ...(matchSamples ? { samples: matchSamples } : {}),
+      ...(economyPeriods.length > 0 ? { roomEconomy: economyPeriods } : {}),
       ...(warmupTicks > 0 ? { warmupTicks } : {}),
       lowestRampartHits: lastLowestRampartHits,
       lowestLineRampartHits: lastLowestLineRampartHits,
@@ -3146,6 +3303,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     minSpawnEnergy,
     minTowerEnergy,
     ...(matchSamples ? { samples: matchSamples } : {}),
+    ...(economyPeriods.length > 0 ? { roomEconomy: economyPeriods } : {}),
     ...(warmupTicks > 0 ? { warmupTicks } : {}),
     lowestRampartHits: lastLowestRampartHits,
     lowestLineRampartHits: lastLowestLineRampartHits,
