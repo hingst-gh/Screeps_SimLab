@@ -18,12 +18,14 @@ import { createScreepsRealm } from "../engine/apiFactory.ts";
 import { computeFactionVision, resolveTick, setTestMutation } from "../engine/tickResolver.ts";
 import { createPathFinder } from "../engine/pathfinder.ts";
 import { runFuzzSuite } from "../referee/fuzzer.ts";
-import { diffRoomStates, runRefereeMarketTick, runRefereeTickForRoom } from "../referee/converter.ts";
+import { diffRoomStates, runRefereeMarketTick, runRefereePowerTick, runRefereeTickForRoom } from "../referee/converter.ts";
 import { SimDatabase } from "../db/database.ts";
 import { generateStandardRoom, loadRoomBlueprint } from "../maps/mapGenerator.ts";
 import { emitNpcIntents, INVADER_BODIES, spawnInvaderWave } from "../engine/npcAi.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { FastRealmDriver, VmSandboxDriver, runTicksWithWatchdog } from "../runtime/botDrivers.ts";
+import { runMatch } from "../runner/matchRunner.ts";
+import { resolveScenarioSpec } from "../scenarios/loader.ts";
 
 function setup(roomNames = ["W1N1", "W0N1"]) {
   const world = createWorldState(42, { enableInvaders: false, enableKeepers: false, enableDecay: false });
@@ -2252,6 +2254,188 @@ describe("rules matrix — 3.7 CPU and Memory", () => {
   });
 });
 
+describe("Review 9 Fault 1 — indestructible structures & special objects combat", () => {
+  it("14 enemy creeps calling rangedMassAttack beside a level 6 controller for 100 ticks leave it intact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "simlab-r9f1-"));
+    try {
+      const botFile = join(dir, "rma.js");
+      writeFileSync(
+        botFile,
+        `module.exports.loop = function () {
+          for (const c of Object.values(Game.creeps)) {
+            if (c.my) c.rangedMassAttack();
+          }
+        };`,
+        "utf8",
+      );
+      const coords: Array<[number, number]> = [
+        [23, 21], [24, 21], [25, 21], [26, 21], [27, 21],
+        [23, 22], [24, 22], [26, 22], [27, 22],
+        [23, 23], [24, 23], [25, 23], [26, 23], [27, 23],
+      ];
+      const spec = await resolveScenarioSpec({
+        name: "r9-fault1-repro",
+        goal: "defense",
+        seed: 91,
+        maxTicks: 100,
+        base: "sim/maps/examples/rcl6-sample-base.json",
+        supply: { towers: 0 },
+        seats: [
+          { id: "blue", username: "Blue", kind: "scripted", behavior: "tower_only", roomName: "W2N2" },
+          { id: "red", username: "Red", kind: "cjs", botPath: botFile },
+        ],
+        creeps: coords.map(([x, y], i) => ({
+          name: `rma_${i}`,
+          ownerId: "red",
+          roomName: "W2N2",
+          x,
+          y,
+          body: { ranged_attack: 10, move: 1 },
+        })),
+      });
+      const res = await runMatch(spec);
+      assert.equal(res.botErrors.length, 0);
+      assert.equal(res.rclReached, 6);
+      assert.equal(res.structuresLostByType?.controller, undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches @screeps/engine@4.4.4 across melee, ranged, mass, dismantle, tower, and nuke on indestructible & special objects", async () => {
+    const buildSpecial = () => {
+      const w = createWorldState(42, { enableInvaders: false, enableKeepers: true, enableDecay: false, skipNpcMarket: true });
+      w.factions["blue"] = createFactionState("blue", "blue");
+      w.factions["red"] = createFactionState("red", "red");
+      ensureRoom(w, "W1N1");
+      ensureRoom(w, "W0N1");
+      w.structures["ctrl1"] = {
+        id: "ctrl1", structureType: "controller", ownerId: "blue", level: 6, progress: 0, progressTotal: C.CONTROLLER_LEVELS[6],
+        pos: { x: 15, y: 15, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, ticksToDowngrade: 15000, effects: [], notifyWhenAttacked: true,
+      };
+      w.sources["src1"] = {
+        id: "src1", pos: { x: 13, y: 15, roomName: "W1N1" }, energy: 3000, energyCapacity: 3000, ticksToRegeneration: 300, effects: [],
+      };
+      w.minerals["min1"] = {
+        id: "min1", pos: { x: 14, y: 14, roomName: "W1N1" }, mineralType: "H", mineralAmount: 50000, density: 2, ticksToRegeneration: 50000, effects: [],
+      };
+      w.structures["lair1"] = {
+        id: "lair1", structureType: "keeperLair", ownerId: "Source Keeper",
+        pos: { x: 16, y: 14, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0, ticksToSpawn: 200, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["port1"] = {
+        id: "port1", structureType: "portal",
+        pos: { x: 14, y: 16, roomName: "W1N1" }, hits: 0, hitsMax: 0, store: {}, storeCapacity: 0,
+        destination: { x: 25, y: 25, roomName: "W0N1" }, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["pb1"] = {
+        id: "pb1", structureType: "powerBank",
+        pos: { x: 17, y: 15, roomName: "W1N1" }, hits: C.POWER_BANK_HITS, hitsMax: C.POWER_BANK_HITS,
+        power: 5000, store: { power: 5000 }, storeCapacity: 0, ticksToDecay: 5000, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["core1"] = {
+        id: "core1", structureType: "invaderCore", ownerId: "Invader", level: 0,
+        pos: { x: 17, y: 17, roomName: "W1N1" }, hits: C.INVADER_CORE_HITS, hitsMax: C.INVADER_CORE_HITS,
+        store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      };
+      w.structures["tw_red"] = {
+        id: "tw_red", structureType: "tower", ownerId: "red",
+        pos: { x: 18, y: 15, roomName: "W1N1" }, hits: 3000, hitsMax: 3000,
+        store: { energy: 1000 }, storeCapacity: 1000, effects: [], notifyWhenAttacked: true,
+      };
+      w.powerCreeps["pc_b"] = {
+        id: "pc_b", name: "OpBlue", ownerId: "blue", className: "operator", level: 1,
+        pos: { x: 15, y: 14, roomName: "W1N1" }, hits: 1000, hitsMax: 1000,
+        store: {}, storeCapacity: 100, ticksToLive: 1000, spawnCooldownTime: 0,
+        powers: {}, effects: [], notifyWhenAttacked: true,
+      };
+      return w;
+    };
+
+    // 1. ranged_mass_attack with all 7 object types + enemy powerCreep in range
+    {
+      const f = buildSpecial();
+      const r = buildSpecial();
+      const rc = spawnCreepRecord(f, { name: "rc", ownerId: "red", pos: { x: 15, y: 16, roomName: "W1N1" }, body: ["ranged_attack", "ranged_attack", "move"] });
+      const rcR = spawnCreepRecord(r, { name: "rc", ownerId: "red", pos: { x: 15, y: 16, roomName: "W1N1" }, body: ["ranged_attack", "ranged_attack", "move"] });
+      rcR.id = rc.id;
+      delete r.creeps[Object.keys(r.creeps).find((k) => r.creeps[k] === rcR)!];
+      r.creeps[rc.id] = rcR;
+      const intents = [{ factionId: "red", kind: "ranged_mass_attack", actorId: rc.id, args: {}, seq: 0 }];
+      f.intents.push(...intents);
+      const ref = await runRefereeTickForRoom(r, "W1N1", intents);
+      resolveTick(f);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, intents), []);
+      assert.ok(f.structures["ctrl1"] && f.structures["ctrl1"].level === 6 && f.structures["ctrl1"].hits === 0);
+      assert.ok(f.structures["lair1"] && f.structures["lair1"].hits === 0);
+      assert.ok(f.structures["port1"] && f.structures["port1"].hits === 0);
+      assert.ok(f.structures["pb1"].hits < C.POWER_BANK_HITS);
+      assert.ok(f.structures["core1"].hits < C.INVADER_CORE_HITS);
+      assert.ok(f.powerCreeps["pc_b"].hits < 1000);
+    }
+
+    // 2. melee attack, ranged_attack, dismantle, tower_attack on controller, keeperLair, portal (and 0 tower energy spent)
+    for (const targetId of ["ctrl1", "lair1", "port1"]) {
+      const f = buildSpecial();
+      const r = buildSpecial();
+      const att = spawnCreepRecord(f, { name: "a", ownerId: "red", pos: { x: 15, y: 16, roomName: "W1N1" }, body: ["attack", "work", "ranged_attack", "move"] });
+      const attR = spawnCreepRecord(r, { name: "a", ownerId: "red", pos: { x: 15, y: 16, roomName: "W1N1" }, body: ["attack", "work", "ranged_attack", "move"] });
+      const oldR = Object.keys(r.creeps)[0];
+      delete r.creeps[oldR];
+      attR.id = att.id;
+      r.creeps[att.id] = attR;
+      const intents = [
+        { factionId: "red", kind: "attack", actorId: att.id, args: { targetId }, seq: 0 },
+        { factionId: "red", kind: "ranged_attack", actorId: att.id, args: { targetId }, seq: 1 },
+        { factionId: "red", kind: "dismantle", actorId: att.id, args: { targetId }, seq: 2 },
+        { factionId: "red", kind: "tower_attack", actorId: "tw_red", args: { targetId }, seq: 3 },
+      ];
+      f.intents.push(...intents);
+      const ref = await runRefereeTickForRoom(r, "W1N1", intents);
+      resolveTick(f);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, intents), []);
+      assert.equal(f.structures["tw_red"].store.energy, 1000, `tower must not spend energy attacking ${targetId}`);
+      assert.ok(f.structures[targetId] && f.structures[targetId].hits === 0);
+    }
+
+    // 3a. nuke landing directly on controller / keeperLair / portal leaves all three intact (no invaderCore in splash)
+    {
+      const f = buildSpecial();
+      const r = buildSpecial();
+      delete f.structures["core1"];
+      delete r.structures["core1"];
+      f.nukes["nk1"] = { id: "nk1", pos: { x: 15, y: 15, roomName: "W1N1" }, launchRoomName: "W0N1", ownerId: "red", timeToLand: 1 };
+      r.nukes["nk1"] = { id: "nk1", pos: { x: 15, y: 15, roomName: "W1N1" }, launchRoomName: "W0N1", ownerId: "red", timeToLand: 1 };
+      const ref = await runRefereeTickForRoom(r, "W1N1", []);
+      runRefereePowerTick([ref], r.time);
+      resolveTick(f);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, []), []);
+      assert.ok(f.structures["ctrl1"] && f.structures["ctrl1"].level === 6 && f.structures["ctrl1"].hits === 0);
+      assert.ok(f.structures["lair1"] && f.structures["lair1"].hits === 0);
+      assert.ok(f.structures["port1"] && f.structures["port1"].hits === 0);
+      assert.equal(f.structures["pb1"], undefined);
+      assert.equal(f.powerCreeps["pc_b"].pos, null);
+      assert.equal(Object.keys(f.tombstones).length, 0);
+    }
+
+    // 3b. nuke splashing invaderCore clears controller in both engines while keeping ctrl1/lair1/port1 intact
+    {
+      const f = buildSpecial();
+      const r = buildSpecial();
+      f.nukes["nk1"] = { id: "nk1", pos: { x: 15, y: 15, roomName: "W1N1" }, launchRoomName: "W0N1", ownerId: "red", timeToLand: 1 };
+      r.nukes["nk1"] = { id: "nk1", pos: { x: 15, y: 15, roomName: "W1N1" }, launchRoomName: "W0N1", ownerId: "red", timeToLand: 1 };
+      const ref = await runRefereeTickForRoom(r, "W1N1", []);
+      runRefereePowerTick([ref], r.time);
+      resolveTick(f);
+      assert.deepEqual(diffRoomStates(f, ref, "W1N1", r.time, undefined, []), []);
+      assert.equal(f.structures["core1"], undefined);
+      assert.ok(f.structures["ctrl1"] && f.structures["ctrl1"].hits === 0 && f.structures["ctrl1"].level === 0);
+      assert.ok(f.structures["lair1"] && f.structures["lair1"].hits === 0);
+      assert.ok(f.structures["port1"] && f.structures["port1"].hits === 0);
+    }
+  });
+});
+
 describe("fuzzer self-test (mutation detection)", () => {
   for (const mut of [
     "no_hitback",
@@ -2293,6 +2477,7 @@ describe("fuzzer self-test (mutation detection)", () => {
     "pc_shield_hits",
     "pc_operate_spawn_round",
     "pc_disrupt_spawn_noop",
+    "damage_indestructible",
   ] as const) {
     it(`detects mutation: ${mut}`, async () => {
       setTestMutation(mut);

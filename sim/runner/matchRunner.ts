@@ -33,6 +33,7 @@ import {
   extractRefereeBeams,
   getLastRefereeEventLog,
   runRefereeMarketTick,
+  runRefereePowerTick,
   runRefereeTickForRoom,
   type InterRoomMove,
   type RuleDiff,
@@ -2217,6 +2218,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
             refResults.push({ rn, refObjects, eventLog, preObjMeta });
           }
           runRefereeMarketTick(refResults.map((r) => r.refObjects), world.time, Object.keys(world.rooms));
+          runRefereePowerTick(refResults.map((r) => r.refObjects), world.time);
           world.time += 1;
           const allInterRoom: InterRoomMove[] = [];
           for (const { rn, refObjects, eventLog, preObjMeta } of refResults) {
@@ -2265,6 +2267,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
               refResults.push({ rn, refObjects });
             }
             runRefereeMarketTick(refResults.map((r) => r.refObjects), shadowData.clone.time, Object.keys(world.rooms));
+            runRefereePowerTick(refResults.map((r) => r.refObjects), shadowData.clone.time);
             for (const { rn, refObjects } of refResults) {
               const diffs = diffRoomStates(
                 world,

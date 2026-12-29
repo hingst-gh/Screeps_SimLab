@@ -16,6 +16,7 @@ import {
   getStructureMaxHits,
   getStructureStoreCapacity,
   isFriendly,
+  isIndestructibleStructure,
   isStructureActive,
   removeStore,
   spawnCreepRecord,
@@ -82,7 +83,8 @@ export type TestMutation =
   | "pc_fortify_allows_damage"
   | "pc_shield_hits"
   | "pc_operate_spawn_round"
-  | "pc_disrupt_spawn_noop";
+  | "pc_disrupt_spawn_noop"
+  | "damage_indestructible";
 let activeTestMutation: TestMutation = "none";
 
 export function setTestMutation(m: TestMutation): void {
@@ -189,6 +191,32 @@ function isWallFortified(s: StructureState): boolean {
     (s.structureType === "constructedWall" || s.structureType === "rampart") &&
     (getEffectLevel(s.effects, C.PWR_FORTIFY) > 0 || getEffectLevel(s.effects, C.EFFECT_INVULNERABILITY) > 0)
   );
+}
+
+function isStructIndestructible(s: StructureState): boolean {
+  return activeTestMutation !== "damage_indestructible" && isIndestructibleStructure(s);
+}
+
+function hasInvulnerableEffect(effects: Array<{ effect: number; level?: number }>): boolean {
+  return (
+    activeTestMutation !== "pc_fortify_allows_damage" &&
+    (getEffectLevel(effects, C.PWR_FORTIFY) > 0 || getEffectLevel(effects, C.EFFECT_INVULNERABILITY) > 0)
+  );
+}
+
+function clearControllerOnInvaderCoreDestroy(idx: SpatialIndex, roomName: string): void {
+  const ctrl = idx.controllersByRoom.get(roomName);
+  if (!ctrl) return;
+  ctrl.ownerId = undefined;
+  ctrl.level = 0;
+  ctrl.progress = 0;
+  ctrl.progressTotal = 0;
+  ctrl.ticksToDowngrade = undefined;
+  ctrl.safeMode = undefined;
+  ctrl.safeModeAvailable = 0;
+  ctrl.safeModeCooldown = undefined;
+  ctrl.isPowerEnabled = false;
+  ctrl.effects = [];
 }
 
 function calcTowerEffect(base: number, dist: number, opEffect: number, disEffect: number): number {
@@ -490,7 +518,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       if (f && it.args.pos) f.pos = { ...it.args.pos };
     } else if (it.kind === "structure_destroy") {
       const s = world.structures[it.actorId];
-      if (s && (s.ownerId === it.factionId || s.structureType === "road" || s.structureType === "container")) {
+      if (s && !isIndestructibleStructure(s) && (s.ownerId === it.factionId || s.structureType === "road" || s.structureType === "container")) {
         idx.removeStructure(s);
         delete world.structures[it.actorId];
       }
@@ -1133,6 +1161,7 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
 
   // PowerCreeps movement, road wearout (ROAD_WEAROUT_POWER_CREEP), portal jump, cooldowns, TTL
   const powerCreeps = world.powerCreeps;
+  const pendingPcInterRooms = new Map<string, { x: number; y: number; roomName: string }>();
   for (const pcId in powerCreeps) {
     const pc = powerCreeps[pcId];
     if (pc.effects.length > 0) tickEffects(pc.effects);
@@ -1162,13 +1191,8 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
           delete world.constructionSites[hostileSite.id];
         }
       }
-      const structsAtNew = idx.getStructuresAt(cand.roomName, cand.toX, cand.toY);
-      const portal = structsAtNew.find((s) => s.structureType === "portal" && s.destination);
-      if (portal && portal.destination && world.rooms[portal.destination.roomName]) {
-        pc.pos = { ...portal.destination };
-      }
     }
-    // Match @screeps/engine processor/intents/power-creeps/tick.js:16-42 (border exit)
+    // Match @screeps/engine processor/intents/power-creeps/tick.js:16-47 (border exit, then portal override)
     let pendingPcInterRoom: { x: number; y: number; roomName: string } | null = null;
     if (isAtEdge(pc.pos.x, pc.pos.y) && pc.ownerId !== "Invader" && pc.ownerId !== "Source Keeper") {
       let exitDir = 0;
@@ -1185,6 +1209,13 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
         }
       }
     }
+    const portalAtPc = idx.getStructuresAt(pc.pos.roomName, pc.pos.x, pc.pos.y).find((s) => s.structureType === "portal" && s.destination);
+    if (portalAtPc && portalAtPc.destination && world.rooms[portalAtPc.destination.roomName]) {
+      pendingPcInterRoom = { ...portalAtPc.destination };
+    }
+    if (pendingPcInterRoom) {
+      pendingPcInterRooms.set(pc.id, pendingPcInterRoom);
+    }
     // Match @screeps/engine processor/intents/power-creeps/tick.js:49-67 (damage & heal)
     const pcDmg = pendingCombat.creepDamage.get(pc.id) ?? 0;
     const pcHeal = pendingCombat.creepHeal.get(pc.id) ?? 0;
@@ -1192,29 +1223,10 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
       pc.hits = Math.min(pc.hitsMax, pc.hits - pcDmg + pcHeal);
     }
     pc.ticksToLive--;
-    if (pc.ticksToLive <= 0 || pc.hits <= 0) {
-      const tombId = world.ids.nextId();
-      world.tombstones[tombId] = {
-        id: tombId,
-        pos: { ...pc.pos },
-        creepName: pc.name,
-        creepId: pc.id,
-        ownerId: pc.ownerId,
-        deathTime: world.time,
-        ticksToDecay: Math.max(0, C.TOMBSTONE_DECAY_POWER_CREEP - 1),
-        store: { ...pc.store },
-      };
-      pc.hits = Math.max(0, pc.hits);
-      pc.pos = null;
-      pc.ticksToLive = 0;
-      pc.spawnCooldownTime = world.time + 1000;
-    } else if (pendingPcInterRoom) {
-      pc.pos = pendingPcInterRoom;
-      pc.exitedOnTick = world.time;
-    }
   }
 
   // 3.6 Nukes tick (exact port of @screeps/engine nukes/tick.js, after creeps/controllers/spawns)
+  const killedByNukePcIds = new Set<string>();
   const nukes = world.nukes;
   for (const id in nukes) {
     if (newlyLaunchedNukeIds && newlyLaunchedNukeIds.has(id)) continue;
@@ -1233,10 +1245,62 @@ export function resolveTick(world: WorldState, skipNpcAi = false): void {
         newlyCreatedSiteIds,
         preTombstones,
         preRuins,
+        killedByNukePcIds,
       );
       nuke.timeToLand = 0; // Kept in room for 1 tick; deleted next tick (nukes/tick.js:80)
     } else {
       nuke.timeToLand -= 1;
+    }
+  }
+
+  // 3.65 Global power creep death (exact port of @screeps/engine global-intents/power.js & _diePowerCreep.js)
+  for (const pcId in powerCreeps) {
+    const pc = powerCreeps[pcId];
+    if (!pc.pos) continue;
+    const killedByNuke = killedByNukePcIds.has(pc.id);
+    if (pc.ticksToLive <= 0 || pc.hits <= 0 || killedByNuke) {
+      if (!killedByNuke) {
+        const tombStore: Record<string, number> = {};
+        const cont = idx
+          .getStructuresAt(pc.pos.roomName, pc.pos.x, pc.pos.y)
+          .find((s) => s.structureType === "container" && s.hits > 0 && world.structures[s.id]);
+        for (const [res, rawAmt] of Object.entries(pc.store)) {
+          let amt = rawAmt ?? 0;
+          if (amt <= 0) continue;
+          if (cont) {
+            const cap = cont.storeCapacity || C.CONTAINER_CAPACITY;
+            const toCont = Math.min(amt, Math.max(0, cap - sumStore(cont.store)));
+            if (toCont > 0) {
+              cont.store[res] = (cont.store[res] ?? 0) + toCont;
+              amt -= toCont;
+            }
+          }
+          if (amt > 0) {
+            tombStore[res] = (tombStore[res] ?? 0) + amt;
+          }
+        }
+        const tombId = world.ids.nextId();
+        world.tombstones[tombId] = {
+          id: tombId,
+          pos: { ...pc.pos },
+          creepName: pc.name,
+          creepId: pc.id,
+          ownerId: pc.ownerId,
+          deathTime: world.time,
+          ticksToDecay: Math.max(0, C.TOMBSTONE_DECAY_POWER_CREEP - 1),
+          store: tombStore,
+        };
+      }
+      pc.hits = Math.max(0, pc.hits);
+      pc.pos = null;
+      pc.ticksToLive = 0;
+      pc.spawnCooldownTime = world.time + 1000;
+    } else {
+      const nextPos = pendingPcInterRooms.get(pc.id);
+      if (nextPos) {
+        pc.pos = nextPos;
+        pc.exitedOnTick = world.time;
+      }
     }
   }
 
@@ -1505,7 +1569,16 @@ function resolveCombatIntent(
   };
   const addStructDmg = (targetId: string, amt: number, attackerFaction: string) => {
     const s = world.structures[targetId];
-    if (!s || s.hits <= 0) return;
+    if (!s) return;
+    if (isStructIndestructible(s)) return;
+    if (activeTestMutation === "damage_indestructible" && isIndestructibleStructure(s)) {
+      s.hits = (s.hits > 0 ? s.hits : 1000) - amt;
+      const f = world.factions[attackerFaction];
+      if (f) f.ledger.damageDealtStructures += amt;
+      if (s.hits <= 0) destroyStructure(world, idx, s);
+      return;
+    }
+    if (s.hits <= 0) return;
     s.hits -= amt;
     const f = world.factions[attackerFaction];
     if (f) f.ledger.damageDealtStructures += amt;
@@ -1566,13 +1639,17 @@ function resolveCombatIntent(
     }
 
     const tStruct = world.structures[it.args.targetId];
-    if (dmg > 0 && tStruct && tStruct.hits > 0 && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 1) {
+    if (dmg > 0 && tStruct && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 1) {
+      if (isStructIndestructible(tStruct)) return;
+      const mutatedIndestr = activeTestMutation === "damage_indestructible" && isIndestructibleStructure(tStruct);
+      if (!mutatedIndestr && tStruct.hits <= 0) return;
       const ramp = idx.getRampartAt(tStruct.pos.roomName, tStruct.pos.x, tStruct.pos.y);
       const hitTarget = ramp ?? tStruct;
-      if (hitTarget.structureType !== "controller" && !isWallFortified(hitTarget)) {
+      if (!isStructIndestructible(hitTarget) && !isWallFortified(hitTarget)) {
         addStructDmg(hitTarget.id, dmg, attacker.ownerId);
-        if (hitTarget.structureType === "powerBank") {
-          const hitBack = Math.floor(dmg * C.POWER_BANK_HIT_BACK);
+        const attackerInOwnSafeMode = Boolean(safeOwner && safeOwner === attacker.ownerId);
+        if (hitTarget.structureType === "powerBank" && !attackerInOwnSafeMode) {
+          const hitBack = dmg * C.POWER_BANK_HIT_BACK;
           addCreepDmg(attacker.id, hitBack, "Source Keeper");
           logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, hitTarget.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: hitBack });
         }
@@ -1618,11 +1695,20 @@ function resolveCombatIntent(
     }
 
     const tStruct = world.structures[it.args.targetId];
-    if (tStruct && tStruct.hits > 0 && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 3) {
+    if (tStruct && tStruct.pos.roomName === attacker.pos.roomName && posRange(attacker.pos.x, attacker.pos.y, tStruct.pos.x, tStruct.pos.y) <= 3) {
+      if (isStructIndestructible(tStruct)) return;
+      const mutatedIndestr = activeTestMutation === "damage_indestructible" && isIndestructibleStructure(tStruct);
+      if (!mutatedIndestr && tStruct.hits <= 0) return;
       const ramp = idx.getRampartAt(tStruct.pos.roomName, tStruct.pos.x, tStruct.pos.y);
       const hitTarget = ramp ?? tStruct;
-      if (hitTarget.structureType !== "controller" && !isWallFortified(hitTarget)) {
+      if (!isStructIndestructible(hitTarget) && !isWallFortified(hitTarget)) {
         addStructDmg(hitTarget.id, dmg, attacker.ownerId);
+        const attackerInOwnSafeMode = Boolean(safeOwner && safeOwner === attacker.ownerId);
+        if (hitTarget.structureType === "powerBank" && !attackerInOwnSafeMode) {
+          const hitBack = dmg * C.POWER_BANK_HIT_BACK;
+          addCreepDmg(attacker.id, hitBack, "Source Keeper");
+          logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, hitTarget.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: hitBack });
+        }
         world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: hitTarget.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "ranged", amount: dmg });
         logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: hitTarget.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       }
@@ -1639,17 +1725,25 @@ function resolveCombatIntent(
     if (attackPower <= 0) return;
 
     const distRate: Record<number, number> = { 0: 1, 1: 1, 2: 0.4, 3: 0.1 };
+    const attackerInOwnSafeMode = Boolean(safeOwner && safeOwner === attacker.ownerId);
     const roomStructs = (idx.structuresByRoom.get(attacker.pos.roomName) ?? []).slice();
     for (let j = 0; j < roomStructs.length; j++) {
       const s = roomStructs[j];
-      if (!world.structures[s.id] || s.hits <= 0) continue;
+      if (!world.structures[s.id] || isStructIndestructible(s)) continue;
+      const mutatedIndestr = activeTestMutation === "damage_indestructible" && isIndestructibleStructure(s);
+      if (!mutatedIndestr && s.hits <= 0) continue;
       if (s.structureType !== "powerBank" && (!s.ownerId || s.ownerId === attacker.ownerId)) continue;
       const r = posRange(attacker.pos.x, attacker.pos.y, s.pos.x, s.pos.y);
       if (r > 3) continue;
       if (s.structureType !== "rampart" && idx.getRampartAt(s.pos.roomName, s.pos.x, s.pos.y)) continue;
-      if (isWallFortified(s)) continue;
+      if (hasInvulnerableEffect(s.effects)) continue;
       const dmg = Math.round(attackPower * distRate[r]);
       addStructDmg(s.id, dmg, attacker.ownerId);
+      if (s.structureType === "powerBank" && !attackerInOwnSafeMode) {
+        const hitBack = dmg * C.POWER_BANK_HIT_BACK;
+        addCreepDmg(attacker.id, hitBack, "Source Keeper");
+        logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, s.id, { targetId: attacker.id, attackType: C.EVENT_ATTACK_TYPE_HIT_BACK, damage: hitBack });
+      }
       world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: s.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "ranged_mass", amount: dmg });
       logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: s.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
     }
@@ -1660,10 +1754,22 @@ function resolveCombatIntent(
       const r = posRange(attacker.pos.x, attacker.pos.y, c.pos.x, c.pos.y);
       if (r > 3) continue;
       if (idx.getRampartAt(c.pos.roomName, c.pos.x, c.pos.y)) continue;
+      if (hasInvulnerableEffect(c.effects)) continue;
       const dmg = Math.round(attackPower * distRate[r]);
       addCreepDmg(c.id, dmg, attacker.ownerId);
       world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: c.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: c.pos.x, toY: c.pos.y, kind: "ranged_mass", amount: dmg });
       logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: c.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
+    }
+    for (const pc of Object.values(world.powerCreeps)) {
+      if (!pc.pos || pc.pos.roomName !== attacker.pos.roomName || pc.ownerId === attacker.ownerId || pc.hits <= 0) continue;
+      const r = posRange(attacker.pos.x, attacker.pos.y, pc.pos.x, pc.pos.y);
+      if (r > 3) continue;
+      if (idx.getRampartAt(pc.pos.roomName, pc.pos.x, pc.pos.y)) continue;
+      if (hasInvulnerableEffect(pc.effects)) continue;
+      const dmg = Math.round(attackPower * distRate[r]);
+      creepDamage.set(pc.id, (creepDamage.get(pc.id) ?? 0) + dmg);
+      world.lastBeams.push({ roomName: attacker.pos.roomName, fromId: attacker.id, toId: pc.id, fromX: attacker.pos.x, fromY: attacker.pos.y, toX: pc.pos.x, toY: pc.pos.y, kind: "ranged_mass", amount: dmg });
+      logEvent(world, attacker.pos.roomName, C.EVENT_ATTACK, attacker.id, { targetId: pc.id, attackType: C.EVENT_ATTACK_TYPE_RANGED_MASS, damage: dmg });
     }
   }
 
@@ -1739,7 +1845,9 @@ function resolveCombatIntent(
         world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: ramp ? ramp.id : targetPc.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: tPos.x, toY: tPos.y, kind: "tower_attack", amount: dmg });
         logEvent(world, tower.pos.roomName, C.EVENT_ATTACK, tower.id, { targetId: ramp ? ramp.id : targetPc.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       } else if (targetStruct && targetStruct.id !== tower.id) {
-        if (targetStruct.hits <= 0 || targetStruct.pos.roomName !== tower.pos.roomName) return;
+        if (isStructIndestructible(targetStruct)) return;
+        const mutatedIndestr = activeTestMutation === "damage_indestructible" && isIndestructibleStructure(targetStruct);
+        if ((!mutatedIndestr && targetStruct.hits <= 0) || targetStruct.pos.roomName !== tower.pos.roomName) return;
         const ramp = idx.getRampartAt(targetStruct.pos.roomName, targetStruct.pos.x, targetStruct.pos.y);
         const hitTarget = ramp ?? targetStruct;
         const dist = posRange(tower.pos.x, tower.pos.y, hitTarget.pos.x, hitTarget.pos.y);
@@ -1748,7 +1856,7 @@ function resolveCombatIntent(
         removeStore(tower.store, "energy", C.TOWER_ENERGY_COST);
         world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
         world.factions[it.factionId].ledger.towerAttackEnergy += C.TOWER_ENERGY_COST;
-        if (!isWallFortified(hitTarget)) addStructDmg(hitTarget.id, dmg, tower.ownerId);
+        if (!isStructIndestructible(hitTarget) && !isWallFortified(hitTarget)) addStructDmg(hitTarget.id, dmg, tower.ownerId);
         world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, toId: hitTarget.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: hitTarget.pos.x, toY: hitTarget.pos.y, kind: "tower_attack", amount: dmg });
         logEvent(world, tower.pos.roomName, C.EVENT_ATTACK, tower.id, { targetId: hitTarget.id, attackType: C.EVENT_ATTACK_TYPE_RANGED, damage: dmg });
       }
@@ -1777,7 +1885,7 @@ function resolveCombatIntent(
       }
     } else if (it.kind === "tower_repair") {
       const target = world.structures[it.args.targetId];
-      if (!target || target.pos.roomName !== tower.pos.roomName || target.hits >= target.hitsMax) return;
+      if (!target || !C.CONSTRUCTION_COST[target.structureType] || isIndestructibleStructure(target) || target.pos.roomName !== tower.pos.roomName || target.hits >= target.hitsMax) return;
       const dist = posRange(tower.pos.x, tower.pos.y, target.pos.x, target.pos.y);
       const amt = calcTowerEffect(C.TOWER_POWER_REPAIR, dist, opEffect, disEffect);
       if (amt <= 0) return;
@@ -1875,9 +1983,12 @@ function destroyStructure(world: WorldState, idx: SpatialIndex, s: StructureStat
       delete world.creeps[spawningCreep.id];
     }
   }
+  if (s.structureType === "invaderCore") {
+    clearControllerOnInvaderCoreDestroy(idx, s.pos.roomName);
+  }
   const ruId = world.ids.nextId();
   const loot: Record<string, number> = { ...s.store };
-  if (s.structureType === "powerBank" && s.power) addStore(loot, "power", s.power);
+  if (s.structureType === "powerBank" && s.power && !(loot.power > 0)) addStore(loot, "power", s.power);
   const decayBase = s.structureType === "powerBank" ? C.RUIN_DECAY_STRUCTURES.powerBank : C.RUIN_DECAY;
   world.ruins[ruId] = {
     id: ruId,
@@ -2056,7 +2167,7 @@ function resolveWorkIntent(
     }
   } else if (it.kind === "repair") {
     const s = world.structures[it.args.targetId];
-    if (!s || s.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) > 3) return;
+    if (!s || !C.CONSTRUCTION_COST[s.structureType] || isIndestructibleStructure(s) || s.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) > 3) return;
     if (s.hits >= s.hitsMax) return;
     const repairPower = calcActiveBodyparts(c, C.WORK) * C.REPAIR_POWER;
     const repairEnergyRemaining = (c.store.energy ?? 0) / C.REPAIR_COST;
@@ -2082,7 +2193,7 @@ function resolveWorkIntent(
   } else if (it.kind === "dismantle") {
     let s = world.structures[it.args.targetId];
     if (!s || s.pos.roomName !== c.pos.roomName || posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) > 1) return;
-    if (s.structureType === "controller") return;
+    if (!C.CONSTRUCTION_COST[s.structureType] || isIndestructibleStructure(s)) return;
     const safeOwner = getRoomSafeModeOwner(idx, s.pos.roomName);
     if (safeOwner && !isFriendly(world, safeOwner, c.ownerId)) return;
     const ramp = idx.getRampartAt(s.pos.roomName, s.pos.x, s.pos.y);
@@ -2932,6 +3043,7 @@ function resolveNukeImpact(
   newlyCreatedSiteIds?: Set<string> | null,
   preTombstones?: Set<string> | null,
   preRuins?: Set<string> | null,
+  killedByNukePcIds?: Set<string> | null,
 ): void {
   const rn = pos.roomName;
 
@@ -2977,11 +3089,12 @@ function resolveNukeImpact(
     }
   }
 
-  // 3. PowerCreeps in room -> hits = 0 (nukes/tick.js:25-27)
+  // 3. PowerCreeps in room -> hits = 0, killedByNuke (nukes/tick.js:25-27)
   for (const id in world.powerCreeps) {
     const pc = world.powerCreeps[id];
     if (pc.pos && pc.pos.roomName === rn) {
       pc.hits = 0;
+      killedByNukePcIds?.add(id);
     }
   }
 
@@ -2999,10 +3112,22 @@ function resolveNukeImpact(
   for (const id in world.structures) {
     const s = world.structures[id];
     if (s.pos.roomName !== rn) continue;
-    if (s.structureType === "controller") ctrl = s;
-    else if (Math.abs(s.pos.x - pos.x) <= 2 && Math.abs(s.pos.y - pos.y) <= 2) roomStructs.push(s);
+    if (s.structureType === "controller") {
+      ctrl = s;
+      if (
+        activeTestMutation === "damage_indestructible" &&
+        Math.abs(s.pos.x - pos.x) <= 2 &&
+        Math.abs(s.pos.y - pos.y) <= 2
+      ) {
+        roomStructs.push(s);
+      }
+      continue;
+    }
+    if (isStructIndestructible(s)) continue;
+    if (Math.abs(s.pos.x - pos.x) <= 2 && Math.abs(s.pos.y - pos.y) <= 2) roomStructs.push(s);
   }
   const destroyByNuke = (s: StructureState) => {
+    if (s.structureType === "invaderCore") clearControllerOnInvaderCoreDestroy(idx, rn);
     if (s.ownerId && world.factions[s.ownerId]) world.factions[s.ownerId].ledger.structuresLost++;
     logEvent(world, rn, C.EVENT_OBJECT_DESTROYED, s.id, { type: s.structureType });
     idx.removeStructure(s);
@@ -3033,8 +3158,10 @@ function resolveNukeImpact(
         for (let i = 0; i < roomStructs.length; i++) {
           const s = roomStructs[i];
           if (s === rampart || s.pos.x !== nx || s.pos.y !== ny || !world.structures[s.id]) continue;
-          if (s.hitsMax <= 0) continue;
-          s.hits -= dmg;
+          if (isStructIndestructible(s)) continue;
+          const mutatedIndestr = activeTestMutation === "damage_indestructible" && isIndestructibleStructure(s);
+          if (!mutatedIndestr && s.hitsMax <= 0) continue;
+          s.hits = (mutatedIndestr && s.hits <= 0 ? 1000 : s.hits) - dmg;
           if (s.hits <= 0) destroyByNuke(s);
         }
       }

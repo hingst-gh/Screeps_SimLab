@@ -693,8 +693,22 @@ export function applyHealToCreep(creep: CreepState, healAmount: number): number 
   return healed;
 }
 
+export const INDESTRUCTIBLE_STRUCTURE_TYPES: ReadonlySet<string> = new Set([
+  "controller",
+  "keeperLair",
+  "portal",
+]);
+
+export function isIndestructibleStructure(s: { structureType: string }): boolean {
+  return INDESTRUCTIBLE_STRUCTURE_TYPES.has(s.structureType);
+}
+
 export function getStructureMaxHits(structureType: string, rcl = 8): number {
   switch (structureType) {
+    case "controller":
+    case "keeperLair":
+    case "portal":
+      return 0;
     case "spawn": return C.SPAWN_HITS;
     case "extension": return C.EXTENSION_HITS;
     case "road": return C.ROAD_HITS;

@@ -16,6 +16,7 @@ export interface ReferenceEngineHandle {
     resetWorld: (objects?: Record<string, any>) => void;
     bulkObjectsWrite: () => any;
     bulkUsersWrite: () => any;
+    bulkUsersPowerCreeps: () => any;
     bulkTransactionsWrite: () => any;
     bulkUsersMoney: () => any;
     bulkUsersResources: () => any;
@@ -35,6 +36,7 @@ export interface ReferenceEngineHandle {
     },
   ) => Promise<any>;
   marketProcessor: (scope: any) => void;
+  powerProcessor: (scope: any) => void;
   terminalNetwork: {
     buildGrid: (activeNodeRooms: string[], bounds: { x: number; y: number; width: number; height: number }) => any;
     isConnected: (grid: any, roomName1: string, roomName2: string) => boolean;
@@ -107,6 +109,7 @@ export function loadReferenceEngine(): ReferenceEngineHandle {
   }
 
   const marketProcessor = require("@screeps/engine/src/processor/global-intents/market.js");
+  const powerProcessor = require("@screeps/engine/src/processor/global-intents/power.js");
   const terminalNetwork = require("@screeps/engine/src/terminal-network.js");
 
   cachedHandle = {
@@ -114,6 +117,7 @@ export function loadReferenceEngine(): ReferenceEngineHandle {
     driver,
     processRoom: mod.exports.processRoom,
     marketProcessor,
+    powerProcessor,
     terminalNetwork,
   };
   return cachedHandle;

@@ -120,6 +120,7 @@ module.exports = {
   world,
   resetWorld,
   constants: common.configManager.config.common.constants,
+  strongholds: common.configManager.config.common.strongholds,
   config: {
     engine: config,
     emit() {},

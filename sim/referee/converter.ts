@@ -7,6 +7,7 @@ import { createPathFinder } from "../engine/pathfinder.ts";
 import {
   calcBodyCost,
   calcCreepCarryCapacity,
+  isIndestructibleStructure,
   type WorldState,
   type IntentRecord,
   type CreepState,
@@ -133,8 +134,7 @@ export function worldRoomToEnginePayload(
       room: roomName,
       x: s.pos.x,
       y: s.pos.y,
-      hits: s.hits,
-      hitsMax: s.hitsMax,
+      ...(isIndestructibleStructure(s) ? {} : { hits: s.hits, hitsMax: s.hitsMax }),
       store: { ...s.store },
     };
     if (RESOURCE_CAP_STRUCTS.has(s.structureType)) {
@@ -205,6 +205,22 @@ export function worldRoomToEnginePayload(
     if (s.structureType === "invaderCore") {
       obj.level = s.level ?? 0;
       obj.user = uid ?? REF_INVADER_USER;
+    }
+    if (s.structureType === "powerBank") {
+      obj.store = { power: s.store.power ?? s.power ?? C.POWER_BANK_CAPACITY_MIN };
+      obj.decayTime = world.config.enableDecay
+        ? gameTime + (s.ticksToDecay ?? C.POWER_BANK_DECAY)
+        : gameTime + Math.max(2, s.ticksToDecay ?? C.POWER_BANK_DECAY);
+    }
+    if (s.structureType === "portal") {
+      if (s.destination) {
+        obj.destination = { room: s.destination.roomName, x: s.destination.x, y: s.destination.y };
+      }
+      if (s.ticksToDecay !== undefined) {
+        obj.decayTime = world.config.enableDecay
+          ? gameTime + s.ticksToDecay
+          : gameTime + Math.max(2, s.ticksToDecay);
+      }
     }
     if (s.effects && s.effects.length > 0) {
       obj.effects = s.effects.map((e) => ({
@@ -401,6 +417,7 @@ export function worldRoomToEnginePayload(
       y: n.pos.y,
       landTime: gameTime + n.timeToLand,
       launchRoomName: n.launchRoomName,
+      actionLog: {},
     };
   }
 
@@ -812,6 +829,49 @@ export function runRefereeMarketTick(
   return true;
 }
 
+// Execute @screeps/engine processor/global-intents/power.js dying powerCreep cleanup across rooms.
+export function runRefereePowerTick(
+  roomObjectsList: Array<Record<string, any>>,
+  gameTime: number,
+): boolean {
+  let eng: ReturnType<typeof loadReferenceEngine> | null = null;
+  let ran = false;
+  for (const objs of roomObjectsList) {
+    const pcs: any[] = [];
+    let hasDying = false;
+    for (const key in objs) {
+      const o = objs[key];
+      if (o && o.type === "powerCreep") {
+        pcs.push(o);
+        if (gameTime >= (o.ageTime ?? Infinity) - 1 || (o.hits ?? 0) <= 0 || Boolean(o.killedByNuke)) {
+          hasDying = true;
+        }
+      }
+    }
+    if (!hasDying) continue;
+    if (!eng) eng = loadReferenceEngine();
+    eng.driver.resetWorld(objs);
+    eng.powerProcessor({
+      usersById: {},
+      userIntents: null,
+      roomObjects: objs,
+      roomObjectsByType: { powerCreep: pcs },
+      bulkObjects: eng.driver.bulkObjectsWrite(),
+      bulkUsersPowerCreeps: eng.driver.bulkUsersPowerCreeps(),
+      gameTime,
+    });
+    const wObjs = eng.driver.world.objects;
+    for (const k of Object.keys(objs)) {
+      if (!(k in wObjs)) delete objs[k];
+    }
+    for (const k of Object.keys(wObjs)) {
+      if (!(k in objs)) objs[k] = wObjs[k];
+    }
+    ran = true;
+  }
+  return ran;
+}
+
 export function applyRefereeObjectsToWorld(
   world: WorldState,
   roomName: string,
@@ -828,11 +888,18 @@ export function applyRefereeObjectsToWorld(
   }
   const prevCreepIds = new Set<string>();
   const seenCreepIds = new Set<string>();
+  const prevPowerCreepIds = new Set<string>();
+  const seenPowerCreepIds = new Set<string>();
   const prevExitedOnTick = new Map<string, number | undefined>();
   for (const c of Object.values(world.creeps)) {
     if (c.pos.roomName === roomName) {
       prevCreepIds.add(c.id);
       prevExitedOnTick.set(c.id, c.exitedOnTick);
+    }
+  }
+  for (const pc of Object.values(world.powerCreeps)) {
+    if (pc.pos?.roomName === roomName) {
+      prevPowerCreepIds.add(pc.id);
     }
   }
   const ctrlOwner = Object.values(world.structures).find(
@@ -979,8 +1046,8 @@ export function applyRefereeObjectsToWorld(
       world.tombstones[id] = {
         id,
         pos: { x: o.x, y: o.y, roomName: o.room },
-        creepName: o.creepName ?? id,
-        creepId: o.creepId ?? id,
+        creepName: o.creepName ?? o.powerCreepName ?? id,
+        creepId: o.creepId ?? o.powerCreepId ?? id,
         ownerId: fromRefUserId(o.user) ?? "blue",
         deathTime: o.deathTime ?? world.time,
         ticksToDecay: Math.max(0, (o.decayTime ?? world.time) - world.time),
@@ -1009,6 +1076,7 @@ export function applyRefereeObjectsToWorld(
         crossRoomNewNukeIds.add(id);
       }
     } else if (o.type === "powerCreep") {
+      seenPowerCreepIds.add(id);
       let pc: PowerCreepState | undefined = world.powerCreeps[id];
       const ownerId = fromRefUserId(o.user) ?? "blue";
       const powers: Record<number, { level: number; cooldown: number }> = {};
@@ -1107,6 +1175,18 @@ export function applyRefereeObjectsToWorld(
       if (o.type === "keeperLair") {
         s.ticksToSpawn = o.nextSpawnTime != null ? Math.max(0, o.nextSpawnTime - world.time) : undefined;
       }
+      if (o.type === "powerBank") {
+        const pAmt: number = o.store?.power ?? o.power ?? C.POWER_BANK_CAPACITY_MIN;
+        s.power = pAmt;
+        s.store = { power: pAmt };
+        s.ticksToDecay = o.decayTime != null ? Math.max(0, o.decayTime - world.time) : undefined;
+      }
+      if (o.type === "portal") {
+        if (o.destination) {
+          s.destination = { x: o.destination.x, y: o.destination.y, roomName: o.destination.room };
+        }
+        s.ticksToDecay = o.decayTime != null ? Math.max(0, o.decayTime - world.time) : undefined;
+      }
       if (o.type === "spawn" && o.spawning) {
         const rem = Math.max(0, (o.spawning.spawnTime ?? world.time) - world.time);
         s.spawning = {
@@ -1128,6 +1208,12 @@ export function applyRefereeObjectsToWorld(
 
   for (const oldId of prevCreepIds) {
     if (!seenCreepIds.has(oldId)) delete world.creeps[oldId];
+  }
+  for (const oldPcId of prevPowerCreepIds) {
+    if (!seenPowerCreepIds.has(oldPcId) && world.powerCreeps[oldPcId]) {
+      world.powerCreeps[oldPcId].pos = null;
+      world.powerCreeps[oldPcId].ticksToLive = 0;
+    }
   }
 
   return interRoomMoves;
@@ -1254,6 +1340,7 @@ export function diffRoomStates(
   for (const pcId in fastWorld.powerCreeps) {
     const fpc = fastWorld.powerCreeps[pcId];
     if (!fpc.pos || fpc.pos.roomName !== roomName || seenPcIds.has(pcId)) continue;
+    if (fpc.exitedOnTick === tick) continue;
     diffs.push({
       roomName, tick, objectId: pcId, objectType: "powerCreep", field: "alive",
       fastValue: true, refValue: false, intents: intentsFor(pcId),
@@ -1311,6 +1398,9 @@ export function diffRoomStates(
     );
     if (rs.hitsMax > 0 || (rs.type === "rampart" && hasShieldEffect)) {
       push(rs._id, rs.type, "hits", fs.hits, rs.hits);
+    }
+    if (isIndestructibleStructure({ structureType: rs.type }) && fs.hits !== 0) {
+      push(rs._id, rs.type, "hits", fs.hits, undefined);
     }
     push(rs._id, rs.type, "effects", encodeFastEffects(fs.effects), encodeRefEffects(rs.effects));
     if (rs.type === "rampart") {
@@ -1397,13 +1487,9 @@ export function diffRoomStates(
     }
   }
 
-  // Detect extra ramparts (including PWR_SHIELD) that exist only in fastWorld
+  // Detect extra structures that exist only in fastWorld (catches asymmetric destruction in both directions)
   for (const fs of fastStructsInRoom) {
     if (matchedFastStructIds.has(fs.id)) continue;
-    const isShieldRamp = fs.structureType === "rampart" && fs.effects.some((e) => e.effect === C.PWR_SHIELD);
-    if (!isShieldRamp && !(fastWorld.config.enableDecay && (fs.structureType === "road" || fs.structureType === "container" || fs.structureType === "rampart"))) {
-      continue;
-    }
     diffs.push({
       roomName, tick, objectId: fs.id, objectType: fs.structureType, field: "exists",
       fastValue: true, refValue: false, intents: intentsFor(fs.id),
@@ -1485,7 +1571,7 @@ export function diffRoomStates(
           !matchedFastTombs.has(t.id) &&
           t.pos.x === rt.x &&
           t.pos.y === rt.y &&
-          t.creepName === (rt.creepName ?? rt._id) &&
+          t.creepName === (rt.creepName ?? rt.powerCreepName ?? rt._id) &&
           t.deathTime === (rt.deathTime ?? tick),
       );
     }

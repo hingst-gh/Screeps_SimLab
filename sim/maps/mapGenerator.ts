@@ -7,6 +7,7 @@ import {
   ensureRoom,
   getStructureMaxHits,
   getStructureStoreCapacity,
+  isIndestructibleStructure,
   type RoomStatusInfo,
   type WorldState,
 } from "../engine/worldState.ts";
@@ -520,8 +521,9 @@ export function loadRoomBlueprint(
   const rcl = ctrl?.level ?? 1;
   for (const s of bp.structures) {
     const id = world.ids.nextId();
-    const hitsMax = s.hitsMax ?? getStructureMaxHits(s.structureType, rcl);
-    const hits = s.hits ?? hitsMax;
+    const indestr = isIndestructibleStructure(s);
+    const hitsMax = indestr ? 0 : (s.hitsMax ?? getStructureMaxHits(s.structureType, rcl));
+    const hits = indestr ? 0 : (s.hits ?? hitsMax);
     const store: Record<string, number> = { energy: 0, ...(s.store ?? {}) };
     const isController = s.structureType === "controller";
     const isOwnedController = isController && Boolean(s.ownerId) && (s.level ?? 0) > 0;
@@ -531,7 +533,7 @@ export function loadRoomBlueprint(
       ownerId: s.ownerId,
       pos: { x: s.x, y: s.y, roomName: bp.roomName },
       hits,
-      hitsMax: Math.max(hitsMax, hits),
+      hitsMax: indestr ? 0 : Math.max(hitsMax, hits),
       store,
       storeCapacity: getStructureStoreCapacity(s.structureType, rcl),
       effects: [],
