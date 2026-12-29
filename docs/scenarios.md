@@ -667,7 +667,7 @@ List every rule row from the 3.1–3.7 matrix with its current state (`done`, `e
 npm run sim -- rules [--state done|excluded|missing] [--json]
 ```
 
-`EXCLUDED_RULES` used by `sim:bench`, `sim:fuzz`, and `--shadow` is derived directly from `sim/referee/rulesCatalog.ts`. All 6 previously excluded Phase 2/Later rules (`S6`, `S8`, `L1`, `L2`, `N5`, `N6`) are now `done` (`total=47`, `done=43`, `excluded=0`, remaining `missing=4`: `P2`, `P3`, `P4`, `P6`).
+`EXCLUDED_RULES` used by `sim:bench`, `sim:fuzz`, and `--shadow` is derived directly from `sim/referee/rulesCatalog.ts`. All 47 rules in the matrix (including `P2`, `P3`, `P4`, `P6`) are `done` (`total=47`, `done=47`, `excluded=0`, `missing=0`).
 
 ## Replay Viewer (`sim/ui/replay.html`)
 

@@ -1,6 +1,6 @@
 // sim/tests/rules.test.ts — Full Screeps rule matrix (Section 3 of unified-sim-lab-brief).
 // Phase 1 (Must): 18 rows implemented and passing.
-// Phase 2 (Should/Later): 29 rows marked { todo } — never deleted, never loosened.
+// Phase 2 (Should/Later): all 29 rows implemented (47/47 total, 0 todo).
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -597,9 +597,194 @@ describe("rules matrix — 3.3 PathFinder", () => {
     assert.ok(res.path.some((p) => p.roomName === "W0N1"));
   });
 
-  it("P2: default costs & cost matrix wall protection audit", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("P3: border diagonal clip restrictions audit", { todo: "Phase 2 (Should/Later)" }, () => {});
-  it("P4: incomplete/maxOps/flee full audit", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("P2: default costs & cost matrix overrides (including wall override, 255 block, 0 preserve) on native & fallback", () => {
+    for (const forceFallback of [false, true]) {
+      const label = forceFallback ? "fallback" : "native";
+      const t = new Uint8Array(2500);
+      t[10 * 50 + 10] = 1; // wall at (10,10)
+      t[10 * 50 + 12] = 2; // swamp at (12,10)
+      t[9 * 50 + 10] = 1;
+      t[11 * 50 + 10] = 1;
+      t[9 * 50 + 11] = 1;
+      t[11 * 50 + 11] = 1;
+      const pf = createPathFinder(
+        (rn) => (rn === "W1N1" ? t : undefined),
+        undefined,
+        () => ["W1N1"],
+        { forceFallback },
+      );
+
+      // Default plainCost=1, swampCost=5
+      const rSwamp = pf.search({ x: 11, y: 10, roomName: "W1N1" }, { pos: { x: 13, y: 10, roomName: "W1N1" }, range: 0 });
+      assert.equal(rSwamp.incomplete, false, `${label}: swamp reachable`);
+      assert.ok(rSwamp.cost <= 3, `${label}: avoids swamp via plain (expected <=3, got ${rSwamp.cost})`);
+
+      const rSwampForced = pf.search(
+        { x: 11, y: 10, roomName: "W1N1" },
+        { pos: { x: 12, y: 10, roomName: "W1N1" }, range: 0 },
+        { swampCost: 10 },
+      );
+      assert.equal(rSwampForced.cost, 10, `${label}: custom swampCost applies`);
+
+      // CostMatrix 0 preserves wall (must detour around wall)
+      const cmZero = new pf.CostMatrix();
+      cmZero.set(10, 10, 0);
+      const rZero = pf.search(
+        { x: 9, y: 10, roomName: "W1N1" },
+        { pos: { x: 11, y: 10, roomName: "W1N1" }, range: 0 },
+        { roomCallback: () => cmZero },
+      );
+      assert.equal(rZero.path.some((p) => p.x === 10 && p.y === 10), false, `${label}: CM=0 preserves natural wall`);
+
+      // CostMatrix 1..254 overrides BOTH natural wall and swamp (matches official Screeps & @xxscreeps/pathfinder)
+      const cmOverride = new pf.CostMatrix();
+      cmOverride.set(10, 10, 1);
+      cmOverride.set(12, 10, 2);
+      const rWallOv = pf.search(
+        { x: 9, y: 10, roomName: "W1N1" },
+        { pos: { x: 11, y: 10, roomName: "W1N1" }, range: 0 },
+        { roomCallback: () => cmOverride },
+      );
+      assert.equal(rWallOv.incomplete, false, `${label}: CM=1 overrides wall`);
+      assert.equal(rWallOv.cost, 2, `${label}: direct cost through CM=1 wall`);
+      assert.ok(rWallOv.path.some((p) => p.x === 10 && p.y === 10), `${label}: passes through overridden wall`);
+
+      const rSwampOv = pf.search(
+        { x: 11, y: 10, roomName: "W1N1" },
+        { pos: { x: 12, y: 10, roomName: "W1N1" }, range: 0 },
+        { swampCost: 10, roomCallback: () => cmOverride },
+      );
+      assert.equal(rSwampOv.cost, 2, `${label}: CM=2 overrides swampCost=10`);
+
+      // CostMatrix 255 blocks plain tile
+      const cmBlock = new pf.CostMatrix();
+      cmBlock.set(15, 10, 255);
+      const rBlk = pf.search(
+        { x: 14, y: 10, roomName: "W1N1" },
+        { pos: { x: 16, y: 10, roomName: "W1N1" }, range: 0 },
+        { roomCallback: () => cmBlock },
+      );
+      assert.equal(rBlk.path.some((p) => p.x === 15 && p.y === 10), false, `${label}: CM=255 blocks plain tile`);
+    }
+  });
+
+  it("P3: border diagonal clip restrictions and no edge walking on native & fallback", () => {
+    for (const forceFallback of [false, true]) {
+      const label = forceFallback ? "fallback" : "native";
+      const t1 = new Uint8Array(2500);
+      const t2 = new Uint8Array(2500);
+      const rooms = new Map<string, Uint8Array>([["W1N1", t1], ["W0N1", t2]]);
+      const pf = createPathFinder(
+        (rn) => rooms.get(rn),
+        undefined,
+        () => ["W1N1", "W0N1"],
+        { forceFallback },
+      );
+
+      // Moving along exit edge (48,25) -> (49,27) must NOT walk along x=49 via (49,26); it steps inward via (48,26)
+      const alongFrom48 = pf.search({ x: 48, y: 25, roomName: "W1N1" }, { pos: { x: 49, y: 27, roomName: "W1N1" }, range: 0 });
+      assert.equal(alongFrom48.incomplete, false, `${label}: along-border from x=48 reachable`);
+      assert.equal(alongFrom48.path.some((p) => p.roomName === "W1N1" && p.x === 49 && p.y === 26), false, `${label}: must not walk along border`);
+      assert.ok(alongFrom48.path.some((p) => p.roomName === "W1N1" && p.x === 48), `${label}: must stay inward at x=48`);
+
+      // Starting on border (49,25) -> (49,27) must step inward to x=48 and never step onto (49,26)
+      const along = pf.search({ x: 49, y: 25, roomName: "W1N1" }, { pos: { x: 49, y: 27, roomName: "W1N1" }, range: 0 });
+      assert.equal(along.path.some((p) => p.roomName === "W1N1" && p.x === 49 && p.y === 26), false, `${label}: must not walk along edge tile (49,26)`);
+      assert.ok(along.path.some((p) => p.roomName === "W1N1" && p.x === 48), `${label}: must step inward off border`);
+
+      // Crossing room border diagonally must cross orthogonally (no W1N1:49,y -> W0N1:0,y' with y !== y')
+      const cross = pf.search({ x: 48, y: 25, roomName: "W1N1" }, { pos: { x: 1, y: 27, roomName: "W0N1" }, range: 0 });
+      assert.equal(cross.incomplete, false, `${label}: cross-border reachable`);
+      const full = [{ x: 48, y: 25, roomName: "W1N1" }, ...cross.path];
+      for (let i = 1; i < full.length; i++) {
+        const a = full[i - 1];
+        const b = full[i];
+        if (a.roomName !== b.roomName) {
+          assert.equal(a.y, b.y, `${label}: horizontal border crossing must keep y equal (${JSON.stringify(a)} -> ${JSON.stringify(b)})`);
+        }
+      }
+
+      // Direct step from (49,25) to W0N1:(1,26) must cross orthogonally via W0N1:(0,25), never clipping diagonally to W0N1:(0,26)
+      const diag = pf.search({ x: 49, y: 25, roomName: "W1N1" }, { pos: { x: 1, y: 26, roomName: "W0N1" }, range: 0 });
+      assert.equal(diag.incomplete, false, `${label}: diag border reachable`);
+      assert.deepEqual(
+        diag.path.map((p) => `${p.roomName}:${p.x},${p.y}`),
+        ["W0N1:0,25", "W0N1:1,26"],
+        `${label}: must cross orthogonally to W0N1:0,25 before stepping diagonally inward`,
+      );
+    }
+  });
+
+  it("P4: incomplete/maxOps/maxCost/flee and cross-instance native terrain isolation on native & fallback", () => {
+    for (const forceFallback of [false, true]) {
+      const label = forceFallback ? "fallback" : "native";
+      const t = new Uint8Array(2500);
+      const pf = createPathFinder(
+        (rn) => (rn === "W1N1" ? t : undefined),
+        undefined,
+        () => ["W1N1"],
+        { forceFallback },
+      );
+
+      // maxOps cutoff
+      const rOps = pf.search(
+        { x: 5, y: 25, roomName: "W1N1" },
+        { pos: { x: 45, y: 25, roomName: "W1N1" }, range: 0 },
+        { maxOps: 5 },
+      );
+      assert.equal(rOps.incomplete, true, `${label}: maxOps=5 must be incomplete`);
+
+      // maxCost cutoff
+      const rCost = pf.search(
+        { x: 5, y: 25, roomName: "W1N1" },
+        { pos: { x: 25, y: 25, roomName: "W1N1" }, range: 0 },
+        { maxCost: 5 },
+      );
+      assert.equal(rCost.incomplete, true, `${label}: maxCost=5 must be incomplete`);
+
+      // flee success
+      const rFlee = pf.search(
+        { x: 25, y: 25, roomName: "W1N1" },
+        { pos: { x: 25, y: 25, roomName: "W1N1" }, range: 5 },
+        { flee: true },
+      );
+      assert.equal(rFlee.incomplete, false, `${label}: open flee succeeds`);
+      assert.equal(rFlee.path.length, 5, `${label}: flee steps to range 5`);
+
+      // flee trapped inside walled box -> incomplete
+      const tTrap = new Uint8Array(2500);
+      for (let x = 23; x <= 27; x++) {
+        tTrap[23 * 50 + x] = 1;
+        tTrap[27 * 50 + x] = 1;
+      }
+      for (let y = 23; y <= 27; y++) {
+        tTrap[y * 50 + 23] = 1;
+        tTrap[y * 50 + 27] = 1;
+      }
+      const pfTrap = createPathFinder(
+        (rn) => (rn === "W1N1" ? tTrap : undefined),
+        undefined,
+        () => ["W1N1"],
+        { forceFallback },
+      );
+      const rTrap = pfTrap.search(
+        { x: 25, y: 25, roomName: "W1N1" },
+        { pos: { x: 25, y: 25, roomName: "W1N1" }, range: 5 },
+        { flee: true },
+      );
+      assert.equal(rTrap.incomplete, true, `${label}: trapped flee must be incomplete`);
+    }
+
+    // Cross-instance terrain cache isolation (same room name "W1N1", different terrain buffers)
+    const openTerrain = new Uint8Array(2500);
+    const walledTerrain = new Uint8Array(2500);
+    for (let y = 0; y < 50; y++) walledTerrain[y * 50 + 20] = 1;
+    const pfOpen = createPathFinder((rn) => (rn === "W1N1" ? openTerrain : undefined), undefined, () => ["W1N1"]);
+    const pfWall = createPathFinder((rn) => (rn === "W1N1" ? walledTerrain : undefined), undefined, () => ["W1N1"]);
+    assert.equal(pfOpen.search({ x: 18, y: 25, roomName: "W1N1" }, { pos: { x: 22, y: 25, roomName: "W1N1" }, range: 0 }).incomplete, false);
+    assert.equal(pfWall.search({ x: 18, y: 25, roomName: "W1N1" }, { pos: { x: 22, y: 25, roomName: "W1N1" }, range: 0 }).incomplete, true);
+    assert.equal(pfOpen.search({ x: 18, y: 25, roomName: "W1N1" }, { pos: { x: 22, y: 25, roomName: "W1N1" }, range: 0 }).incomplete, false);
+  });
 
   it("P5: moveTo returns ERR_NO_BODYPART, ERR_TIRED, avoids shut ramparts, caches reusePath", () => {
     const { world, blueRealm, ctx } = setup(["W1N1"]);
@@ -625,7 +810,67 @@ describe("rules matrix — 3.3 PathFinder", () => {
     void walker;
   });
 
-  it("P6: Game.map helpers full audit", { todo: "Phase 2 (Should/Later)" }, () => {});
+  it("P6: Game.map helpers full audit (exits, route, linearDistance continuous, terrain, status, terminals, visual)", () => {
+    const { world, blueRealm, ctx } = setup(["W1N1", "W0N1", "E0N1"]);
+    world.rooms["W0N1"].terrain[10 * 50 + 10] = 1; // wall
+    world.rooms["W0N1"].terrain[10 * 50 + 11] = 2; // swamp
+    world.rooms["E0N1"].status = { status: "closed", timestamp: null };
+    const bc = ctx(blueRealm, "blue");
+    const map = bc.Game.map;
+
+    // describeExits / findExit / findRoute
+    assert.equal(map.describeExits("INVALID"), null);
+    const exits = map.describeExits("W1N1");
+    assert.equal(exits[C.FIND_EXIT_RIGHT], "W0N1");
+    assert.equal(map.findExit("W1N1", "W1N1"), C.ERR_INVALID_ARGS);
+    assert.equal(map.findExit("W1N1", "BAD"), C.ERR_NO_PATH);
+    assert.equal(map.findExit("W1N1", "W0N1"), C.FIND_EXIT_RIGHT);
+    assert.deepEqual(map.findRoute("W1N1", "W1N1"), []);
+    assert.equal(map.findRoute("BAD", "W1N1"), C.ERR_NO_PATH);
+    assert.equal(map.findRoute("W1N1", "W0N1", { routeCallback: () => Infinity }), C.ERR_NO_PATH);
+    const r = map.findRoute("W1N1", "W0N1", { routeCallback: () => "not-a-num" as any });
+    assert.deepEqual(r, [{ exit: C.FIND_EXIT_RIGHT, room: "W0N1" }]);
+
+    // getRoomLinearDistance (non-continuous & continuous wrap around worldSize=202)
+    assert.equal(map.getRoomLinearDistance("W1N1", "W0N1"), 1);
+    assert.equal(map.getRoomLinearDistance("W100N1", "E100N1", false), 201);
+    assert.equal(map.getRoomLinearDistance("W100N1", "E100N1", true), 1);
+    assert.equal(map.getRoomLinearDistance("INVALID", "W0N1"), Infinity);
+
+    // getRoomTerrain & getTerrainAt
+    assert.equal(map.getRoomTerrain("W0N1").get(10, 10), 1);
+    assert.equal(map.getTerrainAt(10, 10, "W0N1"), "wall");
+    assert.equal(map.getTerrainAt(11, 10, "W0N1"), "swamp");
+    assert.equal(map.getTerrainAt(12, 10, "W0N1"), "plain");
+    assert.equal(map.getTerrainAt(new blueRealm.globals.RoomPosition(10, 10, "W0N1")), "wall");
+
+    // getRoomStatus / isRoomAvailable / getWorldSize / hasTerminalConnection
+    assert.equal(map.getWorldSize(), 202);
+    assert.equal(map.getRoomStatus("BAD"), undefined);
+    assert.deepEqual(map.getRoomStatus("W1N1"), { status: "normal", timestamp: null });
+    assert.deepEqual(map.getRoomStatus("E0N1"), { status: "closed", timestamp: null });
+    assert.equal(map.isRoomAvailable("W1N1"), true);
+    assert.equal(map.isRoomAvailable("E0N1"), false);
+    assert.equal(map.hasTerminalConnection("W1N1", "W0N1"), true);
+    assert.equal(map.hasTerminalConnection("W1N1", "E0N1"), false);
+    assert.equal(map.hasTerminalConnection("W1N1", "W99N99"), false);
+    assert.equal(map.hasTerminalConnection("BAD", "W0N1"), false);
+
+    // Game.map.visual
+    const v = map.visual;
+    v.clear();
+    assert.equal(v.getSize(), 0);
+    const p1 = new blueRealm.globals.RoomPosition(25, 25, "W1N1");
+    const p2 = new blueRealm.globals.RoomPosition(25, 25, "W0N1");
+    assert.equal(v.line(p1, p2).circle(p1).rect(p1, 10, 10).poly([p1, p2]).text("hi", p1), v);
+    assert.ok(v.getSize() > 0);
+    const exported = v.export();
+    assert.equal(exported.split("\n").length, 5);
+    v.clear();
+    assert.equal(v.getSize(), 0);
+    v.import(exported);
+    assert.equal(v.export().split("\n").length, 5);
+  });
 });
 
 describe("rules matrix — 3.4 Structures, decay and limits", () => {

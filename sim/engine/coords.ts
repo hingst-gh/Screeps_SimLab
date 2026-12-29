@@ -49,12 +49,19 @@ export function getAdjacentRoomName(roomName: string, exitDir: number): string |
 export function getRoomLinearDistance(
   roomName1: string,
   roomName2: string,
-  _continuous = false,
+  continuous = false,
+  worldSize = 202,
 ): number {
   const c1 = parseRoomName(roomName1);
   const c2 = parseRoomName(roomName2);
   if (!c1 || !c2) return Infinity;
-  return Math.max(Math.abs(c1.wx - c2.wx), Math.abs(c1.wy - c2.wy));
+  let dx = Math.abs(c1.wx - c2.wx);
+  let dy = Math.abs(c1.wy - c2.wy);
+  if (continuous) {
+    dx = Math.min(worldSize - dx, dx);
+    dy = Math.min(worldSize - dy, dy);
+  }
+  return Math.max(dx, dy);
 }
 
 export function classifyRoomType(

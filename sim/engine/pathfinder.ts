@@ -152,6 +152,7 @@ function packTerrain625(rowMajor: Uint8Array): Uint8Array {
 
 const loadedTerrainKeys = new WeakMap<Uint8Array, string>();
 let lastTerrainWorldSignature = "";
+let lastLoadedPfToken: object | null = null;
 
 export interface PathFinderImpl {
   CostMatrix: typeof CostMatrix;
@@ -167,7 +168,9 @@ export function createPathFinder(
   getTerrain: (roomName: string) => Uint8Array | undefined,
   wrapPos?: (x: number, y: number, roomName: string) => PathPos,
   getAllRoomNames?: () => string[],
+  pfOpts?: { forceFallback?: boolean },
 ): PathFinderImpl {
+  const pfToken = {};
   const makePos = (x: number, y: number, roomName: string): PathPos =>
     wrapPos ? wrapPos(x, y, roomName) : { x, y, roomName };
 
@@ -193,10 +196,11 @@ export function createPathFinder(
       entries.push([rid, cached.colMajor]);
     }
     const sig = names.join(",");
-    if (dirty || sig !== lastTerrainWorldSignature) {
+    if (dirty || sig !== lastTerrainWorldSignature || lastLoadedPfToken !== pfToken) {
       // Load all known rooms into @xxscreeps/pathfinder
       nativePf.loadTerrain(entries);
       lastTerrainWorldSignature = sig;
+      lastLoadedPfToken = pfToken;
     }
   };
 
@@ -218,7 +222,7 @@ export function createPathFinder(
       const maxCost = opts.maxCost ?? 0x7fffffff;
       const heuristicWeight = opts.heuristicWeight ?? 1.2;
 
-      if (nativePf) {
+      if (nativePf && !pfOpts?.forceFallback) {
         const originPacked = packWorldPos(origin.x, origin.y, origin.roomName);
         if (originPacked === null) {
           return { path: [], ops: 0, cost: 0, incomplete: true };
@@ -415,14 +419,14 @@ function jsFallbackSearch(
   let ops = 0;
 
   const costAt = (r: Cached, x: number, y: number) => {
-    const t = r.terrain[y * 50 + x];
-    // P2: wall tiles are NEVER walkable even if CostMatrix specifies > 0
-    if (t & 1) return 0;
+    // Match official Screeps & @xxscreeps/pathfinder: CostMatrix 1..254 overrides terrain (even walls), 255 blocks, 0 falls through.
     if (r.matrix) {
       const v = r.matrix.get(x, y);
       if (v >= 255) return 0;
       if (v > 0) return v;
     }
+    const t = r.terrain[y * 50 + x];
+    if (t & 1) return 0;
     return t & 2 ? opts.swampCost : opts.plainCost;
   };
 
@@ -465,10 +469,10 @@ function jsFallbackSearch(
       let tx = nx;
       let ty = ny;
       if (nx < 0 || nx >= 50 || ny < 0 || ny >= 50) {
+        if (cx !== nx && cy !== ny) continue; // P3: only orthogonal room-border crossings
         let wx = cr.wx; let wy = cr.wy;
         if (nx < 0) { wx--; tx = 49; } else if (nx >= 50) { wx++; tx = 0; }
         if (ny < 0) { wy--; ty = 49; } else if (ny >= 50) { wy++; ty = 0; }
-        if (wx !== cr.wx && wy !== cr.wy) continue; // P3: no diagonal room crossing
         const nextR = getRoom(formatRoomName(wx, wy));
         if (!nextR) continue;
         tr = nextR;

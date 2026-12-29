@@ -563,13 +563,13 @@ module.exports.loop = function() {
     );
     assert.deepEqual(excl.rules.map((r: any) => r.id), []);
     assert.equal(all.counts.excluded, 0);
-    assert.equal(all.counts.done, 43);
-    assert.equal(all.counts.missing, 4);
+    assert.equal(all.counts.done, 47);
+    assert.equal(all.counts.missing, 0);
 
     const missRes = runCli(["rules", "--state", "missing", "--json"]);
     assert.equal(missRes.status, 0, missRes.stderr);
     const miss = JSON.parse(missRes.stdout);
-    assert.deepEqual(miss.rules.map((r: any) => r.id), ["P2", "P3", "P4", "P6"]);
+    assert.deepEqual(miss.rules.map((r: any) => r.id), []);
 
     const badFlag = runCli(["rules", "--sttae", "excluded"]);
     assert.notEqual(badFlag.status, 0);

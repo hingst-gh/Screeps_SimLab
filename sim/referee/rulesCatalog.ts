@@ -36,11 +36,11 @@ export const RULES_CATALOG: readonly RuleCatalogEntry[] = [
 
   // 3.3 PathFinder & Game.map
   { id: "P1", section: "3.3 PathFinder", state: "done", summary: "Blocked room via roomCallback=false consumes no maxRooms slot" },
-  { id: "P2", section: "3.3 PathFinder", state: "missing", summary: "Default costs & cost matrix wall protection audit not yet verified", phase: "Should" },
-  { id: "P3", section: "3.3 PathFinder", state: "missing", summary: "Border diagonal clip restrictions audit not yet verified", phase: "Should" },
-  { id: "P4", section: "3.3 PathFinder", state: "missing", summary: "incomplete/maxOps/flee full audit not yet verified", phase: "Should" },
+  { id: "P2", section: "3.3 PathFinder", state: "done", summary: "Default plain/swamp costs and CostMatrix overrides (1..254 overrides terrain/wall, 255 blocks, 0 preserves terrain) verified on native & fallback" },
+  { id: "P3", section: "3.3 PathFinder", state: "done", summary: "Border crossings enforce orthogonal steps (no diagonal room-border clip or edge walk) verified on native & fallback" },
+  { id: "P4", section: "3.3 PathFinder", state: "done", summary: "incomplete/maxOps/maxCost/flee and cross-instance native terrain cache isolation verified on native & fallback" },
   { id: "P5", section: "3.3 PathFinder", state: "done", summary: "moveTo returns ERR_NO_BODYPART, ERR_TIRED, avoids shut ramparts, caches reusePath" },
-  { id: "P6", section: "3.3 PathFinder", state: "missing", summary: "Game.map helpers full audit not yet verified", phase: "Should" },
+  { id: "P6", section: "3.3 PathFinder", state: "done", summary: "Game.map helpers (describeExits, findExit, findRoute, getRoomLinearDistance continuous, getRoomTerrain, getTerrainAt, getRoomStatus, isRoomAvailable, getWorldSize, hasTerminalConnection, visual)" },
 
   // 3.4 Structures, decay and limits
   { id: "S1", section: "3.4 Structures", state: "done", summary: "Rampart decay timing, hitsMax sync, PWR_SHIELD skip/expire, and new-rampart timer" },

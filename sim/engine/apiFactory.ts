@@ -187,8 +187,12 @@ export function createScreepsRealm(params: {
     toRoom: string | { name: string },
     opts?: { routeCallback?: (rn: string, from: string) => number },
   ): Array<{ exit: number; room: string }> | number => {
-    const start = typeof fromRoom === "string" ? fromRoom : fromRoom.name;
-    const goal = typeof toRoom === "string" ? toRoom : toRoom.name;
+    const start = typeof fromRoom === "string" ? fromRoom : fromRoom?.name;
+    const goal = typeof toRoom === "string" ? toRoom : toRoom?.name;
+    const roomRe = /^(W|E)\d+(N|S)\d+$/;
+    if (typeof start !== "string" || !roomRe.test(start) || typeof goal !== "string" || !roomRe.test(goal)) {
+      return C.ERR_NO_PATH;
+    }
     if (start === goal) return [];
     const world = getWorld();
     if (!world.rooms[start] || !world.rooms[goal]) return C.ERR_NO_PATH;
@@ -218,7 +222,9 @@ export function createScreepsRealm(params: {
         if (!next || visited.has(next)) continue;
         const cb = opts?.routeCallback ? opts.routeCallback(next, cur.room) : 1;
         if (cb === Infinity) continue;
-        const nc = cur.cost + (typeof cb === "number" ? cb : 1);
+        const raw = Number(cb);
+        const stepCost = Number.isFinite(raw) && raw > 0 ? raw : 1;
+        const nc = cur.cost + stepCost;
         if (nc < (dist.get(next) ?? Infinity)) {
           dist.set(next, nc);
           prev.set(next, { room: cur.room, exit: Number(dirStr) });
@@ -2705,6 +2711,48 @@ export function createScreepsRealm(params: {
     }, "Game.market");
 
     // 6. Game.map
+    const mapVisualItems: string[] = [];
+    const mapVisual = {
+      line(pos1: any, pos2: any, style?: Record<string, any>) {
+        mapVisualItems.push(JSON.stringify({ t: "l", x1: pos1.x, y1: pos1.y, n1: pos1.roomName, x2: pos2.x, y2: pos2.y, n2: pos2.roomName, s: style }));
+        return mapVisual;
+      },
+      circle(pos: any, style?: Record<string, any>) {
+        mapVisualItems.push(JSON.stringify({ t: "c", x: pos.x, y: pos.y, n: pos.roomName, s: style }));
+        return mapVisual;
+      },
+      rect(topLeftPos: any, width: number, height: number, style?: Record<string, any>) {
+        mapVisualItems.push(JSON.stringify({ t: "r", x: topLeftPos.x, y: topLeftPos.y, n: topLeftPos.roomName, w: width, h: height, s: style }));
+        return mapVisual;
+      },
+      poly(points: any[], style?: Record<string, any>) {
+        mapVisualItems.push(JSON.stringify({ t: "p", points, s: style }));
+        return mapVisual;
+      },
+      text(text: string, pos: any, style?: Record<string, any>) {
+        mapVisualItems.push(JSON.stringify({ t: "t", text, x: pos.x, y: pos.y, n: pos.roomName, s: style }));
+        return mapVisual;
+      },
+      clear() {
+        mapVisualItems.length = 0;
+        return mapVisual;
+      },
+      getSize() {
+        return mapVisualItems.length === 0 ? 0 : Buffer.byteLength(mapVisualItems.join("\n"), "utf8");
+      },
+      export() {
+        return mapVisualItems.join("\n");
+      },
+      import(val: string) {
+        if (typeof val === "string" && val.length > 0) {
+          for (const line of val.split("\n")) {
+            if (line) mapVisualItems.push(line);
+          }
+        }
+        return mapVisual;
+      },
+    };
+    const roomNameRe = /^(W|E)\d+(N|S)\d+$/;
     const map = wrapObj({
       describeExits(roomName: string) {
         return describeExitsImpl(roomName);
@@ -2720,8 +2768,17 @@ export function createScreepsRealm(params: {
         const terrain = new RoomTerrain(roomName);
         return apiTracker ? apiTracker.wrap(terrain, "RoomTerrain") : terrain;
       },
+      getTerrainAt(xOrPos: number | { x: number; y: number; roomName: string }, y?: number | string, roomName?: string): "plain" | "swamp" | "wall" {
+        const px = typeof xOrPos === "object" && xOrPos !== null ? xOrPos.x : xOrPos;
+        const py = typeof xOrPos === "object" && xOrPos !== null ? xOrPos.y : Number(y);
+        const rn = typeof xOrPos === "object" && xOrPos !== null ? xOrPos.roomName : String(roomName ?? "");
+        const mask = new RoomTerrain(rn).get(px, py);
+        if (mask & 1) return "wall";
+        if (mask & 2) return "swamp";
+        return "plain";
+      },
       getRoomStatus(roomName: string) {
-        if (typeof roomName !== "string" || !/^(W|E)\d+(N|S)\d+$/.test(roomName)) {
+        if (typeof roomName !== "string" || !roomNameRe.test(roomName)) {
           return undefined;
         }
         const room = world.rooms[roomName];
@@ -2734,13 +2791,25 @@ export function createScreepsRealm(params: {
       getWorldSize() {
         return 202;
       },
+      hasTerminalConnection(roomName1: string, roomName2: string) {
+        if (typeof roomName1 !== "string" || typeof roomName2 !== "string" || !roomNameRe.test(roomName1) || !roomNameRe.test(roomName2)) {
+          return false;
+        }
+        const r1 = world.rooms[roomName1];
+        const r2 = world.rooms[roomName2];
+        if (!r1 || !r2) return false;
+        return (r1.status?.status ?? "normal") !== "closed" && (r2.status?.status ?? "normal") !== "closed";
+      },
       isRoomAvailable(roomName: string) {
-        if (typeof roomName !== "string" || !/^(W|E)\d+(N|S)\d+$/.test(roomName)) {
+        if (typeof roomName !== "string" || !roomNameRe.test(roomName)) {
           return false;
         }
         const room = world.rooms[roomName];
         if (!room) return false;
         return (room.status?.status ?? "normal") !== "closed";
+      },
+      get visual() {
+        return mapVisual;
       },
     }, "Game.map");
 
