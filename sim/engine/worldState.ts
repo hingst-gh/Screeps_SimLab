@@ -990,6 +990,7 @@ export function getRoomEnergyStats(world: WorldState, roomName: string, ownerId?
 export function spawnCreepRecord(
   world: WorldState,
   opts: {
+    id?: string;
     name: string;
     ownerId: string;
     pos: PosData;
@@ -1002,7 +1003,7 @@ export function spawnCreepRecord(
     ticksToLive?: number;
   },
 ): CreepState {
-  const id = world.ids.nextId();
+  const id = opts.id && !world.creeps[opts.id] ? opts.id : world.ids.nextId();
   const body: BodyPartState[] = opts.body.map((type, idx) => ({
     type,
     hits: 100,

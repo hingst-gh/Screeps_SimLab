@@ -595,6 +595,7 @@ export async function resolveScenarioSpec(
         }
         usedNames.add(finalName);
         normalizedCreeps.push({
+          ...(mc.creep.id ? { id: mc.creep.id } : {}),
           name: finalName,
           ownerId: selfOwnerSeat.id,
           roomName: mc.roomName,

@@ -8,6 +8,7 @@ import type { AttackPlanName, BoostTier, EntrySide } from "./attackPlans.ts";
 import type { BodySpec } from "./bodySpec.ts";
 
 export interface CreepSpawnSpec {
+  id?: string;
   name: string;
   ownerId: string;
   roomName: string;

@@ -179,6 +179,7 @@ const SAMPLE_KEYS = new Set(["every", "tiles", "rooms"]);
 const SAMPLE_TILE_KEYS = new Set(["room", "x", "y", "label", "structureType"]);
 
 const CREEP_KEYS = new Set([
+  "id",
   "name",
   "ownerId",
   "roomName",
@@ -326,8 +327,14 @@ const BLUEPRINT_KEYS = new Set([
   "minerals",
   "deposits",
   "structures",
+  "constructionSites",
+  "resources",
+  "tombstones",
+  "ruins",
+  "flags",
 ]);
 const BLUEPRINT_STRUCT_KEYS = new Set([
+  "id",
   "structureType",
   "x",
   "y",
@@ -336,6 +343,7 @@ const BLUEPRINT_STRUCT_KEYS = new Set([
   "hitsMax",
   "store",
   "level",
+  "progress",
   "name",
   "isPublic",
   "power",
@@ -344,9 +352,14 @@ const BLUEPRINT_STRUCT_KEYS = new Set([
   "safeModeAvailable",
   "reservation",
 ]);
-const BLUEPRINT_SOURCE_KEYS = new Set(["x", "y", "energyCapacity"]);
-const BLUEPRINT_MINERAL_KEYS = new Set(["x", "y", "mineralType", "mineralAmount", "density"]);
-const BLUEPRINT_DEPOSIT_KEYS = new Set(["x", "y", "depositType"]);
+const BLUEPRINT_SOURCE_KEYS = new Set(["id", "x", "y", "energy", "energyCapacity", "ticksToRegeneration"]);
+const BLUEPRINT_MINERAL_KEYS = new Set(["id", "x", "y", "mineralType", "mineralAmount", "density", "ticksToRegeneration"]);
+const BLUEPRINT_DEPOSIT_KEYS = new Set(["id", "x", "y", "depositType", "harvested", "lastCooldown", "ticksToDecay"]);
+const BLUEPRINT_SITE_KEYS = new Set(["id", "structureType", "x", "y", "ownerId", "progress", "progressTotal", "name"]);
+const BLUEPRINT_RESOURCE_KEYS = new Set(["id", "x", "y", "resourceType", "amount"]);
+const BLUEPRINT_TOMBSTONE_KEYS = new Set(["id", "x", "y", "creepName", "creepId", "ownerId", "deathTime", "ticksToDecay", "store"]);
+const BLUEPRINT_RUIN_KEYS = new Set(["id", "x", "y", "structureType", "structureId", "ownerId", "destroyTime", "ticksToDecay", "store"]);
+const BLUEPRINT_FLAG_KEYS = new Set(["id", "name", "x", "y", "ownerId", "color", "secondaryColor"]);
 const ROOM_STATUS_KEYS = new Set(["status", "timestamp"]);
 
 const MATRIX_TOP_KEYS = new Set([
@@ -412,6 +425,31 @@ function validateBlueprint(bp: unknown, path: string): void {
   if (Array.isArray(bp.structures)) {
     for (let i = 0; i < bp.structures.length; i++) {
       if (isPlainObject(bp.structures[i])) assertKnownKeys(bp.structures[i], BLUEPRINT_STRUCT_KEYS, `${path}.structures[${i}]`);
+    }
+  }
+  if (Array.isArray(bp.constructionSites)) {
+    for (let i = 0; i < bp.constructionSites.length; i++) {
+      if (isPlainObject(bp.constructionSites[i])) assertKnownKeys(bp.constructionSites[i], BLUEPRINT_SITE_KEYS, `${path}.constructionSites[${i}]`);
+    }
+  }
+  if (Array.isArray(bp.resources)) {
+    for (let i = 0; i < bp.resources.length; i++) {
+      if (isPlainObject(bp.resources[i])) assertKnownKeys(bp.resources[i], BLUEPRINT_RESOURCE_KEYS, `${path}.resources[${i}]`);
+    }
+  }
+  if (Array.isArray(bp.tombstones)) {
+    for (let i = 0; i < bp.tombstones.length; i++) {
+      if (isPlainObject(bp.tombstones[i])) assertKnownKeys(bp.tombstones[i], BLUEPRINT_TOMBSTONE_KEYS, `${path}.tombstones[${i}]`);
+    }
+  }
+  if (Array.isArray(bp.ruins)) {
+    for (let i = 0; i < bp.ruins.length; i++) {
+      if (isPlainObject(bp.ruins[i])) assertKnownKeys(bp.ruins[i], BLUEPRINT_RUIN_KEYS, `${path}.ruins[${i}]`);
+    }
+  }
+  if (Array.isArray(bp.flags)) {
+    for (let i = 0; i < bp.flags.length; i++) {
+      if (isPlainObject(bp.flags[i])) assertKnownKeys(bp.flags[i], BLUEPRINT_FLAG_KEYS, `${path}.flags[${i}]`);
     }
   }
 }

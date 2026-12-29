@@ -7,7 +7,15 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { classifyRoomType } from "../engine/coords.ts";
 import type { BaseStampCreepInput, BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
-import type { BlueprintStructure, RoomBlueprint } from "./mapGenerator.ts";
+import type {
+  BlueprintConstructionSite,
+  BlueprintFlag,
+  BlueprintResource,
+  BlueprintRuin,
+  BlueprintStructure,
+  BlueprintTombstone,
+  RoomBlueprint,
+} from "./mapGenerator.ts";
 import type { TerrainFileData } from "./pool.ts";
 import type { DefenderSupplySpec } from "../scenarios/types.ts";
 
@@ -100,7 +108,57 @@ interface RawCachedRoom {
   shard: string;
   terrainEncoded: string;
   objects: any[];
+  flags?: any;
   gameTime?: number;
+}
+
+export function parseScreepsFlagsPayload(
+  rawFlags: unknown,
+  defaultOwnerId?: string,
+): BlueprintFlag[] {
+  const out: BlueprintFlag[] = [];
+  if (Array.isArray(rawFlags)) {
+    for (const fl of rawFlags) {
+      if (!fl || typeof fl !== "object") continue;
+      const name = typeof fl.name === "string" ? fl.name.trim() : "";
+      if (!name) continue;
+      if (!Number.isInteger(fl.x) || !Number.isInteger(fl.y) || fl.x < 0 || fl.x > 49 || fl.y < 0 || fl.y > 49) continue;
+      const color = typeof fl.color === "number" && Number.isInteger(fl.color) ? fl.color : 1;
+      const secondaryColor = typeof fl.secondaryColor === "number" && Number.isInteger(fl.secondaryColor) ? fl.secondaryColor : color;
+      const ownerId = typeof fl.user === "string" && fl.user ? fl.user : defaultOwnerId;
+      out.push({
+        ...(typeof fl._id === "string" && fl._id.trim() ? { id: fl._id.trim() } : typeof fl.id === "string" && fl.id.trim() ? { id: fl.id.trim() } : {}),
+        name,
+        x: fl.x,
+        y: fl.y,
+        ...(ownerId ? { ownerId } : {}),
+        color,
+        secondaryColor,
+      });
+    }
+    return out;
+  }
+  if (typeof rawFlags === "string" && rawFlags.trim()) {
+    for (const entry of rawFlags.split("|")) {
+      const parts = entry.split("~");
+      if (parts.length < 5) continue;
+      const name = parts[0].trim();
+      const color = Number(parts[1]);
+      const secondaryColor = Number(parts[2]);
+      const x = Number(parts[3]);
+      const y = Number(parts[4]);
+      if (!name || !Number.isInteger(x) || !Number.isInteger(y) || x < 0 || x > 49 || y < 0 || y > 49) continue;
+      out.push({
+        name,
+        x,
+        y,
+        ...(defaultOwnerId ? { ownerId: defaultOwnerId } : {}),
+        color: Number.isInteger(color) ? color : 1,
+        secondaryColor: Number.isInteger(secondaryColor) ? secondaryColor : (Number.isInteger(color) ? color : 1),
+      });
+    }
+  }
+  return out;
 }
 
 export const STORE_BEARING_STRUCTURES = new Set([
@@ -268,6 +326,7 @@ export function extractBaseStampCreeps(
 
     const store = normalizeStore(o);
     out.push({
+      ...(typeof o._id === "string" && o._id.trim() ? { id: o._id.trim() } : {}),
       name: finalName,
       x: o.x,
       y: o.y,
@@ -313,7 +372,13 @@ function buildOutputs(
   const mapId = opts.neutralId?.trim() || raw.roomName;
   const sources: RoomBlueprint["sources"] = [];
   const minerals: RoomBlueprint["minerals"] = [];
+  const deposits: NonNullable<RoomBlueprint["deposits"]> = [];
   const bpStructures: BlueprintStructure[] = [];
+  const constructionSites: BlueprintConstructionSite[] = [];
+  const resources: BlueprintResource[] = [];
+  const tombstones: BlueprintTombstone[] = [];
+  const ruins: BlueprintRuin[] = [];
+  const flags: BlueprintFlag[] = [];
   const baseStructures: BaseStampStructureInput[] = [];
   const overlayStructures: RampartOverlayStructureInput[] = [];
 
@@ -325,20 +390,160 @@ function buildOutputs(
   const labStocks: Array<Record<string, number>> = [];
   let controllerOwnerId: string | undefined;
 
+  const pickId = (o: any): string | undefined =>
+    typeof o?._id === "string" && o._id.trim()
+      ? o._id.trim()
+      : typeof o?.id === "string" && o.id.trim()
+        ? o.id.trim()
+        : undefined;
+  const roomNameMap = opts.neutralId ? new Map([[raw.roomName, mapId]]) : undefined;
+  const preCtrl = (raw.objects ?? []).find((o) => o && o.type === "controller");
+  if (preCtrl && typeof preCtrl.user === "string" && preCtrl.user) {
+    controllerOwnerId = preCtrl.user;
+  }
+
   for (const o of raw.objects ?? []) {
     if (!o || typeof o.type !== "string") continue;
+    const objId = pickId(o);
     if (o.type === "source") {
-      sources.push({ x: o.x, y: o.y, energyCapacity: o.energyCapacity ?? 3000 });
+      const ticksToRegeneration =
+        typeof o.ticksToRegeneration === "number" && Number.isFinite(o.ticksToRegeneration)
+          ? Math.max(0, Math.floor(o.ticksToRegeneration))
+          : typeof o.nextRegenerationTime === "number" && typeof raw.gameTime === "number"
+            ? Math.max(0, Math.floor(o.nextRegenerationTime - raw.gameTime))
+            : undefined;
+      sources.push({
+        ...(objId ? { id: objId } : {}),
+        x: o.x,
+        y: o.y,
+        ...(typeof o.energy === "number" && Number.isFinite(o.energy) ? { energy: Math.max(0, Math.floor(o.energy)) } : {}),
+        energyCapacity: o.energyCapacity ?? 3000,
+        ...(ticksToRegeneration !== undefined ? { ticksToRegeneration } : {}),
+      });
       continue;
     }
     if (o.type === "mineral") {
+      const ticksToRegeneration =
+        typeof o.ticksToRegeneration === "number" && Number.isFinite(o.ticksToRegeneration)
+          ? Math.max(0, Math.floor(o.ticksToRegeneration))
+          : typeof o.nextRegenerationTime === "number" && typeof raw.gameTime === "number"
+            ? Math.max(0, Math.floor(o.nextRegenerationTime - raw.gameTime))
+            : undefined;
       minerals.push({
+        ...(objId ? { id: objId } : {}),
         x: o.x,
         y: o.y,
         mineralType: o.mineralType ?? "H",
         mineralAmount: o.mineralAmount ?? 35000,
         density: o.density ?? 2,
+        ...(ticksToRegeneration !== undefined ? { ticksToRegeneration } : {}),
       });
+      continue;
+    }
+    if (o.type === "deposit") {
+      const ticksToDecay =
+        typeof o.ticksToDecay === "number" && Number.isFinite(o.ticksToDecay)
+          ? Math.max(1, Math.floor(o.ticksToDecay))
+          : typeof o.decayTime === "number" && typeof raw.gameTime === "number"
+            ? Math.max(1, Math.floor(o.decayTime - raw.gameTime))
+            : undefined;
+      deposits.push({
+        ...(objId ? { id: objId } : {}),
+        x: o.x,
+        y: o.y,
+        depositType: o.depositType ?? "metal",
+        ...(typeof o.harvested === "number" ? { harvested: Math.max(0, Math.floor(o.harvested)) } : {}),
+        ...(typeof o.lastCooldown === "number" ? { lastCooldown: Math.max(0, Math.floor(o.lastCooldown)) } : {}),
+        ...(ticksToDecay !== undefined ? { ticksToDecay } : {}),
+      });
+      continue;
+    }
+    if (o.type === "constructionSite") {
+      if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+      if (typeof o.structureType !== "string" || !o.structureType) continue;
+      const siteName =
+        typeof o.name === "string" && o.name
+          ? (roomNameMap ? rewriteMappedRoomNames(o.name, roomNameMap, { allowLetterPrefix: true }) : o.name)
+          : undefined;
+      constructionSites.push({
+        ...(objId ? { id: objId } : {}),
+        structureType: o.structureType,
+        x: o.x,
+        y: o.y,
+        ...(typeof o.user === "string" && o.user ? { ownerId: o.user } : {}),
+        ...(typeof o.progress === "number" ? { progress: Math.max(0, Math.floor(o.progress)) } : {}),
+        ...(typeof o.progressTotal === "number" ? { progressTotal: Math.max(1, Math.floor(o.progressTotal)) } : {}),
+        ...(siteName ? { name: siteName } : {}),
+      });
+      continue;
+    }
+    if (o.type === "energy" || o.type === "resource") {
+      if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+      const resourceType = typeof o.resourceType === "string" && o.resourceType ? o.resourceType : "energy";
+      const amount =
+        typeof o[resourceType] === "number" && Number.isFinite(o[resourceType])
+          ? Math.floor(o[resourceType])
+          : typeof o.amount === "number" && Number.isFinite(o.amount)
+            ? Math.floor(o.amount)
+            : typeof o.energy === "number" && Number.isFinite(o.energy)
+              ? Math.floor(o.energy)
+              : 0;
+      if (amount > 0) {
+        resources.push({ ...(objId ? { id: objId } : {}), x: o.x, y: o.y, resourceType, amount });
+      }
+      continue;
+    }
+    if (o.type === "tombstone") {
+      if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+      const ticksToDecay =
+        typeof o.ticksToDecay === "number" && Number.isFinite(o.ticksToDecay)
+          ? Math.max(1, Math.floor(o.ticksToDecay))
+          : typeof o.decayTime === "number" && typeof raw.gameTime === "number"
+            ? Math.max(1, Math.floor(o.decayTime - raw.gameTime))
+            : 1;
+      const rawCreepName = typeof o.creepName === "string" ? o.creepName : typeof o.powerCreepName === "string" ? o.powerCreepName : objId ?? "creep";
+      tombstones.push({
+        ...(objId ? { id: objId } : {}),
+        x: o.x,
+        y: o.y,
+        creepName: roomNameMap ? rewriteMappedRoomNames(rawCreepName, roomNameMap, { allowLetterPrefix: true }) : rawCreepName,
+        creepId: typeof o.creepId === "string" ? o.creepId : typeof o.powerCreepId === "string" ? o.powerCreepId : (objId ?? ""),
+        ...(typeof o.user === "string" && o.user ? { ownerId: o.user } : {}),
+        ...(typeof o.deathTime === "number" ? { deathTime: Math.floor(o.deathTime) } : {}),
+        ticksToDecay,
+        store: normalizeStore(o) ?? {},
+      });
+      continue;
+    }
+    if (o.type === "ruin") {
+      if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+      const ticksToDecay =
+        typeof o.ticksToDecay === "number" && Number.isFinite(o.ticksToDecay)
+          ? Math.max(1, Math.floor(o.ticksToDecay))
+          : typeof o.decayTime === "number" && typeof raw.gameTime === "number"
+            ? Math.max(1, Math.floor(o.decayTime - raw.gameTime))
+            : 1;
+      ruins.push({
+        ...(objId ? { id: objId } : {}),
+        x: o.x,
+        y: o.y,
+        structureType: typeof o.structure?.type === "string" ? o.structure.type : typeof o.structureType === "string" ? o.structureType : "unknown",
+        structureId: typeof o.structure?.id === "string" ? o.structure.id : typeof o.structureId === "string" ? o.structureId : (objId ?? ""),
+        ...(typeof o.user === "string" && o.user ? { ownerId: o.user } : {}),
+        ...(typeof o.destroyTime === "number" ? { destroyTime: Math.floor(o.destroyTime) } : {}),
+        ticksToDecay,
+        store: normalizeStore(o) ?? {},
+      });
+      continue;
+    }
+    if (o.type === "flag") {
+      for (const fl of parseScreepsFlagsPayload([o], controllerOwnerId)) {
+        flags.push(
+          roomNameMap
+            ? { ...fl, name: rewriteMappedRoomNames(fl.name, roomNameMap, { allowLetterPrefix: true }) }
+            : fl,
+        );
+      }
       continue;
     }
     if (!IMPORTABLE_STRUCTURES.has(o.type)) continue;
@@ -361,7 +566,13 @@ function buildOutputs(
       if (typeof o.user === "string" && o.user) controllerOwnerId = o.user;
     }
 
+    const structName =
+      typeof o.name === "string" && o.name
+        ? (roomNameMap ? rewriteMappedRoomNames(o.name, roomNameMap, { allowLetterPrefix: true }) : o.name)
+        : undefined;
+
     bpStructures.push({
+      ...(objId ? { id: objId } : {}),
       structureType: o.type,
       x: o.x,
       y: o.y,
@@ -370,7 +581,8 @@ function buildOutputs(
       ...(typeof o.hitsMax === "number" ? { hitsMax: o.hitsMax } : {}),
       ...(store ? { store } : {}),
       ...(typeof o.level === "number" ? { level: o.level } : {}),
-      ...(typeof o.name === "string" ? { name: o.name } : {}),
+      ...(o.type === "controller" && controllerProgress !== undefined ? { progress: controllerProgress } : {}),
+      ...(structName ? { name: structName } : {}),
       ...(typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
       ...(safeModeAvail !== undefined ? { safeModeAvailable: safeModeAvail } : {}),
     });
@@ -396,6 +608,7 @@ function buildOutputs(
 
     if (opts.splitRamparts && isBarrier) {
       overlayStructures.push({
+        ...(objId ? { id: objId } : {}),
         type: o.type as "rampart" | "constructedWall",
         x: o.x,
         y: o.y,
@@ -404,6 +617,7 @@ function buildOutputs(
       });
     } else {
       baseStructures.push({
+        ...(objId ? { id: objId } : {}),
         type: o.type,
         x: o.x,
         y: o.y,
@@ -411,9 +625,24 @@ function buildOutputs(
         ...(store ? { store } : {}),
         ...(o.type === "factory" && typeof o.level === "number" && Number.isInteger(o.level) ? { level: o.level } : {}),
         ...(typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
-        ...(typeof o.name === "string" ? { name: o.name } : {}),
+        ...(structName ? { name: structName } : {}),
         ...(safeModeAvail !== undefined ? { safeModeAvailable: safeModeAvail } : {}),
       });
+    }
+  }
+
+  if (raw.flags !== undefined) {
+    const parsedExtraFlags = parseScreepsFlagsPayload(raw.flags, controllerOwnerId);
+    const seenFlagKeys = new Set(flags.map((f) => `${f.ownerId ?? ""}:${f.name}`));
+    for (const fl of parsedExtraFlags) {
+      const fk = `${fl.ownerId ?? ""}:${fl.name}`;
+      if (seenFlagKeys.has(fk)) continue;
+      seenFlagKeys.add(fk);
+      flags.push(
+        roomNameMap
+          ? { ...fl, name: rewriteMappedRoomNames(fl.name, roomNameMap, { allowLetterPrefix: true }) }
+          : fl,
+      );
     }
   }
 
@@ -427,7 +656,13 @@ function buildOutputs(
     terrainEncoded: raw.terrainEncoded,
     sources,
     minerals,
+    ...(deposits.length > 0 ? { deposits } : {}),
     structures: bpStructures,
+    ...(constructionSites.length > 0 ? { constructionSites } : {}),
+    ...(resources.length > 0 ? { resources } : {}),
+    ...(tombstones.length > 0 ? { tombstones } : {}),
+    ...(ruins.length > 0 ? { ruins } : {}),
+    ...(flags.length > 0 ? { flags } : {}),
   };
 
   const terrainFile: TerrainFileData = {
@@ -437,8 +672,9 @@ function buildOutputs(
 
   const meta: Record<string, any> = {
     shard: raw.shard,
-    sources: sources.map((s) => ({ x: s.x, y: s.y })),
-    minerals: minerals.map((m) => ({ x: m.x, y: m.y, mineralType: m.mineralType })),
+    ...(raw.gameTime !== undefined ? { gameTime: raw.gameTime } : {}),
+    sources: sources.map((s) => ({ ...(s.id ? { id: s.id } : {}), x: s.x, y: s.y })),
+    minerals: minerals.map((m) => ({ ...(m.id ? { id: m.id } : {}), x: m.x, y: m.y, mineralType: m.mineralType })),
     ...(controllerPos ? { controller: controllerPos } : {}),
     ...(safeModes !== undefined ? { safeModes } : {}),
     ...(Object.keys(stockSummary).length > 0 ? { stockSummary } : {}),
@@ -454,10 +690,15 @@ function buildOutputs(
           creeps: extractBaseStampCreeps(raw.objects ?? [], {
             ownerUserId: controllerOwnerId,
             gameTime: raw.gameTime,
-            roomNameMap: opts.neutralId ? new Map([[raw.roomName, mapId]]) : undefined,
+            roomNameMap,
           }),
         }
       : {}),
+    ...(constructionSites.length > 0 ? { constructionSites } : {}),
+    ...(resources.length > 0 ? { resources } : {}),
+    ...(tombstones.length > 0 ? { tombstones } : {}),
+    ...(ruins.length > 0 ? { ruins } : {}),
+    ...(flags.length > 0 ? { flags } : {}),
     ...(importedMemory !== undefined ? { memory: importedMemory } : {}),
     ...(safeModes !== undefined ? { safeModes } : {}),
     ...(controllerProgress !== undefined ? { controllerProgress } : {}),
@@ -635,6 +876,7 @@ export async function importRoomFromScreeps(opts: ImportRoomOptions): Promise<Im
     }
 
     let objects: any[] = [];
+    let rawFlags: any = undefined;
     try {
       const objUrl = `${serverUrl}/api/game/room-objects?room=${encodeURIComponent(opts.roomName)}&shard=${encodeURIComponent(shard)}`;
       const objRes = await fetchFn(objUrl, { headers });
@@ -642,6 +884,9 @@ export async function importRoomFromScreeps(opts: ImportRoomOptions): Promise<Im
         const objData = await objRes.json();
         if (Array.isArray(objData?.objects)) {
           objects = objData.objects;
+        }
+        if (objData?.flags !== undefined) {
+          rawFlags = objData.flags;
         }
       }
     } catch {
@@ -668,6 +913,7 @@ export async function importRoomFromScreeps(opts: ImportRoomOptions): Promise<Im
       shard,
       terrainEncoded,
       objects,
+      ...(rawFlags !== undefined ? { flags: rawFlags } : {}),
       ...(gameTime !== undefined ? { gameTime } : {}),
     };
     writeFileSync(cachePath, JSON.stringify(raw, null, 2), "utf8");

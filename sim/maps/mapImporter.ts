@@ -5,7 +5,16 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { classifyRoomType, formatRoomName, parseRoomName } from "../engine/coords.ts";
-import { closeEdgesToMissingNeighbors, type BlueprintStructure, type RoomBlueprint } from "./mapGenerator.ts";
+import {
+  closeEdgesToMissingNeighbors,
+  type BlueprintConstructionSite,
+  type BlueprintFlag,
+  type BlueprintResource,
+  type BlueprintRuin,
+  type BlueprintStructure,
+  type BlueprintTombstone,
+  type RoomBlueprint,
+} from "./mapGenerator.ts";
 import type { BaseStampCreepInput, BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
 import {
   assertIgnoredCachePath,
@@ -13,10 +22,46 @@ import {
   EMBEDDED_ROOM_NAME_RE,
   extractBaseStampCreeps,
   normalizeStore,
+  parseScreepsFlagsPayload,
   rewriteMappedRoomNames,
   sanitizeNameForNeutralRoomSet,
   STORE_BEARING_STRUCTURES,
 } from "./roomImporter.ts";
+
+export interface MemoryIdCheckReport {
+  totalInMemory: number;
+  foundInWorld: number;
+  missingFromWorld: number;
+  missingSample: string[];
+}
+
+export const HEX_OBJECT_ID_RE = /(?<![0-9a-fA-F])([0-9a-f]{24})(?![0-9a-fA-F])/g;
+
+/**
+ * Collects distinct 24-character lowercase hexadecimal Screeps object IDs from any JSON value.
+ */
+export function findHexIdsInObject(data: unknown): Set<string> {
+  const ids = new Set<string>();
+  const scanStr = (s: string) => {
+    HEX_OBJECT_ID_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = HEX_OBJECT_ID_RE.exec(s)) !== null) ids.add(m[1]);
+  };
+  const walk = (val: unknown) => {
+    if (typeof val === "string") {
+      scanStr(val);
+    } else if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) walk(val[i]);
+    } else if (val && typeof val === "object") {
+      for (const [k, v] of Object.entries(val as Record<string, any>)) {
+        scanStr(k);
+        walk(v);
+      }
+    }
+  };
+  walk(data);
+  return ids;
+}
 
 export interface ImportMapOptions {
   center: string;
@@ -44,9 +89,16 @@ export interface ImportedMapRoomEntry {
   terrainEncoded: string;
   sources: RoomBlueprint["sources"];
   minerals: RoomBlueprint["minerals"];
+  deposits?: RoomBlueprint["deposits"];
   structures: BlueprintStructure[];
+  constructionSites?: BlueprintConstructionSite[];
+  resources?: BlueprintResource[];
+  tombstones?: BlueprintTombstone[];
+  ruins?: BlueprintRuin[];
+  flags?: BlueprintFlag[];
   creeps?: BaseStampCreepInput[];
   controller?: {
+    id?: string;
     x: number;
     y: number;
     level?: number;
@@ -59,6 +111,7 @@ export interface ImportedMapRoomEntry {
   ownership: "unowned" | "self" | "foreign";
   ownerId?: string;
   objectsFetchedAt?: string;
+  objectsGameTime?: number;
 }
 
 export interface ImportedMapManifest {
@@ -83,6 +136,8 @@ export interface ImportMapResult {
   manifestPath: string;
   apiCacheDir: string;
   memoryPath?: string;
+  memoryIdCheck?: MemoryIdCheckReport;
+  warnings?: string[];
   apiCalls: number;
   roomsImported: number;
 }
@@ -391,6 +446,8 @@ export function sanitizeImportedMapMemory(
     withCreeps?: boolean;
     importedCreepNames?: ReadonlySet<string>;
     rawToNeutralCreepName?: ReadonlyMap<string, string>;
+    rawToNeutralSpawnName?: ReadonlyMap<string, string>;
+    rawToNeutralFlagName?: ReadonlyMap<string, string>;
     memoryMode?: "strip" | "keys";
     memoryKeys?: ReadonlyArray<string>;
     myUsername?: string;
@@ -464,7 +521,7 @@ export function sanitizeImportedMapMemory(
   };
   for (const [k, v] of topEntries) {
     const nk = normKey(k);
-    if (k === "rooms" || k === "creeps") {
+    if (k === "rooms" || k === "creeps" || k === "spawns" || k === "flags") {
       if (v && typeof v === "object") collectPlayersWalk(v, false);
     } else if (PLAYER_COLLECTION_KEYS.has(nk)) {
       collectPlayersWalk(v, true);
@@ -562,6 +619,21 @@ export function sanitizeImportedMapMemory(
         }
       }
       out.creeps = creepsOut;
+    } else if (k === "spawns" || k === "flags") {
+      const nameMap = k === "spawns" ? opts?.rawToNeutralSpawnName : opts?.rawToNeutralFlagName;
+      const objOut: Record<string, any> = {};
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        for (const [ek, ev] of Object.entries(v)) {
+          const mapped = nameMap?.get(ek);
+          if (mapped) {
+            objOut[mapped] = sanitizeValue(ev);
+          } else if (!hasRoomTokenOutsideSet(ek, realRoomsSet)) {
+            const cleanKey = playerNameMap.get(ek) ?? rewriteCleanStr(ek);
+            objOut[cleanKey] = sanitizeValue(ev);
+          }
+        }
+      }
+      out[k] = objOut;
     } else {
       if (hasRoomTokenOutsideSet(k, realRoomsSet)) continue;
       if (typeof v === "string" && hasRoomTokenOutsideSet(v, realRoomsSet)) continue;
@@ -740,38 +812,39 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     }
   }
 
-  // Fetch or load /api/game/time cache so creeps get exact TTL and maps record gameTime.
+  // Read legacy cached time.json (read-only fallback for pre-review-12 cached object files that lack gameTime).
   const timeCachePath = join(apiCacheDir, "time.json");
-  let gameTime: number | undefined;
-  if (existsSync(timeCachePath) && (!refresh || offline)) {
+  let legacyCachedTime: number | undefined;
+  if (existsSync(timeCachePath)) {
     try {
       const cachedTime = JSON.parse(readFileSync(timeCachePath, "utf8"));
       if (typeof cachedTime?.time === "number" && Number.isInteger(cachedTime.time) && cachedTime.time >= 1) {
-        gameTime = cachedTime.time;
+        legacyCachedTime = cachedTime.time;
       }
     } catch {
       // ignore invalid cache file
     }
-  } else if (!offline) {
+  }
+  let liveGameTimeFetched = false;
+  let liveGameTime: number | undefined;
+  const ensureLiveGameTime = async (): Promise<number | undefined> => {
+    if (offline) return undefined;
+    if (liveGameTimeFetched) return liveGameTime;
+    liveGameTimeFetched = true;
     try {
       const timeData = await throttledFetchJson(`${serverUrl}/api/game/time?shard=${encodeURIComponent(shard)}`);
       if (typeof timeData?.time === "number" && Number.isInteger(timeData.time) && timeData.time >= 1) {
-        gameTime = timeData.time;
-        writeJson(timeCachePath, { fetchedAt: new Date().toISOString(), shard, time: gameTime });
+        liveGameTime = timeData.time;
+        writeJson(timeCachePath, { fetchedAt: new Date().toISOString(), shard, time: liveGameTime });
       }
     } catch {
-      if (existsSync(timeCachePath)) {
-        try {
-          const cachedTime = JSON.parse(readFileSync(timeCachePath, "utf8"));
-          if (typeof cachedTime?.time === "number" && Number.isInteger(cachedTime.time) && cachedTime.time >= 1) {
-            gameTime = cachedTime.time;
-          }
-        } catch {
-          // ignore
-        }
-      }
+      // Optional endpoint; leave undefined if unavailable (e.g. 404).
     }
-  }
+    return liveGameTime;
+  };
+
+  const MAX_MEMORY_OBJECT_TICK_SKEW = 20;
+  const warnings: string[] = [];
 
   const foreignOwnerMap = new Map<string, string>();
   const knownForeignUsernames = new Set<string>();
@@ -795,35 +868,22 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     neutralGridRooms.add(neutral);
   }
 
-  let importedMemory: Record<string, any> | undefined;
-  let memoryPath: string | undefined;
-  if (opts.withMemory) {
-    const memoryCachePath = join(apiCacheDir, "memory.json");
-    if (existsSync(memoryCachePath) && (!refresh || offline)) {
-      try {
-        const cached = JSON.parse(readFileSync(memoryCachePath, "utf8"));
-        if (cached && typeof cached === "object" && !Array.isArray(cached)) {
-          importedMemory = cached;
-        }
-      } catch {
-        // fall through to re-fetch when online
-      }
-    }
-    if (!importedMemory) {
-      if (offline) {
-        throw new Error(`Offline mode: missing cached account memory at ${memoryCachePath}`);
-      }
-      const mUrl = `${serverUrl}/api/user/memory?shard=${encodeURIComponent(shard)}`;
-      const mData = await throttledFetchJson(mUrl);
-      importedMemory = decodeScreepsMemoryPayload(mData?.data ?? mData);
-      writeJson(memoryCachePath, importedMemory);
-    }
-    memoryPath = join(outDir, "memory.json");
+  const memoryPath = opts.withMemory ? join(outDir, "memory.json") : undefined;
+  if (memoryPath) {
     assertIgnoredCachePath(memoryPath, "imported memory");
   }
 
+  const pickId = (o: any): string | undefined =>
+    typeof o?._id === "string" && o._id.trim()
+      ? o._id.trim()
+      : typeof o?.id === "string" && o.id.trim()
+        ? o.id.trim()
+        : undefined;
+
   const importedCreepNames = new Set<string>();
   const rawToNeutralCreepName = new Map<string, string>();
+  const rawToNeutralSpawnName = new Map<string, string>();
+  const rawToNeutralFlagName = new Map<string, string>();
   const usedCreepNames = new Set<string>();
   const selfStampsPending: Array<{
     neutralName: string;
@@ -832,6 +892,9 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   }> = [];
   const roomsManifest: Record<string, ImportedMapRoomEntry> = {};
   const selfRooms: string[] = [];
+  const cachedRoomsMeta: Array<{ neutralName: string; gameTime?: number; fetchedAt?: string }> = [];
+  const allRoomGameTimes: number[] = [];
+  let centerRoomGameTime: number | undefined;
 
   for (const cell of grid) {
     const neutralName = realToNeutralMap.get(cell.realName)!;
@@ -858,34 +921,52 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       writeJson(tPath, { roomName: cell.realName, shard, terrainEncoded });
     }
 
-    // 2. Objects are cached with fetchedAt ISO timestamp and refreshed only on --refresh.
+    // 2. Objects are cached with fetchedAt ISO timestamp + per-room gameTime and refreshed only on --refresh.
     let objects: any[] = [];
+    let rawFlags: any = undefined;
     let usersMap: Record<string, any> | undefined;
     let objectsFetchedAt: string | undefined;
+    let roomGameTime: number | undefined;
     if (existsSync(oPath) && (!refresh || offline)) {
       const cachedO = JSON.parse(readFileSync(oPath, "utf8"));
       objects = Array.isArray(cachedO.objects) ? cachedO.objects : [];
+      if (cachedO.flags !== undefined) rawFlags = cachedO.flags;
       if (cachedO.users && typeof cachedO.users === "object" && !Array.isArray(cachedO.users)) {
         usersMap = cachedO.users;
       }
       objectsFetchedAt = typeof cachedO.fetchedAt === "string" ? cachedO.fetchedAt : undefined;
+      const cachedRoomGameTime =
+        typeof cachedO.gameTime === "number" && Number.isInteger(cachedO.gameTime) && cachedO.gameTime >= 1
+          ? cachedO.gameTime
+          : undefined;
+      roomGameTime = cachedRoomGameTime ?? legacyCachedTime;
+      cachedRoomsMeta.push({ neutralName, gameTime: cachedRoomGameTime, fetchedAt: objectsFetchedAt });
     } else if (offline) {
       throw new Error(`Offline mode: missing cached objects for room ${cell.realName}`);
     } else {
       const oUrl = `${serverUrl}/api/game/room-objects?room=${encodeURIComponent(cell.realName)}&shard=${encodeURIComponent(shard)}`;
       const oData = await throttledFetchJson(oUrl);
       objects = Array.isArray(oData?.objects) ? oData.objects : [];
+      if (oData?.flags !== undefined) rawFlags = oData.flags;
       if (oData?.users && typeof oData.users === "object" && !Array.isArray(oData.users)) {
         usersMap = oData.users;
       }
+      roomGameTime = await ensureLiveGameTime();
       objectsFetchedAt = new Date().toISOString();
       writeJson(oPath, {
         fetchedAt: objectsFetchedAt,
         roomName: cell.realName,
         shard,
+        ...(roomGameTime !== undefined ? { gameTime: roomGameTime } : {}),
         objects,
         ...(usersMap ? { users: usersMap } : {}),
+        ...(rawFlags !== undefined ? { flags: rawFlags } : {}),
       });
+    }
+
+    if (roomGameTime !== undefined) {
+      allRoomGameTimes.push(roomGameTime);
+      if (neutralName === neutralCenter) centerRoomGameTime = roomGameTime;
     }
 
     if (usersMap) {
@@ -900,7 +981,13 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
 
     const sources: RoomBlueprint["sources"] = [];
     const minerals: RoomBlueprint["minerals"] = [];
+    const deposits: NonNullable<RoomBlueprint["deposits"]> = [];
     const structures: BlueprintStructure[] = [];
+    const constructionSites: BlueprintConstructionSite[] = [];
+    const resources: BlueprintResource[] = [];
+    const tombstones: BlueprintTombstone[] = [];
+    const ruins: BlueprintRuin[] = [];
+    const flags: BlueprintFlag[] = [];
     const baseStructures: BaseStampStructureInput[] = [];
     const overlayStructures: RampartOverlayStructureInput[] = [];
 
@@ -917,6 +1004,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       const mapped = mapOwner(rawCtrl.user);
       roomOwnership = mapped.kind;
       roomOwnerId = mapped.id;
+      const ctrlId = pickId(rawCtrl);
       const lvl = typeof rawCtrl.level === "number" && Number.isInteger(rawCtrl.level) ? rawCtrl.level : 0;
       rcl = Math.min(8, Math.max(1, lvl || 1));
       if (typeof rawCtrl.progress === "number" && Number.isFinite(rawCtrl.progress)) {
@@ -932,13 +1020,14 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
           typeof rawCtrl.reservation.ticksToEnd === "number"
             ? Math.max(0, Math.floor(rawCtrl.reservation.ticksToEnd))
             : typeof rawCtrl.reservation.endTime === "number"
-              ? gameTime !== undefined
-                ? Math.max(0, Math.floor(rawCtrl.reservation.endTime - gameTime))
+              ? roomGameTime !== undefined
+                ? Math.max(0, Math.floor(rawCtrl.reservation.endTime - roomGameTime))
                 : 3000
               : 0;
         if (resOwner.id) reservation = { ownerId: resOwner.id, ticksToEnd: endT };
       }
       ctrlInfo = {
+        ...(ctrlId ? { id: ctrlId } : {}),
         x: rawCtrl.x,
         y: rawCtrl.y,
         ...(lvl > 0 ? { level: lvl } : {}),
@@ -949,21 +1038,164 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     }
 
     const keepForeignBuildings = roomOwnership === "foreign" && withForeign;
+    const isSelfUser = (user: unknown): boolean =>
+      typeof user === "string" && Boolean(myUserId ? user === myUserId : roomOwnership === "self" && user === rawCtrl?.user);
 
     for (const o of objects) {
       if (!o || typeof o.type !== "string") continue;
+      const objId = pickId(o);
       if (o.type === "source") {
-        sources.push({ x: o.x, y: o.y, energyCapacity: o.energyCapacity ?? 3000 });
+        const ticksToRegeneration =
+          typeof o.ticksToRegeneration === "number" && Number.isFinite(o.ticksToRegeneration)
+            ? Math.max(0, Math.floor(o.ticksToRegeneration))
+            : typeof o.nextRegenerationTime === "number" && roomGameTime !== undefined
+              ? Math.max(0, Math.floor(o.nextRegenerationTime - roomGameTime))
+              : undefined;
+        sources.push({
+          ...(objId ? { id: objId } : {}),
+          x: o.x,
+          y: o.y,
+          ...(typeof o.energy === "number" && Number.isFinite(o.energy) ? { energy: Math.max(0, Math.floor(o.energy)) } : {}),
+          energyCapacity: o.energyCapacity ?? 3000,
+          ...(ticksToRegeneration !== undefined ? { ticksToRegeneration } : {}),
+        });
         continue;
       }
       if (o.type === "mineral") {
+        const ticksToRegeneration =
+          typeof o.ticksToRegeneration === "number" && Number.isFinite(o.ticksToRegeneration)
+            ? Math.max(0, Math.floor(o.ticksToRegeneration))
+            : typeof o.nextRegenerationTime === "number" && roomGameTime !== undefined
+              ? Math.max(0, Math.floor(o.nextRegenerationTime - roomGameTime))
+              : undefined;
         minerals.push({
+          ...(objId ? { id: objId } : {}),
           x: o.x,
           y: o.y,
           mineralType: o.mineralType ?? "H",
           mineralAmount: o.mineralAmount ?? 35000,
           density: o.density ?? 2,
+          ...(ticksToRegeneration !== undefined ? { ticksToRegeneration } : {}),
         });
+        continue;
+      }
+      if (o.type === "deposit") {
+        const ticksToDecay =
+          typeof o.ticksToDecay === "number" && Number.isFinite(o.ticksToDecay)
+            ? Math.max(1, Math.floor(o.ticksToDecay))
+            : typeof o.decayTime === "number" && roomGameTime !== undefined
+              ? Math.max(1, Math.floor(o.decayTime - roomGameTime))
+              : undefined;
+        deposits.push({
+          ...(objId ? { id: objId } : {}),
+          x: o.x,
+          y: o.y,
+          depositType: o.depositType ?? "metal",
+          ...(typeof o.harvested === "number" ? { harvested: Math.max(0, Math.floor(o.harvested)) } : {}),
+          ...(typeof o.lastCooldown === "number" ? { lastCooldown: Math.max(0, Math.floor(o.lastCooldown)) } : {}),
+          ...(ticksToDecay !== undefined ? { ticksToDecay } : {}),
+        });
+        continue;
+      }
+      if (o.type === "constructionSite") {
+        if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+        if (typeof o.structureType !== "string" || !o.structureType) continue;
+        const includeSite = !o.user || isSelfUser(o.user) || keepForeignBuildings || (withForeign && o.user);
+        if (!includeSite) continue;
+        const mappedSiteOwner = mapOwner(o.user);
+        const siteName =
+          typeof o.name === "string" && o.name
+            ? sanitizeNameForNeutralRoomSet(o.name, realToNeutralMap, neutralGridRooms, true)
+            : undefined;
+        constructionSites.push({
+          ...(objId ? { id: objId } : {}),
+          structureType: o.structureType,
+          x: o.x,
+          y: o.y,
+          ...(mappedSiteOwner.id ? { ownerId: mappedSiteOwner.id } : {}),
+          ...(typeof o.progress === "number" ? { progress: Math.max(0, Math.floor(o.progress)) } : {}),
+          ...(typeof o.progressTotal === "number" ? { progressTotal: Math.max(1, Math.floor(o.progressTotal)) } : {}),
+          ...(siteName ? { name: siteName } : {}),
+        });
+        continue;
+      }
+      if (o.type === "energy" || o.type === "resource") {
+        if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+        const resourceType = typeof o.resourceType === "string" && o.resourceType ? o.resourceType : "energy";
+        const amount =
+          typeof o[resourceType] === "number" && Number.isFinite(o[resourceType])
+            ? Math.floor(o[resourceType])
+            : typeof o.amount === "number" && Number.isFinite(o.amount)
+              ? Math.floor(o.amount)
+              : typeof o.energy === "number" && Number.isFinite(o.energy)
+                ? Math.floor(o.energy)
+                : 0;
+        if (amount > 0) {
+          resources.push({ ...(objId ? { id: objId } : {}), x: o.x, y: o.y, resourceType, amount });
+        }
+        continue;
+      }
+      if (o.type === "tombstone") {
+        if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+        const ticksToDecay =
+          typeof o.ticksToDecay === "number" && Number.isFinite(o.ticksToDecay)
+            ? Math.max(1, Math.floor(o.ticksToDecay))
+            : typeof o.decayTime === "number" && roomGameTime !== undefined
+              ? Math.max(1, Math.floor(o.decayTime - roomGameTime))
+              : 1;
+        const mappedTombOwner = mapOwner(o.user);
+        const rawCreepName =
+          typeof o.creepName === "string"
+            ? o.creepName
+            : typeof o.powerCreepName === "string"
+              ? o.powerCreepName
+              : (objId ?? "creep");
+        const cleanCreepName = sanitizeNameForNeutralRoomSet(rawCreepName, realToNeutralMap, neutralGridRooms, true);
+        tombstones.push({
+          ...(objId ? { id: objId } : {}),
+          x: o.x,
+          y: o.y,
+          creepName: cleanCreepName,
+          creepId: typeof o.creepId === "string" ? o.creepId : typeof o.powerCreepId === "string" ? o.powerCreepId : (objId ?? ""),
+          ...(mappedTombOwner.id ? { ownerId: mappedTombOwner.id } : {}),
+          ...(typeof o.deathTime === "number" ? { deathTime: Math.floor(o.deathTime) } : {}),
+          ticksToDecay,
+          store: normalizeStore(o) ?? {},
+        });
+        continue;
+      }
+      if (o.type === "ruin") {
+        if (!Number.isInteger(o.x) || !Number.isInteger(o.y) || o.x < 0 || o.x > 49 || o.y < 0 || o.y > 49) continue;
+        const ticksToDecay =
+          typeof o.ticksToDecay === "number" && Number.isFinite(o.ticksToDecay)
+            ? Math.max(1, Math.floor(o.ticksToDecay))
+            : typeof o.decayTime === "number" && roomGameTime !== undefined
+              ? Math.max(1, Math.floor(o.decayTime - roomGameTime))
+              : 1;
+        const mappedRuinOwner = mapOwner(o.user);
+        ruins.push({
+          ...(objId ? { id: objId } : {}),
+          x: o.x,
+          y: o.y,
+          structureType: typeof o.structure?.type === "string" ? o.structure.type : typeof o.structureType === "string" ? o.structureType : "unknown",
+          structureId: typeof o.structure?.id === "string" ? o.structure.id : typeof o.structureId === "string" ? o.structureId : (objId ?? ""),
+          ...(mappedRuinOwner.id ? { ownerId: mappedRuinOwner.id } : {}),
+          ...(typeof o.destroyTime === "number" ? { destroyTime: Math.floor(o.destroyTime) } : {}),
+          ticksToDecay,
+          store: normalizeStore(o) ?? {},
+        });
+        continue;
+      }
+      if (o.type === "flag") {
+        const includeFlag = !o.user || isSelfUser(o.user) || withForeign;
+        if (!includeFlag) continue;
+        const mappedFlagOwner = o.user ? mapOwner(o.user).id : (roomOwnerId === "self" ? "self" : undefined);
+        for (const fl of parseScreepsFlagsPayload([o], mappedFlagOwner)) {
+          const cleanName = sanitizeNameForNeutralRoomSet(fl.name, realToNeutralMap, neutralGridRooms, true);
+          rawToNeutralFlagName.set(fl.name, cleanName);
+          const { ownerId: _rawOwner, ...restFlag } = fl;
+          flags.push({ ...restFlag, name: cleanName, ...(mappedFlagOwner ? { ownerId: mappedFlagOwner } : {}) });
+        }
         continue;
       }
       if (!IMPORTABLE_MAP_STRUCTURES.has(o.type)) continue;
@@ -983,8 +1215,12 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
         typeof o.name === "string" && o.name
           ? sanitizeNameForNeutralRoomSet(o.name, realToNeutralMap, neutralGridRooms, true)
           : undefined;
+      if (o.type === "spawn" && typeof o.name === "string" && o.name && sanitizedName) {
+        rawToNeutralSpawnName.set(o.name, sanitizedName);
+      }
 
       const bpStruct: BlueprintStructure = {
+        ...(objId ? { id: objId } : {}),
         structureType: o.type,
         x: o.x,
         y: o.y,
@@ -993,6 +1229,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
         ...(typeof o.hitsMax === "number" ? { hitsMax: o.hitsMax } : {}),
         ...(store ? { store } : {}),
         ...(typeof o.level === "number" ? { level: o.level } : {}),
+        ...(o.type === "controller" && controllerProgress !== undefined ? { progress: controllerProgress } : {}),
         ...(sanitizedName ? { name: sanitizedName } : {}),
         ...(typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
         ...(structSafeModes !== undefined ? { safeModeAvailable: structSafeModes } : {}),
@@ -1013,6 +1250,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
         const isBarrier = o.type === "rampart" || o.type === "constructedWall";
         if (splitRamparts && isBarrier) {
           overlayStructures.push({
+            ...(objId ? { id: objId } : {}),
             type: o.type as "rampart" | "constructedWall",
             x: o.x,
             y: o.y,
@@ -1021,6 +1259,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
           });
         } else {
           baseStructures.push({
+            ...(objId ? { id: objId } : {}),
             type: o.type,
             x: o.x,
             y: o.y,
@@ -1035,13 +1274,34 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       }
     }
 
+    if (rawFlags !== undefined) {
+      const parsedExtraFlags = parseScreepsFlagsPayload(rawFlags, myUserId ? "self" : (roomOwnerId === "self" ? "self" : undefined));
+      const seenFlagKeys = new Set(flags.map((f) => `${f.ownerId ?? ""}:${f.name}`));
+      for (const fl of parsedExtraFlags) {
+        const mappedOwner =
+          fl.ownerId && fl.ownerId !== "self"
+            ? mapOwner(fl.ownerId).id
+            : fl.ownerId;
+        const cleanName = sanitizeNameForNeutralRoomSet(fl.name, realToNeutralMap, neutralGridRooms, true);
+        const fk = `${mappedOwner ?? ""}:${cleanName}`;
+        if (seenFlagKeys.has(fk)) continue;
+        seenFlagKeys.add(fk);
+        rawToNeutralFlagName.set(fl.name, cleanName);
+        flags.push({
+          ...fl,
+          name: cleanName,
+          ...(mappedOwner ? { ownerId: mappedOwner } : {}),
+        });
+      }
+    }
+
     // Export own live creeps across ALL grid rooms (home + adjacent remote/neighbor rooms).
     const creepOwnerId = myUserId ?? (roomOwnership === "self" ? rawCtrl?.user : undefined);
     const extractedCreeps =
       opts.withCreeps && creepOwnerId
         ? extractBaseStampCreeps(objects, {
             ownerUserId: creepOwnerId,
-            gameTime,
+            gameTime: roomGameTime,
             roomNameMap: realToNeutralMap,
             neutralRooms: neutralGridRooms,
             sanitizeUnimportedRooms: true,
@@ -1061,9 +1321,14 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
         rcl,
         structures: baseStructures,
         ...(opts.withCreeps ? { creeps: extractedCreeps } : {}),
+        ...(constructionSites.length > 0 ? { constructionSites } : {}),
+        ...(resources.length > 0 ? { resources } : {}),
+        ...(tombstones.length > 0 ? { tombstones } : {}),
+        ...(ruins.length > 0 ? { ruins } : {}),
+        ...(flags.length > 0 ? { flags } : {}),
         ...(safeModes !== undefined ? { safeModes } : {}),
         ...(controllerProgress !== undefined ? { controllerProgress } : {}),
-        meta: { shard, mapId: neutralId },
+        meta: { shard, mapId: neutralId, ...(roomGameTime !== undefined ? { gameTime: roomGameTime } : {}) },
       };
       selfStampsPending.push({ neutralName, baseFile, stamp });
       if (splitRamparts) {
@@ -1085,7 +1350,13 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       terrainEncoded,
       sources,
       minerals,
+      ...(deposits.length > 0 ? { deposits } : {}),
       structures,
+      ...(constructionSites.length > 0 ? { constructionSites } : {}),
+      ...(resources.length > 0 ? { resources } : {}),
+      ...(tombstones.length > 0 ? { tombstones } : {}),
+      ...(ruins.length > 0 ? { ruins } : {}),
+      ...(flags.length > 0 ? { flags } : {}),
       ...(opts.withCreeps && extractedCreeps.length > 0 ? { creeps: extractedCreeps } : {}),
       ...(ctrlInfo ? { controller: ctrlInfo } : {}),
       ...(baseFile ? { baseFile } : {}),
@@ -1093,21 +1364,135 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       ownership: roomOwnership,
       ...(roomOwnerId ? { ownerId: roomOwnerId } : {}),
       ...(objectsFetchedAt ? { objectsFetchedAt } : {}),
+      ...(roomGameTime !== undefined ? { objectsGameTime: roomGameTime } : {}),
     };
   }
 
+  const manifestGameTime =
+    centerRoomGameTime ?? (allRoomGameTimes.length > 0 ? Math.max(...allRoomGameTimes) : undefined);
+
+  // Fetch or load account memory AFTER room objects so we can refuse stale cached objects + fresh memory.
+  let importedMemory: Record<string, any> | undefined;
+  if (opts.withMemory && memoryPath) {
+    const memoryCachePath = join(apiCacheDir, "memory.json");
+    const memoryMetaPath = join(apiCacheDir, "memory.meta.json");
+    let memoryGameTime: number | undefined;
+    if (existsSync(memoryCachePath) && (!refresh || offline)) {
+      try {
+        const cached = JSON.parse(readFileSync(memoryCachePath, "utf8"));
+        if (cached && typeof cached === "object" && !Array.isArray(cached)) {
+          importedMemory = cached;
+        }
+      } catch {
+        // fall through to re-fetch when online
+      }
+      if (importedMemory && existsSync(memoryMetaPath)) {
+        try {
+          const meta = JSON.parse(readFileSync(memoryMetaPath, "utf8"));
+          if (typeof meta?.gameTime === "number" && Number.isInteger(meta.gameTime) && meta.gameTime >= 1) {
+            memoryGameTime = meta.gameTime;
+          }
+        } catch {
+          // ignore unreadable metadata
+        }
+      }
+      if (
+        importedMemory &&
+        memoryGameTime !== undefined &&
+        manifestGameTime !== undefined &&
+        Math.abs(memoryGameTime - manifestGameTime) > MAX_MEMORY_OBJECT_TICK_SKEW
+      ) {
+        warnings.push(
+          `Cached account memory (tick ${memoryGameTime}) differs from cached room objects (tick ${manifestGameTime}) by ${Math.abs(memoryGameTime - manifestGameTime)} ticks. Re-run with --refresh to sync both.`,
+        );
+      }
+    }
+    if (!importedMemory) {
+      if (offline) {
+        throw new Error(`Offline mode: missing cached account memory at ${memoryCachePath}`);
+      }
+      memoryGameTime = await ensureLiveGameTime();
+      for (const cm of cachedRoomsMeta) {
+        if (memoryGameTime !== undefined && cm.gameTime === undefined) {
+          throw new Error(
+            `Refusing to mix fresh account memory (tick ${memoryGameTime}) with cached room objects for ${cm.neutralName} that have no recorded gameTime. Re-run with --refresh to fetch fresh room objects and memory together.`,
+          );
+        }
+        if (
+          memoryGameTime !== undefined &&
+          cm.gameTime !== undefined &&
+          Math.abs(memoryGameTime - cm.gameTime) > MAX_MEMORY_OBJECT_TICK_SKEW
+        ) {
+          throw new Error(
+            `Refusing to mix fresh account memory (tick ${memoryGameTime}) with stale cached room objects for ${cm.neutralName} (tick ${cm.gameTime}, skew ${Math.abs(memoryGameTime - cm.gameTime)} > ${MAX_MEMORY_OBJECT_TICK_SKEW} ticks). Re-run with --refresh to fetch fresh room objects and memory together.`,
+          );
+        }
+        if (memoryGameTime === undefined) {
+          const fetchedMs = cm.fetchedAt ? Date.parse(cm.fetchedAt) : NaN;
+          if (!Number.isFinite(fetchedMs) || Date.now() - fetchedMs > 60_000) {
+            throw new Error(
+              `Refusing to mix fresh account memory with stale cached room objects for ${cm.neutralName} (fetchedAt ${cm.fetchedAt ?? "unknown"}). Re-run with --refresh to fetch fresh room objects and memory together.`,
+            );
+          }
+        }
+      }
+      const mUrl = `${serverUrl}/api/user/memory?shard=${encodeURIComponent(shard)}`;
+      const mData = await throttledFetchJson(mUrl);
+      importedMemory = decodeScreepsMemoryPayload(mData?.data ?? mData);
+      writeJson(memoryCachePath, importedMemory);
+      writeJson(memoryMetaPath, {
+        fetchedAt: new Date().toISOString(),
+        shard,
+        ...(memoryGameTime !== undefined ? { gameTime: memoryGameTime } : {}),
+      });
+    }
+  }
+
   let sanitizedMemory: Record<string, any> | undefined;
+  let memoryIdCheck: MemoryIdCheckReport | undefined;
   if (importedMemory && memoryPath) {
     sanitizedMemory = sanitizeImportedMapMemory(importedMemory, realToNeutralMap, {
       withCreeps: Boolean(opts.withCreeps),
       importedCreepNames,
       rawToNeutralCreepName,
+      rawToNeutralSpawnName,
+      rawToNeutralFlagName,
       memoryMode,
       memoryKeys,
       myUsername,
       knownForeignUsernames: Array.from(knownForeignUsernames),
     });
     assertNoUnimportedRoomsInMemory(sanitizedMemory, neutralGridRooms, realNames, "memory.json");
+
+    // Check distinct 24-char lowercase hex object IDs in published memory against the imported world.
+    const worldIds = new Set<string>();
+    for (const entry of Object.values(roomsManifest)) {
+      if (entry.controller?.id) worldIds.add(entry.controller.id);
+      for (const s of entry.sources) if (s.id) worldIds.add(s.id);
+      for (const m of entry.minerals) if (m.id) worldIds.add(m.id);
+      for (const d of entry.deposits ?? []) if (d.id) worldIds.add(d.id);
+      for (const st of entry.structures) if (st.id) worldIds.add(st.id);
+      for (const cs of entry.constructionSites ?? []) if (cs.id) worldIds.add(cs.id);
+      for (const cr of entry.creeps ?? []) if (cr.id) worldIds.add(cr.id);
+      for (const r of entry.resources ?? []) if (r.id) worldIds.add(r.id);
+      for (const t of entry.tombstones ?? []) if (t.id) worldIds.add(t.id);
+      for (const ru of entry.ruins ?? []) if (ru.id) worldIds.add(ru.id);
+      for (const fl of entry.flags ?? []) if (fl.id) worldIds.add(fl.id);
+    }
+    const memIds = findHexIdsInObject(sanitizedMemory);
+    let foundInWorld = 0;
+    const missing: string[] = [];
+    for (const id of memIds) {
+      if (worldIds.has(id)) foundInWorld++;
+      else missing.push(id);
+    }
+    missing.sort();
+    memoryIdCheck = {
+      totalInMemory: memIds.size,
+      foundInWorld,
+      missingFromWorld: missing.length,
+      missingSample: missing.slice(0, 10),
+    };
 
     // Back-fill sanitized creep memory entries onto exported creep records.
     const memCreeps = sanitizedMemory.creeps;
@@ -1155,7 +1540,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     center: neutralCenter,
     size,
     withForeign,
-    ...(gameTime !== undefined ? { gameTime } : {}),
+    ...(manifestGameTime !== undefined ? { gameTime: manifestGameTime } : {}),
     selfRooms: selfRooms.sort(),
     foreignOwners: Array.from(foreignOwnerMap.values()).sort(),
     ...(memoryPath ? { memoryFile: "memory.json" } : {}),
@@ -1172,6 +1557,8 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     manifestPath,
     apiCacheDir,
     ...(memoryPath ? { memoryPath } : {}),
+    ...(memoryIdCheck ? { memoryIdCheck } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     apiCalls,
     roomsImported: grid.length,
   };
@@ -1285,7 +1672,31 @@ export function loadImportedMap(
       terrainEncoded: entry.terrainEncoded,
       sources: entry.sources.map((s) => ({ ...s })),
       minerals: entry.minerals.map((m) => ({ ...m })),
+      ...(entry.deposits?.length ? { deposits: entry.deposits.map((d) => ({ ...d })) } : {}),
       structures,
+      ...(!shouldStrip && entry.constructionSites?.length
+        ? {
+            constructionSites: entry.constructionSites
+              .filter((cs) => !(cs.ownerId && cs.ownerId.startsWith("foreign_") && !includeForeign))
+              .map((cs) => ({ ...cs })),
+          }
+        : {}),
+      ...(!shouldStrip && entry.resources?.length
+        ? { resources: entry.resources.map((r) => ({ ...r })) }
+        : {}),
+      ...(!shouldStrip && entry.tombstones?.length
+        ? { tombstones: entry.tombstones.map((t) => ({ ...t, store: { ...t.store } })) }
+        : {}),
+      ...(!shouldStrip && entry.ruins?.length
+        ? { ruins: entry.ruins.map((ru) => ({ ...ru, store: { ...ru.store } })) }
+        : {}),
+      ...(!shouldStrip && entry.flags?.length
+        ? {
+            flags: entry.flags
+              .filter((fl) => !(fl.ownerId && fl.ownerId.startsWith("foreign_") && !includeForeign))
+              .map((fl) => ({ ...fl })),
+          }
+        : {}),
     });
   }
 

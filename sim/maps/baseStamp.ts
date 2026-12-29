@@ -4,13 +4,22 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 import { getStructureMaxHits, getStructureStoreCapacity, isIndestructibleStructure } from "../engine/worldState.ts";
-import type { BlueprintStructure, RoomBlueprint } from "./mapGenerator.ts";
+import type {
+  BlueprintConstructionSite,
+  BlueprintFlag,
+  BlueprintResource,
+  BlueprintRuin,
+  BlueprintStructure,
+  BlueprintTombstone,
+  RoomBlueprint,
+} from "./mapGenerator.ts";
 import { decodeTerrain } from "./mapGenerator.ts";
 import type { LoadedMapPool } from "./pool.ts";
 import { resolveMapFromPool } from "./pool.ts";
 import { expandBodySpec, type BodySpec } from "../scenarios/bodySpec.ts";
 
 export interface BaseStampStructureInput {
+  id?: string;
   type: string;
   x: number;
   y: number;
@@ -23,6 +32,7 @@ export interface BaseStampStructureInput {
 }
 
 export interface BaseStampCreepInput {
+  id?: string;
   name: string;
   x: number;
   y: number;
@@ -38,6 +48,11 @@ export interface BaseStampFile {
   rcl: number;
   structures: BaseStampStructureInput[];
   creeps?: BaseStampCreepInput[];
+  constructionSites?: BlueprintConstructionSite[];
+  resources?: BlueprintResource[];
+  tombstones?: BlueprintTombstone[];
+  ruins?: BlueprintRuin[];
+  flags?: BlueprintFlag[];
   memory?: Record<string, any>;
   segments?: Record<string | number, string>;
   controllerProgress?: number;
@@ -46,6 +61,7 @@ export interface BaseStampFile {
 }
 
 export interface RampartOverlayStructureInput {
+  id?: string;
   type: "rampart" | "constructedWall";
   x: number;
   y: number;
@@ -110,6 +126,7 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
         ? (parseNonNegInt(s.safeModeAvailable) ?? parseNonNegInt(s.safeModes))
         : undefined;
     return {
+      ...(typeof s.id === "string" && s.id.trim() ? { id: s.id.trim() } : {}),
       type: s.type,
       x: s.x,
       y: s.y,
@@ -139,6 +156,7 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
           ? Math.floor(c.ticksToLive)
           : undefined;
       return {
+        ...(typeof c.id === "string" && c.id.trim() ? { id: c.id.trim() } : {}),
         name: c.name,
         x: c.x,
         y: c.y,
@@ -163,6 +181,11 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
     rcl: raw.rcl,
     structures,
     ...(creeps ? { creeps } : {}),
+    ...(Array.isArray(raw.constructionSites) ? { constructionSites: raw.constructionSites.map((x: any) => ({ ...x })) } : {}),
+    ...(Array.isArray(raw.resources) ? { resources: raw.resources.map((x: any) => ({ ...x })) } : {}),
+    ...(Array.isArray(raw.tombstones) ? { tombstones: raw.tombstones.map((x: any) => ({ ...x, store: { ...(x.store ?? {}) } })) } : {}),
+    ...(Array.isArray(raw.ruins) ? { ruins: raw.ruins.map((x: any) => ({ ...x, store: { ...(x.store ?? {}) } })) } : {}),
+    ...(Array.isArray(raw.flags) ? { flags: raw.flags.map((x: any) => ({ ...x })) } : {}),
     memory: raw.memory && typeof raw.memory === "object" ? raw.memory : undefined,
     segments: raw.segments && typeof raw.segments === "object" ? raw.segments : undefined,
     controllerProgress: typeof raw.controllerProgress === "number" ? raw.controllerProgress : undefined,
@@ -199,6 +222,7 @@ export function parseRampartOverlay(raw: any, sourceLabel = "overlay"): RampartO
     }
     validateCoord(s.x, s.y, `${sourceLabel}.structures[${idx}] (${s.type})`);
     return {
+      ...(typeof s.id === "string" && s.id.trim() ? { id: s.id.trim() } : {}),
       type: s.type,
       x: s.x,
       y: s.y,
@@ -259,20 +283,36 @@ export function applyBaseStampAndOverlays(
   }
   const centerBp = {
     ...resolvedRooms[0],
-    sources: [...resolvedRooms[0].sources],
-    minerals: [...resolvedRooms[0].minerals],
+    sources: resolvedRooms[0].sources.map((s) => ({ ...s })),
+    minerals: resolvedRooms[0].minerals.map((m) => ({ ...m })),
     structures: resolvedRooms[0].structures.map((s) => ({ ...s })),
   };
+  if (Array.isArray(base.meta?.sources)) {
+    for (const ms of base.meta!.sources) {
+      if (!ms || typeof ms.id !== "string" || !ms.id.trim()) continue;
+      const match = centerBp.sources.find((s) => s.x === ms.x && s.y === ms.y);
+      if (match && !match.id) match.id = ms.id.trim();
+    }
+  }
+  if (Array.isArray(base.meta?.minerals)) {
+    for (const mm of base.meta!.minerals) {
+      if (!mm || typeof mm.id !== "string" || !mm.id.trim()) continue;
+      const match = centerBp.minerals.find((m) => m.x === mm.x && m.y === mm.y);
+      if (match && !match.id) match.id = mm.id.trim();
+    }
+  }
   const terrain = decodeTerrain(centerBp.terrainEncoded);
 
   const counts: Record<string, number> = {};
   const skipWalls = opts?.skipBaseWallsAndRamparts ?? overlays.length > 0;
   const placed: BlueprintStructure[] = [];
 
+  const baseCtrlStruct = base.structures.find((s) => s.type === "controller");
   // Preserve or create controller at RCL = base.rcl owned by ownerId
   let ctrlStruct = centerBp.structures.find((s) => s.structureType === "controller");
   if (!ctrlStruct && metaCtrl) {
     ctrlStruct = {
+      ...(baseCtrlStruct?.id ? { id: baseCtrlStruct.id } : {}),
       structureType: "controller",
       x: metaCtrl.x,
       y: metaCtrl.y,
@@ -282,6 +322,7 @@ export function applyBaseStampAndOverlays(
     };
     centerBp.structures.push(ctrlStruct);
   } else if (ctrlStruct) {
+    if (baseCtrlStruct?.id && !ctrlStruct.id) ctrlStruct.id = baseCtrlStruct.id;
     ctrlStruct.ownerId = ownerId;
     ctrlStruct.level = base.rcl;
     if (base.safeModes !== undefined) ctrlStruct.safeModeAvailable = base.safeModes;
@@ -295,6 +336,7 @@ export function applyBaseStampAndOverlays(
     if (s.type === "controller") {
       if (!baseCtrlPos) {
         placed.push({
+          ...(s.id ? { id: s.id } : {}),
           structureType: "controller",
           x: s.x,
           y: s.y,
@@ -337,6 +379,7 @@ export function applyBaseStampAndOverlays(
       defaultStore = { energy: 0 };
     }
     placed.push({
+      ...(s.id ? { id: s.id } : {}),
       structureType: s.type,
       x: s.x,
       y: s.y,
@@ -376,6 +419,7 @@ export function applyBaseStampAndOverlays(
         throw new Error(`Overlay '${overlay.name}' (${overlay.room}): ${s.type} at (${s.x}, ${s.y}) hits ${hits} exceeds max ${hitsMax} for RCL ${base.rcl}`);
       }
       placed.push({
+        ...(s.id ? { id: s.id } : {}),
         structureType: s.type,
         x: s.x,
         y: s.y,
@@ -389,6 +433,27 @@ export function applyBaseStampAndOverlays(
   }
 
   centerBp.structures = placed;
+  if (base.constructionSites?.length) {
+    centerBp.constructionSites = base.constructionSites.map((cs) => ({
+      ...cs,
+      ownerId: cs.ownerId ?? ownerId,
+    }));
+  }
+  if (base.resources?.length) {
+    centerBp.resources = base.resources.map((r) => ({ ...r }));
+  }
+  if (base.tombstones?.length) {
+    centerBp.tombstones = base.tombstones.map((t) => ({ ...t, store: { ...t.store } }));
+  }
+  if (base.ruins?.length) {
+    centerBp.ruins = base.ruins.map((ru) => ({ ...ru, store: { ...ru.store } }));
+  }
+  if (base.flags?.length) {
+    centerBp.flags = base.flags.map((fl) => ({
+      ...fl,
+      ownerId: fl.ownerId ?? ownerId,
+    }));
+  }
   return {
     mapId: base.room,
     centerRoom: resolvedCenterRoom,

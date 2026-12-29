@@ -1340,6 +1340,14 @@ async function main(): Promise<void> {
       refresh: Boolean(flags.refresh),
       offline: Boolean(flags.offline),
     });
+    const idCheck = res.memoryIdCheck;
+    const idCheckText = idCheck
+      ? ` | memoryIds=${idCheck.foundInWorld}/${idCheck.totalInMemory} (${idCheck.missingFromWorld} missing)`
+      : "";
+    const warnText =
+      res.warnings && res.warnings.length > 0
+        ? `\n${res.warnings.map((w) => `WARNING: ${w}`).join("\n")}`
+        : "";
     outputJsonOrTable(
       asJson,
       {
@@ -1356,12 +1364,14 @@ async function main(): Promise<void> {
         memoryMode: res.manifest.memoryMode ?? null,
         memoryKeys: res.manifest.memoryKeys ?? null,
         memoryPath: res.memoryPath ?? null,
+        memoryIdCheck: idCheck ?? null,
+        warnings: res.warnings ?? [],
         outDir: res.outDir,
         manifestPath: res.manifestPath,
         apiCacheDir: res.apiCacheDir,
         apiCalls: res.apiCalls,
       },
-      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}${res.manifest.gameTime !== undefined ? `, gameTime=${res.manifest.gameTime}` : ""}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}`,
+      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}${res.manifest.gameTime !== undefined ? `, gameTime=${res.manifest.gameTime}` : ""}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}${idCheckText}${warnText}`,
     );
     return;
   }

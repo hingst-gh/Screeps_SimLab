@@ -14,6 +14,7 @@ import {
 import { invalidateRoomActivity } from "../engine/roomActivity.ts";
 
 export interface BlueprintStructure {
+  id?: string;
   structureType: string;
   x: number;
   y: number;
@@ -22,6 +23,7 @@ export interface BlueprintStructure {
   hitsMax?: number;
   store?: Record<string, number>;
   level?: number;
+  progress?: number;
   name?: string;
   isPublic?: boolean;
   power?: number;
@@ -31,15 +33,73 @@ export interface BlueprintStructure {
   reservation?: { ownerId: string; ticksToEnd: number; username?: string };
 }
 
+export interface BlueprintConstructionSite {
+  id?: string;
+  structureType: string;
+  x: number;
+  y: number;
+  ownerId?: string;
+  progress?: number;
+  progressTotal?: number;
+  name?: string;
+}
+
+export interface BlueprintResource {
+  id?: string;
+  x: number;
+  y: number;
+  resourceType: string;
+  amount: number;
+}
+
+export interface BlueprintTombstone {
+  id?: string;
+  x: number;
+  y: number;
+  creepName: string;
+  creepId: string;
+  ownerId?: string;
+  deathTime?: number;
+  ticksToDecay: number;
+  store: Record<string, number>;
+}
+
+export interface BlueprintRuin {
+  id?: string;
+  x: number;
+  y: number;
+  structureType: string;
+  structureId: string;
+  ownerId?: string;
+  destroyTime?: number;
+  ticksToDecay: number;
+  store: Record<string, number>;
+}
+
+export interface BlueprintFlag {
+  id?: string;
+  name: string;
+  x: number;
+  y: number;
+  ownerId?: string;
+  color: number;
+  secondaryColor: number;
+}
+
 export interface RoomBlueprint {
   roomName: string;
   roomType: "normal" | "highway" | "sk" | "center";
   status?: RoomStatusInfo;
   terrainEncoded: string; // 2500 chars of '0' (plain), '1' (wall), '2' (swamp), '3' (wall+swamp)
-  sources: Array<{ x: number; y: number; energyCapacity: number }>;
-  minerals: Array<{ x: number; y: number; mineralType: string; mineralAmount: number; density: number }>;
-  deposits?: Array<{ x: number; y: number; depositType: string }>;
+  sources: Array<{ id?: string; x: number; y: number; energy?: number; energyCapacity: number; ticksToRegeneration?: number }>;
+  minerals: Array<{ id?: string; x: number; y: number; mineralType: string; mineralAmount: number; density: number; ticksToRegeneration?: number }>;
+  deposits?: Array<{ id?: string; x: number; y: number; depositType: string; harvested?: number; lastCooldown?: number; ticksToDecay?: number }>;
   structures: BlueprintStructure[];
+  constructionSites?: BlueprintConstructionSite[];
+  resources?: BlueprintResource[];
+  tombstones?: BlueprintTombstone[];
+  ruins?: BlueprintRuin[];
+  flags?: BlueprintFlag[];
 }
 
 export function encodeTerrain(terrain: Uint8Array): string {
@@ -482,45 +542,45 @@ export function loadRoomBlueprint(
   }
 
   for (const s of bp.sources) {
-    const id = world.ids.nextId();
+    const id = s.id && !world.sources[s.id] ? s.id : world.ids.nextId();
     world.sources[id] = {
       id,
       pos: { x: s.x, y: s.y, roomName: bp.roomName },
-      energy: s.energyCapacity,
+      energy: s.energy ?? s.energyCapacity,
       energyCapacity: s.energyCapacity,
-      ticksToRegeneration: C.ENERGY_REGEN_TIME,
+      ticksToRegeneration: s.ticksToRegeneration ?? C.ENERGY_REGEN_TIME,
       effects: [],
     };
   }
   for (const m of bp.minerals) {
-    const id = world.ids.nextId();
+    const id = m.id && !world.minerals[m.id] ? m.id : world.ids.nextId();
     world.minerals[id] = {
       id,
       pos: { x: m.x, y: m.y, roomName: bp.roomName },
       mineralType: m.mineralType,
       mineralAmount: m.mineralAmount,
       density: m.density,
-      ticksToRegeneration: C.MINERAL_REGEN_TIME,
+      ticksToRegeneration: m.ticksToRegeneration ?? C.MINERAL_REGEN_TIME,
       effects: [],
     };
   }
   for (const d of bp.deposits ?? []) {
-    const id = world.ids.nextId();
+    const id = d.id && !world.deposits[d.id] ? d.id : world.ids.nextId();
     world.deposits[id] = {
       id,
       pos: { x: d.x, y: d.y, roomName: bp.roomName },
       depositType: d.depositType,
-      harvested: 0,
+      harvested: d.harvested ?? 0,
       cooldown: 0,
-      lastCooldown: 0,
-      ticksToDecay: C.DEPOSIT_DECAY_TIME,
+      lastCooldown: d.lastCooldown ?? 0,
+      ticksToDecay: d.ticksToDecay ?? C.DEPOSIT_DECAY_TIME,
     };
   }
 
   const ctrl = bp.structures.find((s) => s.structureType === "controller");
   const rcl = ctrl?.level ?? 1;
   for (const s of bp.structures) {
-    const id = world.ids.nextId();
+    const id = s.id && !world.structures[s.id] ? s.id : world.ids.nextId();
     const indestr = isIndestructibleStructure(s);
     const hitsMax = indestr ? 0 : (s.hitsMax ?? getStructureMaxHits(s.structureType, rcl));
     const hits = indestr ? 0 : (s.hits ?? hitsMax);
@@ -540,7 +600,7 @@ export function loadRoomBlueprint(
       notifyWhenAttacked: true,
       name: s.name,
       level: s.level,
-      progress: isController ? 0 : undefined,
+      progress: isController ? (s.progress ?? 0) : undefined,
       progressTotal: isOwnedController ? (C.CONTROLLER_LEVELS[s.level!] ?? 0) : (isController ? 0 : undefined),
       ticksToDowngrade: isOwnedController ? (C.CONTROLLER_DOWNGRADE[s.level!] ?? 20000) : undefined,
       safeModeAvailable:
@@ -577,6 +637,66 @@ export function loadRoomBlueprint(
                 : undefined,
     };
   }
+  for (const cs of bp.constructionSites ?? []) {
+    const id = cs.id && !world.constructionSites[cs.id] ? cs.id : world.ids.nextId();
+    world.constructionSites[id] = {
+      id,
+      ownerId: cs.ownerId ?? "self",
+      pos: { x: cs.x, y: cs.y, roomName: bp.roomName },
+      structureType: cs.structureType,
+      progress: cs.progress ?? 0,
+      progressTotal: cs.progressTotal ?? (C.CONSTRUCTION_COST[cs.structureType] ?? 100),
+      ...(cs.name ? { name: cs.name } : {}),
+    };
+  }
+  for (const r of bp.resources ?? []) {
+    const id = r.id && !world.resources[r.id] ? r.id : world.ids.nextId();
+    world.resources[id] = {
+      id,
+      pos: { x: r.x, y: r.y, roomName: bp.roomName },
+      resourceType: r.resourceType,
+      amount: r.amount,
+    };
+  }
+  for (const t of bp.tombstones ?? []) {
+    const id = t.id && !world.tombstones[t.id] ? t.id : world.ids.nextId();
+    world.tombstones[id] = {
+      id,
+      pos: { x: t.x, y: t.y, roomName: bp.roomName },
+      creepName: t.creepName,
+      creepId: t.creepId,
+      ownerId: t.ownerId ?? "self",
+      deathTime: t.deathTime ?? world.time,
+      ticksToDecay: Math.max(1, Math.floor(t.ticksToDecay)),
+      store: { ...(t.store ?? {}) },
+    };
+  }
+  for (const ru of bp.ruins ?? []) {
+    const id = ru.id && !world.ruins[ru.id] ? ru.id : world.ids.nextId();
+    world.ruins[id] = {
+      id,
+      pos: { x: ru.x, y: ru.y, roomName: bp.roomName },
+      structureType: ru.structureType,
+      structureId: ru.structureId,
+      ...(ru.ownerId ? { ownerId: ru.ownerId } : {}),
+      destroyTime: ru.destroyTime ?? world.time,
+      ticksToDecay: Math.max(1, Math.floor(ru.ticksToDecay)),
+      store: { ...(ru.store ?? {}) },
+    };
+  }
+  for (const fl of bp.flags ?? []) {
+    const ownerId = fl.ownerId ?? "self";
+    const key = `${ownerId}:${fl.name}`;
+    const id = fl.id && !Object.values(world.flags).some((existing) => existing.id === fl.id) ? fl.id : world.ids.nextId();
+    world.flags[key] = {
+      id,
+      name: fl.name,
+      ownerId,
+      pos: { x: fl.x, y: fl.y, roomName: bp.roomName },
+      color: fl.color,
+      secondaryColor: fl.secondaryColor,
+    };
+  }
   invalidateRoomActivity(world);
 
   let ctrlCount = 0;
@@ -592,6 +712,58 @@ export function loadRoomBlueprint(
 export function exportRoomBlueprint(world: WorldState, roomName: string): RoomBlueprint {
   const room = world.rooms[roomName];
   if (!room) throw new Error(`Room ${roomName} not found in world state`);
+  const constructionSites = Object.values(world.constructionSites)
+    .filter((cs) => cs.pos.roomName === roomName)
+    .map((cs) => ({
+      id: cs.id,
+      structureType: cs.structureType,
+      x: cs.pos.x,
+      y: cs.pos.y,
+      ownerId: cs.ownerId,
+      progress: cs.progress,
+      progressTotal: cs.progressTotal,
+      ...(cs.name ? { name: cs.name } : {}),
+    }));
+  const resources = Object.values(world.resources)
+    .filter((r) => r.pos.roomName === roomName)
+    .map((r) => ({ id: r.id, x: r.pos.x, y: r.pos.y, resourceType: r.resourceType, amount: r.amount }));
+  const tombstones = Object.values(world.tombstones)
+    .filter((t) => t.pos.roomName === roomName)
+    .map((t) => ({
+      id: t.id,
+      x: t.pos.x,
+      y: t.pos.y,
+      creepName: t.creepName,
+      creepId: t.creepId,
+      ownerId: t.ownerId,
+      deathTime: t.deathTime,
+      ticksToDecay: t.ticksToDecay,
+      store: { ...t.store },
+    }));
+  const ruins = Object.values(world.ruins)
+    .filter((ru) => ru.pos.roomName === roomName)
+    .map((ru) => ({
+      id: ru.id,
+      x: ru.pos.x,
+      y: ru.pos.y,
+      structureType: ru.structureType,
+      structureId: ru.structureId,
+      ...(ru.ownerId ? { ownerId: ru.ownerId } : {}),
+      destroyTime: ru.destroyTime,
+      ticksToDecay: ru.ticksToDecay,
+      store: { ...ru.store },
+    }));
+  const flags = Object.values(world.flags)
+    .filter((fl) => fl.pos.roomName === roomName)
+    .map((fl) => ({
+      id: fl.id,
+      name: fl.name,
+      x: fl.pos.x,
+      y: fl.pos.y,
+      ownerId: fl.ownerId,
+      color: fl.color,
+      secondaryColor: fl.secondaryColor,
+    }));
   return {
     roomName,
     roomType: room.roomType,
@@ -599,22 +771,40 @@ export function exportRoomBlueprint(world: WorldState, roomName: string): RoomBl
     terrainEncoded: encodeTerrain(room.terrain),
     sources: Object.values(world.sources)
       .filter((s) => s.pos.roomName === roomName)
-      .map((s) => ({ x: s.pos.x, y: s.pos.y, energyCapacity: s.energyCapacity })),
+      .map((s) => ({
+        id: s.id,
+        x: s.pos.x,
+        y: s.pos.y,
+        energy: s.energy,
+        energyCapacity: s.energyCapacity,
+        ticksToRegeneration: s.ticksToRegeneration,
+      })),
     minerals: Object.values(world.minerals)
       .filter((m) => m.pos.roomName === roomName)
       .map((m) => ({
+        id: m.id,
         x: m.pos.x,
         y: m.pos.y,
         mineralType: m.mineralType,
         mineralAmount: m.mineralAmount,
         density: m.density,
+        ticksToRegeneration: m.ticksToRegeneration,
       })),
     deposits: Object.values(world.deposits)
       .filter((d) => d.pos.roomName === roomName)
-      .map((d) => ({ x: d.pos.x, y: d.pos.y, depositType: d.depositType })),
+      .map((d) => ({
+        id: d.id,
+        x: d.pos.x,
+        y: d.pos.y,
+        depositType: d.depositType,
+        harvested: d.harvested,
+        lastCooldown: d.lastCooldown,
+        ticksToDecay: d.ticksToDecay,
+      })),
     structures: Object.values(world.structures)
       .filter((s) => s.pos.roomName === roomName)
       .map((s) => ({
+        id: s.id,
         structureType: s.structureType,
         x: s.pos.x,
         y: s.pos.y,
@@ -623,6 +813,7 @@ export function exportRoomBlueprint(world: WorldState, roomName: string): RoomBl
         hitsMax: s.hitsMax,
         store: { ...s.store },
         level: s.level,
+        ...(s.structureType === "controller" && s.progress !== undefined ? { progress: s.progress } : {}),
         name: s.name,
         isPublic: s.isPublic,
         power: s.power,
@@ -630,6 +821,11 @@ export function exportRoomBlueprint(world: WorldState, roomName: string): RoomBl
         destination: s.destination,
         ...(s.safeModeAvailable !== undefined ? { safeModeAvailable: s.safeModeAvailable } : {}),
       })),
+    ...(constructionSites.length > 0 ? { constructionSites } : {}),
+    ...(resources.length > 0 ? { resources } : {}),
+    ...(tombstones.length > 0 ? { tombstones } : {}),
+    ...(ruins.length > 0 ? { ruins } : {}),
+    ...(flags.length > 0 ? { flags } : {}),
   };
 }
 
@@ -1064,6 +1260,21 @@ export function mirrorRoomBlueprint(
         ? { destination: { ...s.destination, x: mx(s.destination.x), y: my(s.destination.y) } }
         : {}),
     })),
+    ...(bp.constructionSites
+      ? { constructionSites: bp.constructionSites.map((cs) => ({ ...cs, x: mx(cs.x), y: my(cs.y) })) }
+      : {}),
+    ...(bp.resources
+      ? { resources: bp.resources.map((r) => ({ ...r, x: mx(r.x), y: my(r.y) })) }
+      : {}),
+    ...(bp.tombstones
+      ? { tombstones: bp.tombstones.map((t) => ({ ...t, x: mx(t.x), y: my(t.y), store: { ...t.store } })) }
+      : {}),
+    ...(bp.ruins
+      ? { ruins: bp.ruins.map((ru) => ({ ...ru, x: mx(ru.x), y: my(ru.y), store: { ...ru.store } })) }
+      : {}),
+    ...(bp.flags
+      ? { flags: bp.flags.map((fl) => ({ ...fl, x: mx(fl.x), y: my(fl.y) })) }
+      : {}),
   };
 }
 

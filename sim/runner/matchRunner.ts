@@ -689,6 +689,21 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           delete world.structures[id];
         }
       }
+      for (const id of Object.keys(world.constructionSites)) {
+        if (strippedRooms.has(world.constructionSites[id].pos.roomName)) delete world.constructionSites[id];
+      }
+      for (const id of Object.keys(world.resources)) {
+        if (strippedRooms.has(world.resources[id].pos.roomName)) delete world.resources[id];
+      }
+      for (const id of Object.keys(world.tombstones)) {
+        if (strippedRooms.has(world.tombstones[id].pos.roomName)) delete world.tombstones[id];
+      }
+      for (const id of Object.keys(world.ruins)) {
+        if (strippedRooms.has(world.ruins[id].pos.roomName)) delete world.ruins[id];
+      }
+      for (const key of Object.keys(world.flags)) {
+        if (strippedRooms.has(world.flags[key].pos.roomName)) delete world.flags[key];
+      }
     }
     if (spec.base) {
       const baseStamp = loadBaseStamp(spec.base);
@@ -887,6 +902,33 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         }
       }
     }
+    for (const cs of Object.values(world.constructionSites)) {
+      if (isImportedOwner(cs.ownerId)) {
+        const target = roomToSeat.get(cs.pos.roomName) ?? ownerToSeat.get(cs.ownerId);
+        if (target) cs.ownerId = target;
+      }
+    }
+    for (const t of Object.values(world.tombstones)) {
+      if (isImportedOwner(t.ownerId)) {
+        const target = roomToSeat.get(t.pos.roomName) ?? ownerToSeat.get(t.ownerId);
+        if (target) t.ownerId = target;
+      }
+    }
+    for (const ru of Object.values(world.ruins)) {
+      if (isImportedOwner(ru.ownerId)) {
+        const target = roomToSeat.get(ru.pos.roomName) ?? ownerToSeat.get(ru.ownerId!);
+        if (target) ru.ownerId = target;
+      }
+    }
+    const flagEntries = Object.entries(world.flags);
+    for (const [oldKey, fl] of flagEntries) {
+      if (!isImportedOwner(fl.ownerId)) continue;
+      const target = roomToSeat.get(fl.pos.roomName) ?? ownerToSeat.get(fl.ownerId);
+      if (!target || target === fl.ownerId) continue;
+      delete world.flags[oldKey];
+      fl.ownerId = target;
+      world.flags[`${target}:${fl.name}`] = fl;
+    }
 
     // Reset controllers in stripped, unstamped rooms to RCL 1 (if owned by an active seat) or unowned.
     for (const rn of strippedRooms) {
@@ -994,14 +1036,19 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   validateWorldIntegrity(world);
 
   // Register passive faction entries for any remaining unmapped self or foreign_* owners loaded from imported maps.
-  for (const s of Object.values(world.structures)) {
-    const owners = [s.ownerId, s.reservation?.ownerId];
-    for (const oid of owners) {
-      if (oid && (oid === "self" || oid.startsWith("foreign_")) && !world.factions[oid]) {
-        world.factions[oid] = createFactionState(oid, oid, { isNpc: false });
-      }
+  const ensurePassiveOwner = (oid?: string) => {
+    if (oid && (oid === "self" || oid.startsWith("foreign_")) && !world.factions[oid]) {
+      world.factions[oid] = createFactionState(oid, oid, { isNpc: false });
     }
+  };
+  for (const s of Object.values(world.structures)) {
+    ensurePassiveOwner(s.ownerId);
+    ensurePassiveOwner(s.reservation?.ownerId);
   }
+  for (const cs of Object.values(world.constructionSites)) ensurePassiveOwner(cs.ownerId);
+  for (const t of Object.values(world.tombstones)) ensurePassiveOwner(t.ownerId);
+  for (const ru of Object.values(world.ruins)) ensurePassiveOwner(ru.ownerId);
+  for (const fl of Object.values(world.flags)) ensurePassiveOwner(fl.ownerId);
 
   if (spec.roomStatus) {
     for (const [rn, st] of Object.entries(spec.roomStatus)) {
@@ -1139,6 +1186,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     const hostile = !isFriendly(world, defenderId, cs.ownerId);
     const posXY = remap ? findOpenTileNear(targetRn, cs.x, cs.y, cs.ownerId, hostile) : { x: cs.x, y: cs.y };
     const spawned = spawnCreepRecord(world, {
+      ...(cs.id ? { id: cs.id } : {}),
       name: cs.name,
       ownerId: cs.ownerId,
       pos: { x: posXY.x, y: posXY.y, roomName: targetRn },
@@ -1176,6 +1224,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
     existingCreepNames.add(finalName);
     const spawned = spawnCreepRecord(world, {
+      ...(creep.id ? { id: creep.id } : {}),
       name: finalName,
       ownerId,
       pos: { x: creep.x, y: creep.y, roomName },
