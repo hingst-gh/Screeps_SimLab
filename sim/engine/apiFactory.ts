@@ -17,6 +17,7 @@ import {
   calcBodyCost,
   getRoomEnergyStats,
   isFriendly,
+  isIndestructibleStructure,
   isStructureActive,
   sumStore,
   validateConstructionSitePlacement,
@@ -604,16 +605,22 @@ export function createScreepsRealm(params: {
   class Structure extends RoomObject {
     id: string;
     structureType: string;
-    hits: number;
-    hitsMax: number;
+    hits: number | undefined;
+    hitsMax: number | undefined;
     constructor(s: StructureState, room: any) {
       super(new RoomPosition(s.pos.x, s.pos.y, s.pos.roomName), room, s.effects);
       this.id = s.id;
       this.structureType = s.structureType;
-      this.hits = s.hits;
-      this.hitsMax = s.hitsMax;
+      if (isIndestructibleStructure(s)) {
+        this.hits = undefined;
+        this.hitsMax = undefined;
+      } else {
+        this.hits = s.hits;
+        this.hitsMax = s.hitsMax;
+      }
     }
     destroy(): number {
+      if (!C.CONSTRUCTION_COST[this.structureType]) return C.ERR_INVALID_TARGET;
       emit("structure_destroy", this.id, {});
       return C.OK;
     }
@@ -899,7 +906,7 @@ export function createScreepsRealm(params: {
     attack(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
-      if (!target?.id) return C.ERR_INVALID_TARGET;
+      if (!target?.id || typeof target.hits !== "number") return C.ERR_INVALID_TARGET;
       if (this.store.energy < C.TOWER_ENERGY_COST) return C.ERR_NOT_ENOUGH_ENERGY;
       emit("tower_attack", this.id, { targetId: target.id });
       return C.OK;
@@ -915,7 +922,7 @@ export function createScreepsRealm(params: {
     repair(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
-      if (!target?.id) return C.ERR_INVALID_TARGET;
+      if (!target?.id || !target.structureType || typeof target.hits !== "number") return C.ERR_INVALID_TARGET;
       if (this.store.energy < C.TOWER_ENERGY_COST) return C.ERR_NOT_ENOUGH_ENERGY;
       emit("tower_repair", this.id, { targetId: target.id });
       return C.OK;
@@ -1565,7 +1572,7 @@ export function createScreepsRealm(params: {
     repair(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (this.getActiveBodyparts(C.WORK) === 0) return C.ERR_NO_BODYPART;
-      if (!target?.id) return C.ERR_INVALID_TARGET;
+      if (!target?.id || !target.structureType || typeof target.hits !== "number") return C.ERR_INVALID_TARGET;
       if (!this.pos.inRangeTo(target, 3)) return C.ERR_NOT_IN_RANGE;
       if (this.store.energy <= 0) return C.ERR_NOT_ENOUGH_ENERGY;
       emit("repair", this.id, { targetId: target.id });
@@ -1575,7 +1582,7 @@ export function createScreepsRealm(params: {
     dismantle(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (this.getActiveBodyparts(C.WORK) === 0) return C.ERR_NO_BODYPART;
-      if (!target?.id) return C.ERR_INVALID_TARGET;
+      if (!target?.id || !target.structureType || typeof target.hits !== "number") return C.ERR_INVALID_TARGET;
       if (!this.pos.isNearTo(target)) return C.ERR_NOT_IN_RANGE;
       emit("dismantle", this.id, { targetId: target.id });
       return C.OK;
@@ -1584,7 +1591,7 @@ export function createScreepsRealm(params: {
     attack(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (this.getActiveBodyparts(C.ATTACK) === 0) return C.ERR_NO_BODYPART;
-      if (!target?.id) return C.ERR_INVALID_TARGET;
+      if (!target?.id || typeof target.hits !== "number") return C.ERR_INVALID_TARGET;
       if (!this.pos.isNearTo(target)) return C.ERR_NOT_IN_RANGE;
       emit("attack", this.id, { targetId: target.id });
       return C.OK;
@@ -1593,7 +1600,7 @@ export function createScreepsRealm(params: {
     rangedAttack(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (this.getActiveBodyparts(C.RANGED_ATTACK) === 0) return C.ERR_NO_BODYPART;
-      if (!target?.id) return C.ERR_INVALID_TARGET;
+      if (!target?.id || typeof target.hits !== "number") return C.ERR_INVALID_TARGET;
       if (!this.pos.inRangeTo(target, 3)) return C.ERR_NOT_IN_RANGE;
       emit("ranged_attack", this.id, { targetId: target.id });
       return C.OK;

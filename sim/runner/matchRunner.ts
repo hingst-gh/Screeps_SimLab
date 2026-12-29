@@ -1088,6 +1088,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     hasInterior: boolean;
     initialStructTypes: Map<string, string>;
     trackedStructTypes: Map<string, string>;
+    trackedStructRooms: Map<string, string>;
     firstLostTickByType: Record<string, number>;
     initialSpawns: number;
     initialRamparts: number;
@@ -1158,6 +1159,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       hasInterior: homeMask?.hasInterior ?? false,
       initialStructTypes: new Map(),
       trackedStructTypes: new Map(),
+      trackedStructRooms: new Map(),
       firstLostTickByType: {},
       initialSpawns: 0,
       initialRamparts: 0,
@@ -1203,6 +1205,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         if (tr.ownedRooms.has(s.pos.roomName) || (tr.homeRoom && s.pos.roomName === tr.homeRoom)) {
           tr.initialBarrierIds.add(id);
           tr.trackedStructTypes.set(id, s.structureType);
+          tr.trackedStructRooms.set(id, s.pos.roomName);
         }
       }
     }
@@ -1210,6 +1213,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     if (!tr) continue;
     tr.initialStructTypes.set(id, s.structureType);
     tr.trackedStructTypes.set(id, s.structureType);
+    tr.trackedStructRooms.set(id, s.pos.roomName);
     const inTrackedRoom = tr.ownedRooms.size === 0 || tr.ownedRooms.has(s.pos.roomName) || (tr.homeRoom !== undefined && s.pos.roomName === tr.homeRoom);
     if (s.structureType === "spawn") {
       tr.initialSpawns++;
@@ -1678,13 +1682,17 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       const s = world.structures[id];
       if (s.structureType === "constructedWall") {
         for (const tr of seatTrackers.values()) {
-          if (tr.ownedRooms.has(s.pos.roomName)) tr.trackedStructTypes.set(id, s.structureType);
+          if (tr.ownedRooms.has(s.pos.roomName)) {
+            tr.trackedStructTypes.set(id, s.structureType);
+            tr.trackedStructRooms.set(id, s.pos.roomName);
+          }
         }
       }
       if (!s.ownerId) continue;
       const tr = seatTrackers.get(s.ownerId);
       if (tr) {
         tr.trackedStructTypes.set(id, s.structureType);
+        tr.trackedStructRooms.set(id, s.pos.roomName);
         const st = s.structureType;
         const inTrackedRoom = tr.ownedRooms.size === 0 || tr.ownedRooms.has(s.pos.roomName) || (tr.homeRoom !== undefined && s.pos.roomName === tr.homeRoom);
         if (st === "spawn") {
@@ -1734,13 +1742,43 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
 
     for (const tr of seatTrackers.values()) {
+      const barrierLostRooms = new Set<string>();
       for (const [sid, stype] of tr.trackedStructTypes.entries()) {
         if (!world.structures[sid]) {
+          const lostRn = tr.trackedStructRooms.get(sid);
           tr.trackedStructTypes.delete(sid);
+          tr.trackedStructRooms.delete(sid);
+          if ((stype === "rampart" || stype === "constructedWall") && lostRn) {
+            barrierLostRooms.add(lostRn);
+          }
           if (tr.firstLostTickByType[stype] === undefined) {
             tr.firstLostTickByType[stype] = world.time;
           }
         }
+      }
+      if (barrierLostRooms.size > 0) {
+        for (const rn of barrierLostRooms) {
+          if (!world.rooms[rn]) continue;
+          const prevEntry = tr.interiorMasks.get(rn);
+          const nextEntry = computeInteriorMask(world, rn, tr.id);
+          tr.interiorMasks.set(rn, nextEntry);
+          if (prevEntry?.mask) {
+            for (const cid of tr.initialCoreIds) {
+              const cs = world.structures[cid];
+              if (!cs || cs.pos.roomName !== rn) continue;
+              const idx = cs.pos.y * 50 + cs.pos.x;
+              if (prevEntry.mask[idx] === 1 && nextEntry.mask[idx] === 0) {
+                breachedSeats.add(tr.id);
+                break;
+              }
+            }
+          }
+          if (prevEntry?.hasInterior && !nextEntry.hasInterior) {
+            breachedSeats.add(tr.id);
+          }
+        }
+        tr.hasInterior = Array.from(tr.interiorMasks.values()).some((m) => m.hasInterior);
+        tr.interiorMask = tr.homeRoom ? (tr.interiorMasks.get(tr.homeRoom)?.mask ?? null) : null;
       }
       let totalSmUsed = 0;
       for (const u of tr.safeModesUsedByRoom.values()) totalSmUsed += u;
@@ -1832,7 +1870,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       }
       if (
         tr.breachTick === null &&
-        (breachedSeats.has(tr.id) || tr.coreLostTick !== null || (!tr.hasInterior && tr.initialLineRampartIds.size > 0 && tr.firstLineRampartLostTick !== null))
+        (breachedSeats.has(tr.id) || tr.coreLostTick !== null || (!tr.hasInterior && tr.initialBarrierIds.size > 0 && tr.anyInitialBarrierLost))
       ) {
         tr.breachTick = world.time;
       }

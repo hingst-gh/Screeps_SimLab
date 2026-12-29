@@ -54,6 +54,14 @@ export function computeReachabilityFromGrid(
     push(0, i);
     push(49, i);
   }
+  if (tail === 0) {
+    for (let i = 1; i < 49; i++) {
+      push(i, 1);
+      push(i, 48);
+      push(1, i);
+      push(48, i);
+    }
+  }
   while (head < tail) {
     const idx = queue[head++];
     const x = idx % 50;
@@ -142,7 +150,7 @@ export function computeDefenderInteriorMask(
   return computeReachabilityFromGrid(
     room.terrain,
     collectWorldRoomBarriers(world, roomName),
-    (s) => s.ownerId === defenderId && !s.isPublic,
+    (s) => s.ownerId === defenderId,
   );
 }
 

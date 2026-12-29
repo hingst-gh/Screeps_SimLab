@@ -129,7 +129,14 @@ function writeJson(target: string, data: unknown): void {
   writeFileSync(target, JSON.stringify(data, null, 2), "utf8");
 }
 
+function posInSector(w: number): number {
+  // East/South (w >= 0): highways at 0, 10, 20... -> pos 0..9
+  // West/North (w < 0): W0/N0 is -1 (hwy), W10/N10 is -11 (hwy) -> pos = ((w + 1) % 10 + 10) % 10 in 0..9
+  return w >= 0 ? w % 10 : (((w + 1) % 10) + 10) % 10;
+}
+
 function computeNeutralShift(
+  center: { wx: number; wy: number },
   gridCoords: Array<{ wx: number; wy: number }>,
   realNames: Set<string>,
 ): { dx: number; dy: number } {
@@ -143,27 +150,19 @@ function computeNeutralShift(
     if (c.wy < minWy) minWy = c.wy;
     if (c.wy > maxWy) maxWy = c.wy;
   }
+  // Fixed neutral target sector: W15N15's sector (W20..W11 = -21..-12, N20..N11 = -21..-12).
+  // Kept >= 10 rooms away from the W0|E0 and N0|S0 double-highway meridians so even a 9x9 grid
+  // centered at pos=9 (W11 -> reaches W7) never crosses 0 and preserves every room's classifyRoomType.
+  const FIXED_SECTOR_BASE = -21;
+  const straddlesX = minWx < 0 && maxWx >= 0;
+  const straddlesY = minWy < 0 && maxWy >= 0;
 
-  const spanX = maxWx - minWx + 1;
-  const spanY = maxWy - minWy + 1;
-  const stepX = Math.max(20, Math.ceil((spanX + 10) / 10) * 10);
-  const stepY = Math.max(20, Math.ceil((spanY + 10) / 10) * 10);
+  let dx = straddlesX && !straddlesY ? 0 : (FIXED_SECTOR_BASE + posInSector(center.wx)) - center.wx;
+  let dy = straddlesY && !straddlesX ? 0 : (FIXED_SECTOR_BASE + posInSector(center.wy)) - center.wy;
 
-  let dx = 0;
-  if (maxWx < 0) dx = -stepX;
-  else if (minWx >= 0) dx = stepX;
-
-  let dy = 0;
-  if (maxWy < 0) dy = -stepY;
-  else if (minWy >= 0) dy = stepY;
-
-  if (dx === 0 && dy === 0) {
-    dx = stepX;
-    dy = stepY;
-  }
-
-  // Verify disjointness from all real rooms in the grid; bump shift by multiples of 10 if needed.
-  for (let attempt = 0; attempt < 10; attempt++) {
+  // If the real grid itself overlaps W15N15's sector, step target sector outward in multiples of 10
+  // (W25N25 = -31, W35N35 = -41, ...) until completely disjoint from realNames.
+  for (let attempt = 0; attempt < 20; attempt++) {
     let collides = false;
     for (const c of gridCoords) {
       if (realNames.has(formatRoomName(c.wx + dx, c.wy + dy))) {
@@ -172,8 +171,12 @@ function computeNeutralShift(
       }
     }
     if (!collides) break;
-    if (dx !== 0) dx += dx < 0 ? -10 : 10;
-    else dy += dy < 0 ? -10 : 10;
+    if (!straddlesX) dx -= 10;
+    if (!straddlesY) dy -= 10;
+    if (straddlesX && straddlesY) {
+      dx -= 10;
+      dy -= 10;
+    }
   }
   return { dx, dy };
 }
@@ -210,7 +213,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     }
   }
 
-  const shift = computeNeutralShift(grid, realNames);
+  const shift = computeNeutralShift(centerCoords, grid, realNames);
   const neutralCenter = formatRoomName(centerCoords.wx + shift.dx, centerCoords.wy + shift.dy);
   const neutralId = opts.neutralId?.trim() || `map-${neutralCenter}-${size}x${size}`;
   const outDir = resolve(opts.outDir ?? join(".sim-cache", "maps", neutralId));

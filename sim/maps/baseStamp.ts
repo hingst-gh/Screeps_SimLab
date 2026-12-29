@@ -3,7 +3,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
-import { getStructureMaxHits, getStructureStoreCapacity } from "../engine/worldState.ts";
+import { getStructureMaxHits, getStructureStoreCapacity, isIndestructibleStructure } from "../engine/worldState.ts";
 import type { BlueprintStructure, RoomBlueprint } from "./mapGenerator.ts";
 import { decodeTerrain } from "./mapGenerator.ts";
 import type { LoadedMapPool } from "./pool.ts";
@@ -318,8 +318,9 @@ export function applyBaseStampAndOverlays(
         `Base stamp '${base.room}': structure '${s.type}' count ${counts[s.type]} exceeds CONTROLLER_STRUCTURES[${s.type}][${base.rcl}] = ${limit}`,
       );
     }
-    const hitsMax = getStructureMaxHits(s.type, base.rcl);
-    const hits = s.hits !== undefined ? s.hits : hitsMax;
+    const indestr = isIndestructibleStructure({ structureType: s.type });
+    const hitsMax = indestr ? 0 : getStructureMaxHits(s.type, base.rcl);
+    const hits = indestr ? 0 : (s.hits !== undefined ? s.hits : hitsMax);
     const storeCap = getStructureStoreCapacity(s.type, base.rcl);
     let defaultStore: Record<string, number> | undefined;
     if (s.store) {
@@ -339,7 +340,7 @@ export function applyBaseStampAndOverlays(
       y: s.y,
       ownerId: s.type === "road" || s.type === "container" || s.type === "constructedWall" ? undefined : ownerId,
       hits,
-      hitsMax: Math.max(hitsMax, hits),
+      hitsMax: indestr ? 0 : Math.max(hitsMax, hits),
       store: defaultStore,
       isPublic: s.isPublic,
       name: s.type === "spawn" ? (s.name ?? `Spawn${spawnCounter++}`) : s.name,
