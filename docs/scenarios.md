@@ -648,3 +648,32 @@ Note: `siege-matrix` is a specialized preset on top of `ScenarioSpec` that adds 
 }
 ```
 
+## Foreign Room Takeover & `stripStructures`
+
+- **Taking over an imported foreign room (`--with-foreign`):** import a map with `npm run sim -- import-map <CENTER> --with-foreign`, then point any seat's `roomName` (or `rooms[].roomName`) at the neutral name of that foreign room. All structures and reservations belonging to that `foreign_*` owner are reassigned to the seat (and if only one seat claims a room of `foreign_*`, that seat takes ownership across all rooms of that owner). When a seat claims a `foreign_*` room and no seat claims `"self"`, `"self"` remains a passive owner instead of being reassigned to `defenderId`, and `self`'s `memory.json` is not auto-attached to the foreign seat.
+- **Starting from bare terrain (`stripStructures`):** set `stripStructures: true` on the scenario top level, on a seat (`seats[]`), on a seat room entry (`seats[].rooms[]`), or on `roomSpecs[]` (`boolean` for `import`/`blueprint`; `boolean | string[]` of room names for `map`). Non-natural structures (everything except `controller`, `keeperLair`, `portal`, and `invaderCore`) are removed while terrain, sources, minerals, and controllers stay intact. Controllers in stripped unstamped rooms reset to RCL 1 if owned by an active seat (or unowned otherwise), and explicit `seats[].rcl` / `seats[].rooms[].rcl` values (`0` unclaims, `1..8` sets level) apply afterward.
+
+## Imported Structure Stores
+
+Both `import-room` and `import-map` preserve resource stores across `lab` (plus `mineralType` derived on load), `terminal`, `storage`, `factory` (plus `level`), `nuker` (energy and `G`), `tower`, `spawn`, `extension`, `link`, `container`, and `powerSpawn`. Empty store-bearing structures (such as an empty tower, extension, spawn, or link) are preserved as `{ "energy": 0 }` instead of being refilled with base-stamp defaults.
+
+Not carried on import: transient room objects (`resource` drops, `tombstone`, `ruin`, `constructionSite`, in-flight `nuke`, `powerBank`, `deposit`, `powerCreep`), active `cooldown`s, `spawning` queues, `effects`, active `safeMode`/`safeModeCooldown`/`upgradeBlocked`/`ticksToDowngrade`, `controller.sign`, `controller.isPowerEnabled`, `ticksToDecay`, `portal.destination`, `keeperLair.nextSpawnTime`, partial `source.energy`, and foreign or spawning creeps.
+
+## Rules Matrix (`rules`)
+
+List every rule row from the 3.1–3.7 matrix with its current state (`done`, `excluded`, or `missing`):
+
+```bash
+npm run sim -- rules [--state done|excluded|missing] [--json]
+```
+
+`EXCLUDED_RULES` used by `sim:bench`, `sim:fuzz`, and `--shadow` is derived directly from `sim/referee/rulesCatalog.ts`.
+
+## Replay Viewer (`sim/ui/replay.html`)
+
+Open `sim/ui/replay.html` locally (zero network requests) and drop any `.jsonl` or `.jsonl.gz` recording:
+
+- **Multi-room switcher:** room tabs show live creep and death counts alongside a primary room `<select>` (and secondary room `<select>` in `2-Room View`) built from the union of all rooms seen in the header, frames, and deaths.
+- **Deaths panel & jump:** lists `end.deaths` (falling back to frame disappearances on older recordings) with owner/cause filters, Prev/Next buttons, and 3-tick combat breakdown for `killed` creeps. Clicking any death jumps straight to that tick, switches to that room, and marks the tile with a crosshair overlay.
+
+

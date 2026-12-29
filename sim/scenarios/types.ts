@@ -193,6 +193,7 @@ export type ScenarioRoomSpec =
       cacheDir?: string;
       ownerId?: string;
       autoNeighbors?: boolean;
+      stripStructures?: boolean;
     }
   | {
       kind: "map";
@@ -202,11 +203,13 @@ export type ScenarioRoomSpec =
       size?: number;
       rooms?: string[];
       includeForeignStructures?: boolean;
+      stripStructures?: boolean | string[];
     }
   | {
       kind: "blueprint";
       blueprint: RoomBlueprint;
       autoNeighbors?: boolean;
+      stripStructures?: boolean;
     };
 
 export interface ScenarioAttackPlanSpec {
@@ -253,6 +256,7 @@ export interface SeatRoomSetupSpec {
   supply?: DefenderSupplySpec;
   stock?: string | string[];
   safeModes?: number;
+  stripStructures?: boolean;
 }
 
 export interface ScenarioSampleTileSpec {
@@ -293,6 +297,7 @@ export interface FactionControllerSpec {
   gpl?: number | { level: number; progress?: number; progressTotal?: number };
   initialSegments?: Record<number | string, string>;
   safeModes?: number;
+  stripStructures?: boolean;
   recordMemoryPath?: string;
   isOpponent?: boolean;
 }
@@ -326,6 +331,7 @@ export interface ScenarioSpec {
   enableDecay?: boolean;
   rooms: RoomBlueprint[];
   roomSpecs?: ScenarioRoomSpec[];
+  stripStructures?: boolean;
   factions: FactionControllerSpec[];
   seats?: FactionControllerSpec[];
   creeps: CreepSpawnSpec[];

@@ -79,6 +79,7 @@ const SCENARIO_TOP_KEYS = new Set([
   "enableDecay",
   "rooms",
   "roomSpecs",
+  "stripStructures",
   "factions",
   "seats",
   "creeps",
@@ -153,6 +154,7 @@ const FACTION_KEYS = new Set([
   "gpl",
   "initialSegments",
   "safeModes",
+  "stripStructures",
   "recordMemoryPath",
   "isOpponent",
 ]);
@@ -165,6 +167,7 @@ const FACTION_ROOM_KEYS = new Set([
   "supply",
   "stock",
   "safeModes",
+  "stripStructures",
 ]);
 
 const SAMPLE_KEYS = new Set(["every", "tiles", "rooms"]);
@@ -201,9 +204,9 @@ const ROOM_SPEC_KEYS: Record<string, ReadonlySet<string>> = {
   generated: new Set(["kind", "roomName", "seed", "ownerId", "rcl", "tags", "autoNeighbors"]),
   "terrain-file": new Set(["kind", "roomName", "terrainFile", "seed", "sources", "controller", "autoNeighbors"]),
   pool: new Set(["kind", "mapId", "roomName", "mapPoolPath", "terrainDir", "autoNeighbors"]),
-  import: new Set(["kind", "roomName", "targetRoomName", "shard", "serverUrl", "cacheDir", "ownerId", "autoNeighbors"]),
-  map: new Set(["kind", "mapId", "mapsDir", "center", "size", "rooms", "includeForeignStructures"]),
-  blueprint: new Set(["kind", "blueprint", "autoNeighbors"]),
+  import: new Set(["kind", "roomName", "targetRoomName", "shard", "serverUrl", "cacheDir", "ownerId", "autoNeighbors", "stripStructures"]),
+  map: new Set(["kind", "mapId", "mapsDir", "center", "size", "rooms", "includeForeignStructures", "stripStructures"]),
+  blueprint: new Set(["kind", "blueprint", "autoNeighbors", "stripStructures"]),
 };
 const TERRAIN_FILE_CONTROLLER_KEYS = new Set(["x", "y", "ownerId", "level"]);
 const POS_XY_KEYS = new Set(["x", "y"]);
@@ -466,6 +469,10 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
   assertKnownKeys(raw, SCENARIO_TOP_KEYS, rootPath === "scenario" ? "" : rootPath);
   const p = (sub: string) => (rootPath === "scenario" ? sub : `${rootPath}.${sub}`);
 
+  if (raw.stripStructures !== undefined && typeof raw.stripStructures !== "boolean") {
+    throw new Error(`Invalid '${p("stripStructures")}': expected boolean`);
+  }
+
   for (const listKey of ["factions", "seats"] as const) {
     const list = raw[listKey];
     if (list === undefined) continue;
@@ -476,6 +483,9 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
       if (!isPlainObject(f)) throw new Error(`Expected object at '${fp}'`);
       assertKnownKeys(f, FACTION_KEYS, fp);
       if (f.supply !== undefined) validateSupply(f.supply, `${fp}.supply`);
+      if (f.stripStructures !== undefined && typeof f.stripStructures !== "boolean") {
+        throw new Error(`Invalid '${fp}.stripStructures': expected boolean`);
+      }
       if (f.rooms !== undefined) {
         if (!Array.isArray(f.rooms)) throw new Error(`Expected array at '${fp}.rooms'`);
         for (let j = 0; j < f.rooms.length; j++) {
@@ -487,6 +497,9 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
             throw new Error(`Invalid '${rp}.roomName': expected non-empty room name string`);
           }
           if (rm.supply !== undefined) validateSupply(rm.supply, `${rp}.supply`);
+          if (rm.stripStructures !== undefined && typeof rm.stripStructures !== "boolean") {
+            throw new Error(`Invalid '${rp}.stripStructures': expected boolean`);
+          }
         }
       }
       if (f.initialMemoryFile !== undefined && (typeof f.initialMemoryFile !== "string" || !f.initialMemoryFile.trim())) {
@@ -523,6 +536,19 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
         );
       }
       assertKnownKeys(rs, ROOM_SPEC_KEYS[kind], rp);
+      if (rs.stripStructures !== undefined) {
+        if (kind === "map") {
+          const ok =
+            typeof rs.stripStructures === "boolean" ||
+            (Array.isArray(rs.stripStructures) &&
+              rs.stripStructures.every((r: any) => typeof r === "string" && r.trim().length > 0));
+          if (!ok) {
+            throw new Error(`Invalid '${rp}.stripStructures': expected boolean or array of non-empty room name strings`);
+          }
+        } else if (typeof rs.stripStructures !== "boolean") {
+          throw new Error(`Invalid '${rp}.stripStructures': expected boolean`);
+        }
+      }
       if (kind === "terrain-file") {
         validatePosArray(rs.sources, `${rp}.sources`);
         if (rs.controller !== undefined) {

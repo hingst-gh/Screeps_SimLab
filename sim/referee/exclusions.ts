@@ -1,6 +1,8 @@
 // sim/referee/exclusions.ts — Single canonical list of Phase 2 (Should/Later)
 // rules excluded from Phase 1 `sim:fuzz` and `--shadow` comparisons.
-// Never hide a difference: every excluded rule is listed explicitly here and counted.
+// Derived directly from `RULES_CATALOG` so `rules`, `sim:bench`, `sim:fuzz`, and `--shadow` never drift.
+
+import { RULES_CATALOG } from "./rulesCatalog.ts";
 
 export interface ExcludedRule {
   id: string;
@@ -8,15 +10,17 @@ export interface ExcludedRule {
   reason: string;
 }
 
-export const EXCLUDED_RULES: readonly ExcludedRule[] = [
-  { id: "S6", phase: "Should", reason: "source/mineral regen edge cases deferred to Phase 2" },
-  { id: "S8", phase: "Later", reason: "market, factory, observer, power spawn full parity deferred" },
-  { id: "L1", phase: "Should", reason: "spawn energyStructures ordering & renew/recycle boost removal deferred" },
-  { id: "L2", phase: "Should", reason: "claimer 600t TTL & non-renewable check deferred to Phase 2" },
-  { id: "N5", phase: "Later", reason: "Strongholds levels 1-5 deferred to Phase 2+" },
-  { id: "N6", phase: "Later", reason: "Power banks, deposits, portals fine audit deferred to Phase 2+" },
-];
+export const EXCLUDED_RULES: readonly ExcludedRule[] = RULES_CATALOG
+  .filter((r) => r.state === "excluded")
+  .map((r) => ({
+    id: r.id,
+    phase: r.phase ?? "Later",
+    reason: r.summary,
+  }));
 
 export function formatExclusionsNotice(): string {
+  if (EXCLUDED_RULES.length === 0) {
+    return "Excluded 0 Phase 2/Later rules (none)";
+  }
   return `Excluded ${EXCLUDED_RULES.length} Phase 2/Later rules (${EXCLUDED_RULES.map((r) => r.id).join(", ")})`;
 }

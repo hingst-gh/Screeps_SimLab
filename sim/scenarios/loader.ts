@@ -87,11 +87,21 @@ function mergeUniqueRooms(existing: RoomBlueprint[], incoming: RoomBlueprint[]):
   return Array.from(map.values());
 }
 
+const KEEP_WHEN_STRIPPED = new Set(["controller", "keeperLair", "portal", "invaderCore"]);
+
 async function materializeRoomSpec(
   rs: ScenarioRoomSpec,
   defaultSeed: number,
   opts: ResolveScenarioOptions,
-): Promise<{ rooms: RoomBlueprint[]; centerRoom: string; mapIdLabel?: string; shapeTags?: string[]; memoryPath?: string }> {
+): Promise<{
+  rooms: RoomBlueprint[];
+  centerRoom: string;
+  mapIdLabel?: string;
+  shapeTags?: string[];
+  memoryPath?: string;
+  selfRooms?: string[];
+  strippedRoomNames?: string[];
+}> {
   if (rs.kind === "generated") {
     const seed = rs.seed ?? defaultSeed;
     const center =
@@ -150,13 +160,20 @@ async function materializeRoomSpec(
     const bp: RoomBlueprint = {
       ...imported.blueprint,
       roomName: rs.targetRoomName ?? imported.blueprint.roomName,
-      structures: imported.blueprint.structures.map((s) => ({
-        ...s,
-        ...(rs.ownerId && s.ownerId ? { ownerId: rs.ownerId } : {}),
-      })),
+      structures: imported.blueprint.structures
+        .filter((s) => !rs.stripStructures || KEEP_WHEN_STRIPPED.has(s.structureType))
+        .map((s) => ({
+          ...s,
+          ...(rs.ownerId && s.ownerId ? { ownerId: rs.ownerId } : {}),
+        })),
     };
     const rooms = rs.autoNeighbors ? generate3x3FromCenterBlueprint(bp, defaultSeed) : [bp];
-    return { rooms, centerRoom: bp.roomName, mapIdLabel: rs.roomName };
+    return {
+      rooms,
+      centerRoom: bp.roomName,
+      mapIdLabel: rs.roomName,
+      ...(rs.stripStructures ? { strippedRoomNames: [bp.roomName] } : {}),
+    };
   }
   if (rs.kind === "map") {
     const loaded = loadImportedMap(rs.mapId, {
@@ -165,17 +182,36 @@ async function materializeRoomSpec(
       size: rs.size,
       rooms: rs.rooms,
       includeForeignStructures: rs.includeForeignStructures,
+      stripStructures: rs.stripStructures,
     });
+    const strippedRoomNames =
+      rs.stripStructures === true
+        ? loaded.selectedRooms.slice()
+        : Array.isArray(rs.stripStructures)
+          ? loaded.selectedRooms.filter((rn) => (rs.stripStructures as string[]).includes(rn))
+          : [];
     return {
       rooms: loaded.blueprints,
       centerRoom: loaded.centerRoom,
       mapIdLabel: loaded.manifest.mapId,
+      selfRooms: loaded.manifest.selfRooms.slice(),
+      ...(strippedRoomNames.length > 0 ? { strippedRoomNames } : {}),
       ...(loaded.memoryPath ? { memoryPath: loaded.memoryPath } : {}),
     };
   }
-  const bp = rs.blueprint;
+  const rawBp = rs.blueprint;
+  const bp: RoomBlueprint = rs.stripStructures
+    ? {
+        ...rawBp,
+        structures: rawBp.structures.filter((s) => KEEP_WHEN_STRIPPED.has(s.structureType)),
+      }
+    : rawBp;
   const rooms = rs.autoNeighbors ? generate3x3FromCenterBlueprint(bp, defaultSeed) : [bp];
-  return { rooms, centerRoom: bp.roomName };
+  return {
+    rooms,
+    centerRoom: bp.roomName,
+    ...(rs.stripStructures ? { strippedRoomNames: [bp.roomName] } : {}),
+  };
 }
 
 export async function resolveScenarioSpec(
@@ -274,6 +310,8 @@ export async function resolveScenarioSpec(
   let mapIdLabel = raw.mapIdLabel;
   let shapeTags = raw.shapeTags ? [...raw.shapeTags] : undefined;
   let importedMapMemoryPath: string | undefined;
+  let importedSelfRooms: Set<string> | undefined;
+  const strippedRoomNames = new Set<string>();
 
   if (raw.roomSpecs && raw.roomSpecs.length > 0) {
     for (let i = 0; i < raw.roomSpecs.length; i++) {
@@ -283,11 +321,21 @@ export async function resolveScenarioSpec(
       if (i === 0 && !mapIdLabel && mat.mapIdLabel) mapIdLabel = mat.mapIdLabel;
       if (i === 0 && !shapeTags && mat.shapeTags) shapeTags = mat.shapeTags;
       if (!importedMapMemoryPath && mat.memoryPath) importedMapMemoryPath = mat.memoryPath;
+      if (mat.selfRooms) {
+        if (!importedSelfRooms) importedSelfRooms = new Set<string>();
+        for (const sr of mat.selfRooms) importedSelfRooms.add(sr);
+      }
+      if (mat.strippedRoomNames) {
+        for (const sr of mat.strippedRoomNames) strippedRoomNames.add(sr);
+      }
     }
   }
   if (importedMapMemoryPath && existsSync(importedMapMemoryPath)) {
     const targetSeat = factions.find((f) => f.id === "self") ?? factions.find((f) => f.id === "blue") ?? factions[0];
-    if (targetSeat && !targetSeat.initialMemoryFile && !targetSeat.initialMemory) {
+    const seatRoom = targetSeat?.roomName;
+    const isNonSelfRoom = Boolean(seatRoom && importedSelfRooms && importedSelfRooms.size > 0 && !importedSelfRooms.has(seatRoom));
+    const isStripped = Boolean(raw.stripStructures) || Boolean(seatRoom && strippedRoomNames.has(seatRoom)) || Boolean(targetSeat?.stripStructures);
+    if (targetSeat && !isNonSelfRoom && !isStripped && !targetSeat.initialMemoryFile && !targetSeat.initialMemory) {
       const parsedMem = JSON.parse(readFileSync(importedMapMemoryPath, "utf8"));
       if (parsedMem && typeof parsedMem === "object" && !Array.isArray(parsedMem)) {
         targetSeat.initialMemory = parsedMem;

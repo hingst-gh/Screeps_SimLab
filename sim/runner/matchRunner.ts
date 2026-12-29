@@ -516,6 +516,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
 
   const pinnedRooms = new Set<string>();
   const stampedRooms = new Set<string>();
+  const strippedRooms = new Set<string>();
   const neighborSeeds = new Map<string, number>();
   const stampedCreeps: Array<{ ownerId: string; roomName: string; creep: BaseStampCreepInput }> = [];
   const record3x3Neighbors = (centerRoom: string, baseSeed: number) => {
@@ -558,6 +559,44 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     for (const bp of spec.rooms) {
       loadRoomBlueprint(world, bp, { clearExisting: true });
       pinnedRooms.add(bp.roomName);
+    }
+    const KEEP_WHEN_STRIPPED = new Set(["controller", "keeperLair", "portal", "invaderCore"]);
+    if (spec.stripStructures === true) {
+      for (const rn of Object.keys(world.rooms)) strippedRooms.add(rn);
+    }
+    for (const rs of spec.roomSpecs ?? []) {
+      if ("stripStructures" in rs && rs.stripStructures === true) {
+        if ("roomName" in rs && typeof rs.roomName === "string") strippedRooms.add(rs.roomName);
+        if ("targetRoomName" in rs && typeof rs.targetRoomName === "string") strippedRooms.add(rs.targetRoomName);
+        if (rs.kind === "map" && rs.rooms) {
+          for (const rn of rs.rooms) strippedRooms.add(rn);
+        } else if (rs.kind === "map") {
+          for (const rn of Object.keys(world.rooms)) strippedRooms.add(rn);
+        } else if (rs.kind === "blueprint") {
+          strippedRooms.add(rs.blueprint.roomName);
+        }
+      } else if (rs.kind === "map" && Array.isArray(rs.stripStructures)) {
+        for (const rn of rs.stripStructures) strippedRooms.add(rn);
+      }
+    }
+    for (const f of spec.factions) {
+      if (f.stripStructures === true) {
+        if (f.roomName) strippedRooms.add(f.roomName);
+        for (const rm of f.rooms ?? []) {
+          if (rm.roomName) strippedRooms.add(rm.roomName);
+        }
+      }
+      for (const rm of f.rooms ?? []) {
+        if (rm.stripStructures === true && rm.roomName) strippedRooms.add(rm.roomName);
+      }
+    }
+    if (strippedRooms.size > 0) {
+      for (const id of Object.keys(world.structures)) {
+        const s = world.structures[id];
+        if (strippedRooms.has(s.pos.roomName) && !KEEP_WHEN_STRIPPED.has(s.structureType)) {
+          delete world.structures[id];
+        }
+      }
     }
     if (spec.base) {
       const baseStamp = loadBaseStamp(spec.base);
@@ -701,23 +740,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         if (rm.basePath) {
           stampFactionRoom(f.id, rm.roomName, rm.basePath, rm.rampartsPath, `${f.id}:${rm.roomName}`, ri === 0);
         }
-        if (rm.rcl !== undefined) {
-          for (const s of Object.values(world.structures)) {
-            if (s.structureType === "controller" && s.pos.roomName === rm.roomName) {
-              s.ownerId = f.id;
-              s.level = rm.rcl;
-              s.progress = 0;
-              s.progressTotal = C.CONTROLLER_LEVELS[rm.rcl] ?? 0;
-              s.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[rm.rcl] ?? 20000;
-            }
-          }
-        }
       }
     }
   }
 
-  // Remap imported-map "self" ownership to the seat assigned to that room (or defenderId) when no seat is named "self".
-  if (!loadedSnap && !spec.factions.some((f) => f.id === "self")) {
+  // Remap imported-map "self" and "foreign_*" ownership to seats claiming those rooms.
+  if (!loadedSnap) {
+    const explicitSeatIds = new Set(spec.factions.map((f) => f.id));
     const roomToSeat = new Map<string, string>();
     for (const f of spec.factions) {
       if (f.roomName && !roomToSeat.has(f.roomName)) roomToSeat.set(f.roomName, f.id);
@@ -725,25 +754,97 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         if (rm.roomName && !roomToSeat.has(rm.roomName)) roomToSeat.set(rm.roomName, f.id);
       }
     }
-    let fallbackSelfSeat: string | undefined;
+    const isImportedOwner = (oid?: string): boolean =>
+      Boolean(oid && (oid === "self" || oid.startsWith("foreign_")) && !explicitSeatIds.has(oid));
+
+    const claimedByOwner = new Map<string, Set<string>>();
     for (const s of Object.values(world.structures)) {
-      if (s.ownerId === "self" && roomToSeat.has(s.pos.roomName)) {
-        fallbackSelfSeat = roomToSeat.get(s.pos.roomName);
-        break;
+      if (!isImportedOwner(s.ownerId)) continue;
+      const claimingSeat = roomToSeat.get(s.pos.roomName);
+      if (!claimingSeat) continue;
+      let set = claimedByOwner.get(s.ownerId!);
+      if (!set) {
+        set = new Set<string>();
+        claimedByOwner.set(s.ownerId!, set);
+      }
+      set.add(claimingSeat);
+    }
+    const ownerToSeat = new Map<string, string>();
+    for (const [origId, seatSet] of claimedByOwner.entries()) {
+      if (seatSet.size === 1) {
+        ownerToSeat.set(origId, Array.from(seatSet)[0]);
       }
     }
-    const targetFallback = fallbackSelfSeat ?? defenderId;
+    const anyForeignClaimed = Array.from(claimedByOwner.keys()).some((k) => k.startsWith("foreign_"));
+    if (!claimedByOwner.has("self") && !anyForeignClaimed && !explicitSeatIds.has("self")) {
+      ownerToSeat.set("self", defenderId);
+    }
     for (const s of Object.values(world.structures)) {
-      if (s.ownerId === "self") {
-        s.ownerId = roomToSeat.get(s.pos.roomName) ?? targetFallback;
+      if (isImportedOwner(s.ownerId)) {
+        const target = roomToSeat.get(s.pos.roomName) ?? ownerToSeat.get(s.ownerId!);
+        if (target) s.ownerId = target;
       }
-      if (s.reservation?.ownerId === "self") {
-        const mapped = roomToSeat.get(s.pos.roomName) ?? targetFallback;
-        s.reservation = {
-          ownerId: mapped,
-          username: world.factions[mapped]?.username ?? mapped,
-          ticksToEnd: s.reservation.ticksToEnd,
-        };
+      if (isImportedOwner(s.reservation?.ownerId)) {
+        const mapped = roomToSeat.get(s.pos.roomName) ?? ownerToSeat.get(s.reservation!.ownerId);
+        if (mapped) {
+          s.reservation = {
+            ownerId: mapped,
+            username: world.factions[mapped]?.username ?? mapped,
+            ticksToEnd: s.reservation!.ticksToEnd,
+          };
+        }
+      }
+    }
+
+    // Reset controllers in stripped, unstamped rooms to RCL 1 (if owned by an active seat) or unowned.
+    for (const rn of strippedRooms) {
+      if (stampedRooms.has(rn)) continue;
+      for (const s of Object.values(world.structures)) {
+        if (s.structureType !== "controller" || s.pos.roomName !== rn) continue;
+        s.reservation = undefined;
+        if (s.ownerId && explicitSeatIds.has(s.ownerId)) {
+          s.level = 1;
+          s.progress = 0;
+          s.progressTotal = C.CONTROLLER_LEVELS[1] ?? 200;
+          s.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[1] ?? 20000;
+        } else {
+          s.ownerId = undefined;
+          s.level = 0;
+          s.progress = 0;
+          s.progressTotal = 0;
+          s.ticksToDowngrade = undefined;
+          s.safeModeAvailable = 0;
+        }
+      }
+    }
+
+    // Apply explicit seat.rcl / seat.rooms[].rcl overrides (0 unclaims the controller; 1..8 assigns & sets RCL).
+    const applyCtrlRcl = (roomName: string, ownerId: string, rclVal: number) => {
+      for (const s of Object.values(world.structures)) {
+        if (s.structureType !== "controller" || s.pos.roomName !== roomName) continue;
+        if (rclVal === 0) {
+          s.ownerId = undefined;
+          s.level = 0;
+          s.progress = 0;
+          s.progressTotal = 0;
+          s.ticksToDowngrade = undefined;
+        } else {
+          s.ownerId = ownerId;
+          s.level = rclVal;
+          s.progress = 0;
+          s.progressTotal = C.CONTROLLER_LEVELS[rclVal] ?? 0;
+          s.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[rclVal] ?? 20000;
+        }
+      }
+    };
+    for (const f of spec.factions) {
+      if (f.rcl !== undefined && f.roomName) {
+        applyCtrlRcl(f.roomName, f.id, f.rcl);
+      }
+      for (const rm of f.rooms ?? []) {
+        if (rm.rcl !== undefined) {
+          applyCtrlRcl(rm.roomName, f.id, rm.rcl);
+        }
       }
     }
   }
@@ -771,7 +872,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const spawnsByOwner = new Map<string, Map<string, number>>();
   const spawnNamesUsed = new Map<string, Set<string>>();
   for (const s of Object.values(world.structures)) {
-    if (s.structureType !== "spawn" || !s.ownerId || !s.name) continue;
+    if (s.structureType !== "spawn" || !s.ownerId) continue;
+    if (!s.name) s.name = "Spawn1";
     let used = spawnNamesUsed.get(s.ownerId);
     if (!used) {
       used = new Set<string>();
@@ -799,11 +901,11 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   // Phase D: Verify no duplicate controllers and every exit tile faces a walkable tile.
   validateWorldIntegrity(world);
 
-  // Register passive faction entries for any foreign_* owners loaded from imported maps.
+  // Register passive faction entries for any remaining unmapped self or foreign_* owners loaded from imported maps.
   for (const s of Object.values(world.structures)) {
     const owners = [s.ownerId, s.reservation?.ownerId];
     for (const oid of owners) {
-      if (oid && oid.startsWith("foreign_") && !world.factions[oid]) {
+      if (oid && (oid === "self" || oid.startsWith("foreign_")) && !world.factions[oid]) {
         world.factions[oid] = createFactionState(oid, oid, { isNpc: false });
       }
     }

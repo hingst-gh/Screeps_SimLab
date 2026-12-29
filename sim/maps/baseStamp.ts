@@ -16,6 +16,7 @@ export interface BaseStampStructureInput {
   y: number;
   hits?: number;
   store?: Record<string, number>;
+  level?: number;
   isPublic?: boolean;
   name?: string;
   safeModeAvailable?: number;
@@ -114,6 +115,7 @@ export function parseBaseStamp(raw: any, sourceLabel = "base"): BaseStampFile {
       y: s.y,
       hits: typeof s.hits === "number" ? s.hits : undefined,
       store: s.store && typeof s.store === "object" ? { ...s.store } : undefined,
+      ...(typeof s.level === "number" && Number.isInteger(s.level) ? { level: s.level } : {}),
       isPublic: typeof s.isPublic === "boolean" ? s.isPublic : undefined,
       name: typeof s.name === "string" ? s.name : undefined,
       ...(safeModeAvailable !== undefined ? { safeModeAvailable } : {}),
@@ -342,6 +344,7 @@ export function applyBaseStampAndOverlays(
       hits,
       hitsMax: indestr ? 0 : Math.max(hitsMax, hits),
       store: defaultStore,
+      ...(s.level !== undefined ? { level: s.level } : {}),
       isPublic: s.isPublic,
       name: s.type === "spawn" ? (s.name ?? `Spawn${spawnCounter++}`) : s.name,
     });

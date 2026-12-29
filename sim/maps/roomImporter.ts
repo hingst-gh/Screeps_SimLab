@@ -102,7 +102,24 @@ interface RawCachedRoom {
   objects: any[];
 }
 
-export function normalizeStore(o: any): Record<string, number> | undefined {
+export const STORE_BEARING_STRUCTURES = new Set([
+  "spawn",
+  "extension",
+  "tower",
+  "storage",
+  "terminal",
+  "lab",
+  "link",
+  "container",
+  "factory",
+  "nuker",
+  "powerSpawn",
+]);
+
+export function normalizeStore(
+  o: any,
+  opts?: { preserveEmpty?: boolean },
+): Record<string, number> | undefined {
   const store: Record<string, number> = {};
   if (o.store && typeof o.store === "object") {
     for (const [k, v] of Object.entries(o.store)) {
@@ -130,7 +147,14 @@ export function normalizeStore(o: any): Record<string, number> | undefined {
   if (typeof o.power === "number" && Number.isFinite(o.power) && o.power > 0 && store.power === undefined) {
     store.power = Math.floor(o.power);
   }
-  return Object.keys(store).length > 0 ? store : undefined;
+  if (Object.keys(store).length > 0) return store;
+  if (
+    opts?.preserveEmpty &&
+    ((o.store && typeof o.store === "object") || typeof o.energy === "number")
+  ) {
+    return { energy: 0 };
+  }
+  return undefined;
 }
 
 function sanitizeCreepNameForNeutralMap(rawName: string, roomNameMap?: Map<string, string>): string {
@@ -272,7 +296,7 @@ function buildOutputs(
       continue;
     }
     if (!IMPORTABLE_STRUCTURES.has(o.type)) continue;
-    const store = normalizeStore(o);
+    const store = normalizeStore(o, { preserveEmpty: STORE_BEARING_STRUCTURES.has(o.type) });
     const isBarrier = o.type === "rampart" || o.type === "constructedWall";
     const safeModeAvail =
       o.type === "controller" && typeof o.safeModeAvailable === "number" && Number.isFinite(o.safeModeAvailable)
@@ -339,6 +363,7 @@ function buildOutputs(
         y: o.y,
         ...(typeof o.hits === "number" ? { hits: o.hits } : {}),
         ...(store ? { store } : {}),
+        ...(o.type === "factory" && typeof o.level === "number" && Number.isInteger(o.level) ? { level: o.level } : {}),
         ...(typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
         ...(typeof o.name === "string" ? { name: o.name } : {}),
         ...(safeModeAvail !== undefined ? { safeModeAvailable: safeModeAvail } : {}),

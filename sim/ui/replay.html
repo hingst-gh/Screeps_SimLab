@@ -254,6 +254,17 @@
   .empty-state h2 { margin: 0; color: var(--text); font-size: 16px; }
   .muted { color: var(--muted); }
   .badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: var(--muted); }
+  .death-controls { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+  .death-controls select, .death-controls button { font-size: 11px; padding: 3px 6px; }
+  .deaths-list { max-height: 220px; overflow-y: auto; }
+  .death-item { padding: 5px 6px; border-radius: 5px; border: 1px solid transparent; cursor: pointer; margin-bottom: 3px; background: rgba(255,255,255,0.02); font-family: ui-monospace, monospace; font-size: 11px; }
+  .death-item:hover { background: rgba(255,255,255,0.06); }
+  .death-item.selected { border-color: var(--red); background: rgba(239,68,68,0.12); }
+  .death-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .death-sub { font-size: 10px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+  .cause-badge { font-size: 9px; padding: 1px 4px; border-radius: 3px; font-weight: 700; text-transform: uppercase; color: #0b0f14; }
+  .room-select-wrap { display: flex; align-items: center; gap: 5px; margin-right: 4px; }
+  .room-select-wrap select { font-size: 11px; padding: 4px 6px; }
 </style>
 </head>
 <body>
@@ -271,7 +282,13 @@
 </header>
 <div class="main">
   <div class="viewport">
-    <div class="room-tabs" id="roomTabs"></div>
+    <div class="room-tabs" id="roomTabsBar">
+      <div class="room-select-wrap">
+        <select id="roomSelect" title="Select room" disabled></select>
+        <select id="secondRoomSelect" title="Select second room" style="display:none;" disabled></select>
+      </div>
+      <div class="room-tabs" id="roomTabs"></div>
+    </div>
     <div class="canvas-area" id="canvasArea">
       <div class="empty-state" id="emptyState">
         <h2>Drop a replay file here</h2>
@@ -303,6 +320,25 @@
       <h2>Controllers</h2>
       <div id="controllersBox" class="muted mono">-</div>
     </div>
+    <div class="card" id="deathsCard">
+      <h2>Deaths <span class="badge" id="deathCountBadge">0</span></h2>
+      <div class="death-controls">
+        <button id="prevDeathBtn" title="Previous death" disabled>Prev</button>
+        <button id="nextDeathBtn" title="Next death" disabled>Next</button>
+        <select id="deathOwnerFilter" title="Filter deaths by owner">
+          <option value="all">All owners</option>
+        </select>
+        <select id="deathCauseFilter" title="Filter deaths by cause">
+          <option value="all">All causes</option>
+          <option value="killed">killed</option>
+          <option value="expired">expired</option>
+          <option value="recycled">recycled</option>
+          <option value="suicide">suicide</option>
+          <option value="nuke">nuke</option>
+        </select>
+      </div>
+      <div id="deathsBox" class="deaths-list muted mono">No deaths recorded.</div>
+    </div>
     <div class="card">
       <h2>Hover Inspector <span class="badge" id="hoverCoord">-</span></h2>
       <div class="hover-details" id="hoverBox">Move cursor over a room tile.</div>
@@ -332,6 +368,12 @@ const state = {
   header: null,
   frames: [],
   end: null,
+  allRooms: [],
+  deaths: [],
+  deathsByRoom: new Map(),
+  selectedDeath: null,
+  deathOwnerFilter: "all",
+  deathCauseFilter: "all",
   keyframes: [],
   frameIndex: 0,
   playing: false,
@@ -546,15 +588,221 @@ function getStructuresAtFrame(fi) {
   return map;
 }
 
+function causeColor(cause) {
+  if (cause === "killed") return "#ef4444";
+  if (cause === "nuke") return "#f97316";
+  if (cause === "expired") return "#94a3b8";
+  if (cause === "recycled") return "#38bdf8";
+  if (cause === "suicide") return "#a855f7";
+  return "#f59e0b";
+}
+
+function computeAllRooms(header, frames, deaths) {
+  const set = new Set();
+  if (header && header.defaultRoom) set.add(header.defaultRoom);
+  if (header && Array.isArray(header.rooms)) {
+    for (let i = 0; i < header.rooms.length; i++) if (header.rooms[i]) set.add(header.rooms[i]);
+  }
+  for (let fi = 0; fi < frames.length; fi++) {
+    const f = frames[fi];
+    if (Array.isArray(f.rooms)) {
+      for (let i = 0; i < f.rooms.length; i++) if (f.rooms[i]) set.add(f.rooms[i]);
+    }
+    if (Array.isArray(f.creeps)) {
+      for (let i = 0; i < f.creeps.length; i++) if (f.creeps[i].room) set.add(f.creeps[i].room);
+    }
+    if (Array.isArray(f.structures)) {
+      for (let i = 0; i < f.structures.length; i++) if (f.structures[i].room) set.add(f.structures[i].room);
+    }
+  }
+  for (let i = 0; i < deaths.length; i++) {
+    if (deaths[i].room) set.add(deaths[i].room);
+  }
+  return Array.from(set).sort();
+}
+
+function computeDeaths(end, frames) {
+  if (end && Array.isArray(end.deaths)) {
+    return end.deaths.slice().sort((a, b) => (a.tick - b.tick) || String(a.name || "").localeCompare(String(b.name || "")));
+  }
+  const out = [];
+  let prev = new Map();
+  for (let fi = 0; fi < frames.length; fi++) {
+    const f = frames[fi];
+    const now = new Map();
+    for (let i = 0; i < f.creeps.length; i++) now.set(f.creeps[i].id, f.creeps[i]);
+    if (fi > 0) {
+      prev.forEach((c, id) => {
+        if (!now.has(id)) {
+          out.push({ tick: f.tick, id: c.id, name: c.name, owner: c.owner, room: c.room, x: c.x, y: c.y, cause: "killed" });
+        }
+      });
+    }
+    prev = now;
+  }
+  return out;
+}
+
+function findFrameIndexForTick(tick) {
+  if (state.frames.length === 0) return 0;
+  let best = 0;
+  for (let i = 0; i < state.frames.length; i++) {
+    const t = state.frames[i].tick;
+    if (t === tick) return i;
+    if (t < tick) best = i;
+    else break;
+  }
+  return best;
+}
+
+function getFilteredDeaths() {
+  return state.deaths.filter((d) => {
+    if (state.deathOwnerFilter !== "all" && d.owner !== state.deathOwnerFilter) return false;
+    if (state.deathCauseFilter !== "all" && d.cause !== state.deathCauseFilter) return false;
+    return true;
+  });
+}
+
+function syncRoomSelects() {
+  const rooms = state.allRooms;
+  const rSel = el("roomSelect");
+  const r2Sel = el("secondRoomSelect");
+  rSel.innerHTML = "";
+  r2Sel.innerHTML = "";
+  for (let i = 0; i < rooms.length; i++) {
+    const rn = rooms[i];
+    const dc = state.deathsByRoom.get(rn) || 0;
+    const label = rn + (dc > 0 ? " [" + dc + "d]" : "");
+    const o1 = document.createElement("option");
+    o1.value = rn;
+    o1.textContent = label;
+    rSel.appendChild(o1);
+    const o2 = document.createElement("option");
+    o2.value = rn;
+    o2.textContent = label;
+    r2Sel.appendChild(o2);
+  }
+  rSel.disabled = rooms.length === 0;
+  if (state.selectedRoom && rooms.includes(state.selectedRoom)) rSel.value = state.selectedRoom;
+  if (rooms.length >= 2) {
+    if (!state.secondRoom || state.secondRoom === state.selectedRoom || !rooms.includes(state.secondRoom)) {
+      state.secondRoom = rooms.find((r) => r !== state.selectedRoom) || null;
+    }
+    r2Sel.disabled = false;
+    r2Sel.value = state.secondRoom || "";
+  } else {
+    state.secondRoom = null;
+    r2Sel.disabled = true;
+  }
+  r2Sel.style.display = state.sideBySide && rooms.length >= 2 ? "" : "none";
+}
+
+function fmtDeathBreakdown(d) {
+  if (d.cause !== "killed" || !d.damageBySource) return "";
+  const sumOwner = (rec) => {
+    let total = 0;
+    if (!rec) return 0;
+    const vals = Object.values(rec);
+    for (let i = 0; i < vals.length; i++) total += Number(vals[i]) || 0;
+    return total;
+  };
+  const tw = sumOwner(d.damageBySource.tower);
+  const mel = sumOwner(d.damageBySource.melee);
+  const rng = sumOwner(d.damageBySource.ranged);
+  const heal = Number(d.healingReceived) || 0;
+  return "dmg: tw=" + tw + " mel=" + mel + " rng=" + rng + " heal=" + heal;
+}
+
+function renderDeaths() {
+  const list = getFilteredDeaths();
+  el("deathCountBadge").textContent = String(list.length);
+  const prevBtn = el("prevDeathBtn");
+  const nextBtn = el("nextDeathBtn");
+  prevBtn.disabled = list.length === 0;
+  nextBtn.disabled = list.length === 0;
+  const box = el("deathsBox");
+  box.innerHTML = "";
+  if (list.length === 0) {
+    box.textContent = state.deaths.length === 0 ? "No deaths recorded." : "No deaths match current filters.";
+    return;
+  }
+  for (let i = 0; i < list.length; i++) {
+    const d = list[i];
+    const isSel = state.selectedDeath && state.selectedDeath.id === d.id && state.selectedDeath.tick === d.tick;
+    const item = document.createElement("div");
+    item.className = "death-item" + (isSel ? " selected" : "");
+    const brk = fmtDeathBreakdown(d);
+    item.innerHTML =
+      '<div class="death-top"><span>t=' + d.tick + ' ' + esc(d.name || d.id) +
+      ' <span style="color:' + ownerColor(d.owner) + '">[' + esc(d.owner || "?") + ']</span></span>' +
+      '<span class="cause-badge" style="background:' + causeColor(d.cause) + '">' + esc(d.cause || "?") + '</span></div>' +
+      '<div class="death-sub">' + esc(d.room || "?") + ' (' + d.x + ',' + d.y + ')' + (brk ? ' | ' + esc(brk) : '') + '</div>';
+    item.onclick = () => jumpToDeath(d);
+    box.appendChild(item);
+  }
+}
+
+function jumpToDeath(death) {
+  if (!death) return;
+  stopPlayback();
+  state.selectedDeath = death;
+  state.selectedCreepId = death.id || null;
+  if (death.room && state.allRooms.includes(death.room)) {
+    if (state.sideBySide && state.secondRoom === death.room) {
+      state.secondRoom = state.allRooms.find((r) => r !== death.room) || null;
+    }
+    state.selectedRoom = death.room;
+  }
+  state.frameIndex = findFrameIndexForTick(death.tick);
+  el("tickSlider").value = String(state.frameIndex);
+  ensureCanvases();
+  renderCurrent();
+}
+
+function stepDeath(delta) {
+  const list = getFilteredDeaths();
+  if (list.length === 0) return;
+  let idx = -1;
+  if (state.selectedDeath) {
+    idx = list.findIndex((d) => d.id === state.selectedDeath.id && d.tick === state.selectedDeath.tick);
+  }
+  if (idx < 0) idx = delta >= 0 ? 0 : list.length - 1;
+  else idx = (idx + delta + list.length) % list.length;
+  jumpToDeath(list[idx]);
+}
+
 function loadReplayObj(parsed, fileName) {
   stopPlayback();
   state.header = parsed.header;
   state.frames = parsed.frames;
   state.end = parsed.end;
+  state.deaths = computeDeaths(parsed.end, parsed.frames);
+  state.deathsByRoom = new Map();
+  const ownerSet = new Set();
+  for (let i = 0; i < state.deaths.length; i++) {
+    const d = state.deaths[i];
+    if (d.room) state.deathsByRoom.set(d.room, (state.deathsByRoom.get(d.room) || 0) + 1);
+    if (d.owner) ownerSet.add(d.owner);
+  }
+  state.selectedDeath = null;
+  state.deathOwnerFilter = "all";
+  state.deathCauseFilter = "all";
+  const ownerSel = el("deathOwnerFilter");
+  ownerSel.innerHTML = '<option value="all">All owners</option>';
+  Array.from(ownerSet).sort().forEach((o) => {
+    const opt = document.createElement("option");
+    opt.value = o;
+    opt.textContent = o;
+    ownerSel.appendChild(opt);
+  });
+  ownerSel.value = "all";
+  el("deathCauseFilter").value = "all";
+
+  state.allRooms = computeAllRooms(parsed.header, parsed.frames, state.deaths);
+  const rooms = state.allRooms.length > 0 ? state.allRooms : [parsed.header.defaultRoom];
   state.frameIndex = 0;
   state.selectedCreepId = null;
   state.hoverTile = null;
-  const rooms = parsed.header.rooms && parsed.header.rooms.length > 0 ? parsed.header.rooms : [parsed.header.defaultRoom];
   state.selectedRoom = rooms.includes(parsed.header.defaultRoom) ? parsed.header.defaultRoom : rooms[0];
   state.secondRoom = rooms.find((r) => r !== state.selectedRoom) || null;
   state.sideBySide = false;
@@ -580,6 +828,8 @@ function loadReplayObj(parsed, fileName) {
   const sideBtn = el("sideBySideBtn");
   sideBtn.disabled = rooms.length < 2;
   sideBtn.classList.remove("active");
+
+  syncRoomSelects();
 
   const empty = el("emptyState");
   if (empty) empty.style.display = "none";
@@ -748,6 +998,36 @@ function renderRoomCanvas(canvas, rn, frame, structsMap) {
     }
   }
 
+  // Death markers (deaths on current tick or selected death within +-1 tick)
+  for (let i = 0; i < state.deaths.length; i++) {
+    const d = state.deaths[i];
+    if (d.room !== rn) continue;
+    const isSel = state.selectedDeath && state.selectedDeath.id === d.id && state.selectedDeath.tick === d.tick;
+    if (d.tick !== frame.tick && !(isSel && Math.abs(d.tick - frame.tick) <= 1)) continue;
+    const dx = (d.x + 0.5) * ts;
+    const dy = (d.y + 0.5) * ts;
+    const col = isSel ? "#facc15" : causeColor(d.cause);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = isSel ? 2.0 : 1.4;
+    ctx.beginPath();
+    ctx.moveTo(dx - 4.5, dy - 4.5);
+    ctx.lineTo(dx + 4.5, dy + 4.5);
+    ctx.moveTo(dx + 4.5, dy - 4.5);
+    ctx.lineTo(dx - 4.5, dy + 4.5);
+    ctx.stroke();
+    ctx.strokeRect(d.x * ts + 0.5, d.y * ts + 0.5, ts - 1, ts - 1);
+    const lbl = d.name || d.id;
+    ctx.fillStyle = "rgba(15,23,42,0.88)";
+    const tw = Math.min(76, Math.max(24, lbl.length * 4.2 + 4));
+    ctx.fillRect(dx - tw / 2, d.y * ts - 11, tw, 8);
+    ctx.fillStyle = col;
+    ctx.font = "6px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(lbl.slice(0, 14), dx, d.y * ts - 7);
+    ctx.font = "bold 7px monospace";
+  }
+
   if (state.hoverTile && state.hoverTile.room === rn) {
     ctx.strokeStyle = "rgba(250,204,21,0.9)";
     ctx.lineWidth = 1;
@@ -756,9 +1036,10 @@ function renderRoomCanvas(canvas, rn, frame, structsMap) {
 }
 
 function renderRoomTabs(frame) {
+  syncRoomSelects();
   const tabs = el("roomTabs");
   tabs.innerHTML = "";
-  const rooms = state.header.rooms && state.header.rooms.length > 0 ? state.header.rooms : [state.header.defaultRoom];
+  const rooms = state.allRooms.length > 0 ? state.allRooms : (state.header.rooms && state.header.rooms.length > 0 ? state.header.rooms : [state.header.defaultRoom]);
   const counts = {};
   for (let i = 0; i < frame.creeps.length; i++) {
     const r = frame.creeps[i].room;
@@ -768,11 +1049,17 @@ function renderRoomTabs(frame) {
     const rn = rooms[i];
     const btn = document.createElement("button");
     const cnt = counts[rn] || 0;
-    btn.textContent = rn + (cnt > 0 ? " (" + cnt + ")" : "");
+    const dc = state.deathsByRoom.get(rn) || 0;
+    btn.textContent = rn + (cnt > 0 ? " (" + cnt + ")" : "") + (dc > 0 ? " [" + dc + "d]" : "");
     if (rn === state.selectedRoom || (state.sideBySide && rn === state.secondRoom)) btn.classList.add("active");
     btn.onclick = () => {
-      if (state.sideBySide && rn !== state.selectedRoom) state.secondRoom = state.selectedRoom;
+      if (state.sideBySide && rn !== state.selectedRoom) {
+        state.secondRoom = state.selectedRoom;
+      }
       state.selectedRoom = rn;
+      if (state.secondRoom === state.selectedRoom && state.allRooms.length >= 2) {
+        state.secondRoom = state.allRooms.find((r) => r !== state.selectedRoom) || null;
+      }
       ensureCanvases();
       renderCurrent();
     };
@@ -973,6 +1260,7 @@ function renderCurrent() {
     if (lbl) lbl.textContent = rn + " | actions=" + frame.actions.filter((a) => a.room === rn).length;
   });
   renderControllers(frame);
+  renderDeaths();
   renderCreeps(frame);
   renderWallChart(frame);
   renderMemory(frame);
@@ -1055,8 +1343,43 @@ el("sideBySideBtn").addEventListener("click", () => {
   if (!state.secondRoom) return;
   state.sideBySide = !state.sideBySide;
   el("sideBySideBtn").classList.toggle("active", state.sideBySide);
+  syncRoomSelects();
   ensureCanvases();
   renderCurrent();
+});
+el("roomSelect").addEventListener("change", (ev) => {
+  const rn = ev.target.value;
+  if (!rn || !state.allRooms.includes(rn)) return;
+  if (state.sideBySide && state.secondRoom === rn) {
+    state.secondRoom = state.selectedRoom && state.selectedRoom !== rn
+      ? state.selectedRoom
+      : (state.allRooms.find((r) => r !== rn) || null);
+  }
+  state.selectedRoom = rn;
+  ensureCanvases();
+  renderCurrent();
+});
+el("secondRoomSelect").addEventListener("change", (ev) => {
+  const rn = ev.target.value;
+  if (!rn || !state.allRooms.includes(rn)) return;
+  if (rn === state.selectedRoom && state.allRooms.length >= 2) {
+    state.selectedRoom = state.secondRoom && state.secondRoom !== rn
+      ? state.secondRoom
+      : (state.allRooms.find((r) => r !== rn) || state.selectedRoom);
+  }
+  state.secondRoom = rn;
+  ensureCanvases();
+  renderCurrent();
+});
+el("prevDeathBtn").addEventListener("click", () => stepDeath(-1));
+el("nextDeathBtn").addEventListener("click", () => stepDeath(1));
+el("deathOwnerFilter").addEventListener("change", (ev) => {
+  state.deathOwnerFilter = ev.target.value || "all";
+  renderDeaths();
+});
+el("deathCauseFilter").addEventListener("change", (ev) => {
+  state.deathCauseFilter = ev.target.value || "all";
+  renderDeaths();
 });
 
 document.addEventListener("keydown", (ev) => {

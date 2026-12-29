@@ -26,6 +26,7 @@ import { findNearestName } from "./scenarios/validation.ts";
 import { addToOpponentPool, loadPoolManifest } from "./runner/opponentPool.ts";
 import { loadReplayFile } from "./runner/recorder.ts";
 import { exportReplayStructure, exportReplayTrace, formatReplayStructure, formatReplayTrace } from "./tools/replayInspect.ts";
+import { formatRulesTable, getRulesSummary, type RuleState } from "./referee/rulesCatalog.ts";
 import { runPlanBase } from "./maps/planBase.ts";
 import { assertOpponentContainment } from "./runtime/containment.ts";
 import type { BoostTier } from "./scenarios/attackPlans.ts";
@@ -177,6 +178,7 @@ Usage:
                      [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--refresh] [--offline] [--json]
   npm run sim -- replay trace <FILE> --owner <SEAT> [--name-match TEXT] [--room R] [--from N] [--to M] [--every K] [--json]
   npm run sim -- replay structure <FILE> --room <R> --x <X> --y <Y> [--from N] [--to M] [--json]
+  npm run sim -- rules [--state done|excluded|missing] [--json]
 
 Stock presets: ${listStockPresets().join(", ")} (aliases: rcl8, rcl8-t3)
 Suites: ${BUILTIN_SUITES.map((s) => s.name).join(", ")}
@@ -1371,6 +1373,21 @@ async function main(): Promise<void> {
       return;
     }
     throw new Error(`Unknown replay subcommand '${String(sub ?? "")}'. Expected 'trace' or 'structure'.`);
+  }
+
+  if (cmd === "rules") {
+    validateFlags("rules", flags, new Set(["state", "json", "help"]));
+    const rawState = strFlag(flags, "state");
+    const validStates = new Set<RuleState>(["done", "excluded", "missing"]);
+    if (rawState !== undefined && !validStates.has(rawState as RuleState)) {
+      const nearest = findNearestName(rawState, validStates);
+      throw new Error(
+        `Invalid --state '${rawState}'.${nearest ? ` Did you mean '${nearest}'?` : " Expected 'done', 'excluded', or 'missing'."}`,
+      );
+    }
+    const stateFilter = rawState as RuleState | undefined;
+    outputJsonOrTable(asJson, getRulesSummary(stateFilter), formatRulesTable(stateFilter));
+    return;
   }
 
   throw new Error(`Unknown subcommand '${cmd}'. Run 'npm run sim -- --help' for usage.`);

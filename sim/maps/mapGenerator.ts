@@ -560,6 +560,11 @@ export function loadRoomBlueprint(
       power: s.power,
       ticksToSpawn: s.ticksToSpawn,
       destination: s.destination,
+      ...(s.structureType === "lab"
+        ? {
+            mineralType: Object.keys(store).find((k) => k !== "energy" && store[k] > 0) ?? null,
+          }
+        : {}),
       ticksToDecay:
         s.structureType === "rampart"
           ? C.RAMPART_DECAY_TIME

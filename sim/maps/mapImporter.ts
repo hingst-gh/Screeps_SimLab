@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { classifyRoomType, formatRoomName, parseRoomName } from "../engine/coords.ts";
 import { closeEdgesToMissingNeighbors, type BlueprintStructure, type RoomBlueprint } from "./mapGenerator.ts";
 import type { BaseStampFile, BaseStampStructureInput, RampartOverlayFile, RampartOverlayStructureInput } from "./baseStamp.ts";
-import { assertIgnoredCachePath, decodeScreepsMemoryPayload, extractBaseStampCreeps, normalizeStore } from "./roomImporter.ts";
+import { assertIgnoredCachePath, decodeScreepsMemoryPayload, extractBaseStampCreeps, normalizeStore, STORE_BEARING_STRUCTURES } from "./roomImporter.ts";
 
 export interface ImportMapOptions {
   center: string;
@@ -78,6 +78,7 @@ export interface LoadImportedMapOptions {
   size?: number;
   rooms?: string[];
   includeForeignStructures?: boolean;
+  stripStructures?: boolean | string[];
 }
 
 export interface LoadedImportedMap {
@@ -115,6 +116,16 @@ const IMPORTABLE_MAP_STRUCTURES = new Set([
 ]);
 
 const NEUTRAL_STRUCTURES = new Set(["keeperLair", "portal", "invaderCore"]);
+
+function sanitizeNameForNeutralMap(rawName: string, roomNameMap: Map<string, string>): string {
+  let out = rawName;
+  for (const [realRn, neutralRn] of roomNameMap.entries()) {
+    if (realRn && neutralRn && realRn !== neutralRn && out.includes(realRn)) {
+      out = out.split(realRn).join(neutralRn);
+    }
+  }
+  return out;
+}
 
 function assertOddSize(size: number, label = "size"): number {
   if (!Number.isInteger(size) || size < 1 || size > 9 || size % 2 === 0) {
@@ -434,11 +445,15 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       const includeStruct = isAlwaysKept || isOwnedBySelf || keepForeignBuildings;
       if (!includeStruct) continue;
 
-      const store = normalizeStore(o);
+      const store = normalizeStore(o, { preserveEmpty: STORE_BEARING_STRUCTURES.has(o.type) });
       const mappedOwner = o.type === "controller" ? (roomOwnerId ? { id: roomOwnerId } : {}) : mapOwner(o.user);
       const structSafeModes =
         o.type === "controller" && typeof o.safeModeAvailable === "number"
           ? Math.max(0, Math.floor(o.safeModeAvailable))
+          : undefined;
+      const sanitizedName =
+        typeof o.name === "string" && o.name
+          ? sanitizeNameForNeutralMap(o.name, realToNeutralMap)
           : undefined;
 
       const bpStruct: BlueprintStructure = {
@@ -450,7 +465,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
         ...(typeof o.hitsMax === "number" ? { hitsMax: o.hitsMax } : {}),
         ...(store ? { store } : {}),
         ...(typeof o.level === "number" ? { level: o.level } : {}),
-        ...(typeof o.name === "string" && o.name ? { name: o.name } : {}),
+        ...(sanitizedName ? { name: sanitizedName } : {}),
         ...(typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
         ...(structSafeModes !== undefined ? { safeModeAvailable: structSafeModes } : {}),
         ...(o.type === "controller" && ctrlInfo?.reservation ? { reservation: ctrlInfo.reservation } : {}),
@@ -483,8 +498,9 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
             y: o.y,
             ...(typeof o.hits === "number" ? { hits: o.hits } : {}),
             ...(store ? { store } : {}),
+            ...(o.type === "factory" && typeof o.level === "number" && Number.isInteger(o.level) ? { level: o.level } : {}),
             ...(typeof o.isPublic === "boolean" ? { isPublic: o.isPublic } : {}),
-            ...(typeof o.name === "string" && o.name ? { name: o.name } : {}),
+            ...(sanitizedName ? { name: sanitizedName } : {}),
             ...(structSafeModes !== undefined ? { safeModeAvailable: structSafeModes } : {}),
           });
         }
@@ -630,7 +646,13 @@ export function loadImportedMap(
         ...(entry.rampartsFile ? { rampartsPath: join(mapDir, entry.rampartsFile) } : {}),
       };
     }
+    const shouldStrip =
+      opts.stripStructures === true ||
+      (Array.isArray(opts.stripStructures) && opts.stripStructures.includes(rn));
     const structures = entry.structures.filter((s) => {
+      if (shouldStrip && s.structureType !== "controller" && !NEUTRAL_STRUCTURES.has(s.structureType)) {
+        return false;
+      }
       if (s.ownerId && s.ownerId.startsWith("foreign_") && s.structureType !== "controller") {
         if (!includeForeign) return false;
       }
