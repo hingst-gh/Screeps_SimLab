@@ -5,6 +5,14 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const officialConstants = require("@screeps/common/lib/constants.js") as Record<string, any>;
+export const STRONGHOLDS = require("@screeps/common/lib/strongholds.js") as {
+  templates: Record<string, { description: string; rewardLevel: number; structures: Array<{ type: string; dx: number; dy: number; level?: number; strongholdBehavior?: string }> }>;
+  coreRewards: Record<string, Array<string | string[]>>;
+  coreAmounts: number[];
+  coreDensities: number[];
+  containerRewards: Record<string, number>;
+  containerAmounts: number[];
+};
 
 export const SCREEPS_CONSTANTS: Record<string, any> = {
   ...officialConstants,

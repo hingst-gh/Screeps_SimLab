@@ -75,6 +75,7 @@ export interface InterRoomMove {
   x: number;
   y: number;
   isPowerCreep?: boolean;
+  isPortal?: boolean;
 }
 
 const RESOURCE_CAP_STRUCTS = new Set(["spawn", "extension", "tower", "link"]);
@@ -195,9 +196,22 @@ export function worldRoomToEnginePayload(
           }
         : null;
     }
-    if (s.structureType === "link" || s.structureType === "terminal" || s.structureType === "lab" || s.structureType === "factory" || s.structureType === "extractor" || s.structureType === "nuker") {
+    if (s.structureType === "link" || s.structureType === "extractor") {
       obj.cooldown = s.cooldown ?? 0;
+    } else if (s.structureType === "terminal" || s.structureType === "lab" || s.structureType === "factory" || s.structureType === "nuker") {
       obj.cooldownTime = (s.cooldown ?? 0) > 0 ? gameTime + (s.cooldown ?? 0) : 0;
+    }
+    if (s.structureType === "factory" && s.level !== undefined) {
+      obj.level = s.level;
+    }
+    if (s.structureType === "observer") {
+      obj.observeRoom = s.observeRoom ?? null;
+    }
+    if (s.strongholdId) {
+      obj.strongholdId = s.strongholdId;
+    }
+    if (s.hitsTarget !== undefined) {
+      obj.hitsTarget = s.hitsTarget;
     }
     if (s.structureType === "keeperLair") {
       obj.nextSpawnTime = s.ticksToSpawn !== undefined ? gameTime + s.ticksToSpawn : null;
@@ -205,6 +219,21 @@ export function worldRoomToEnginePayload(
     if (s.structureType === "invaderCore") {
       obj.level = s.level ?? 0;
       obj.user = uid ?? REF_INVADER_USER;
+      if (s.ticksToDeploy !== undefined) obj.deployTime = gameTime + s.ticksToDeploy;
+      if (s.ticksToDecay !== undefined) obj.decayTime = gameTime + s.ticksToDecay;
+      if (s.templateName !== undefined) obj.templateName = s.templateName;
+      if (s.strongholdBehavior !== undefined) obj.strongholdBehavior = s.strongholdBehavior;
+      if (s.depositType !== undefined) obj.depositType = s.depositType;
+      if (s.population !== undefined) obj.population = s.population;
+      obj.spawning = s.spawning
+        ? {
+            name: s.spawning.name,
+            needTime: s.spawning.needTime,
+            remainingTime: s.spawning.remainingTime,
+            spawnTime: gameTime + s.spawning.remainingTime,
+            directions: s.spawning.directions,
+          }
+        : null;
     }
     if (s.structureType === "powerBank") {
       obj.store = { power: s.store.power ?? s.power ?? C.POWER_BANK_CAPACITY_MIN };
@@ -235,7 +264,7 @@ export function worldRoomToEnginePayload(
 
   for (const src of Object.values(world.sources)) {
     if (src.pos.roomName !== roomName) continue;
-    roomObjects[src.id] = {
+    const srcObj: Record<string, any> = {
       _id: src.id,
       type: "source",
       room: roomName,
@@ -244,14 +273,27 @@ export function worldRoomToEnginePayload(
       energy: src.energy,
       energyCapacity: src.energyCapacity,
       ticksToRegeneration: src.ticksToRegeneration,
-      nextRegenerationTime: src.energy < src.energyCapacity ? gameTime + Math.max(1, src.ticksToRegeneration) : null,
+      nextRegenerationTime: src.regenActive
+        ? gameTime + src.ticksToRegeneration
+        : (src.energy < src.energyCapacity && src.ticksToRegeneration < C.ENERGY_REGEN_TIME
+          ? gameTime + src.ticksToRegeneration
+          : null),
       invaderHarvested: 0,
     };
+    if (src.effects && src.effects.length > 0) {
+      srcObj.effects = src.effects.map((e) => ({
+        effect: e.effect,
+        power: e.effect,
+        level: e.level,
+        endTime: gameTime + e.ticksRemaining,
+      }));
+    }
+    roomObjects[src.id] = srcObj;
   }
 
   for (const m of Object.values(world.minerals)) {
     if (m.pos.roomName !== roomName) continue;
-    roomObjects[m.id] = {
+    const minObj: Record<string, any> = {
       _id: m.id,
       type: "mineral",
       room: roomName,
@@ -260,8 +302,21 @@ export function worldRoomToEnginePayload(
       mineralType: m.mineralType,
       mineralAmount: m.mineralAmount,
       density: m.density,
-      nextRegenerationTime: m.mineralAmount <= 0 ? gameTime + m.ticksToRegeneration : undefined,
+      nextRegenerationTime: m.regenActive
+        ? gameTime + m.ticksToRegeneration
+        : (m.mineralAmount <= 0 && m.ticksToRegeneration < C.MINERAL_REGEN_TIME
+          ? gameTime + m.ticksToRegeneration
+          : undefined),
     };
+    if (m.effects && m.effects.length > 0) {
+      minObj.effects = m.effects.map((e) => ({
+        effect: e.effect,
+        power: e.effect,
+        level: e.level,
+        endTime: gameTime + e.ticksRemaining,
+      }));
+    }
+    roomObjects[m.id] = minObj;
   }
 
   for (const d of Object.values(world.deposits)) {
@@ -365,6 +420,7 @@ export function worldRoomToEnginePayload(
       ...(c.spawning ? {} : { ageTime: gameTime + c.ticksToLive }),
       spawning: c.spawning,
       ...(c.memorySourceId ? { memory_sourceId: c.memorySourceId } : {}),
+      ...(c.strongholdId ? { strongholdId: c.strongholdId } : {}),
       actionLog: {},
     };
   }
@@ -620,6 +676,9 @@ export function worldRoomToEnginePayload(
       case "pc_drop":
         addObjIntent(it.factionId, it.actorId, "drop", { resourceType: it.args.resourceType, amount: it.args.amount });
         break;
+      case "pc_renew":
+        addObjIntent(it.factionId, it.actorId, "renew", { id: it.args.targetId });
+        break;
       case "factory_produce":
         addObjIntent(it.factionId, it.actorId, "produce", { resourceType: it.args.resourceType });
         break;
@@ -830,6 +889,137 @@ export function runRefereeMarketTick(
   return true;
 }
 
+function makeMapBulk(store?: Record<string, any>, listOut?: any[]) {
+  let seq = 1;
+  const setDot = (obj: any, path: string, val: any) => {
+    const parts = path.split(".");
+    let cur = obj;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (cur[parts[i]] == null || typeof cur[parts[i]] !== "object") cur[parts[i]] = {};
+      cur = cur[parts[i]];
+    }
+    cur[parts[parts.length - 1]] = val;
+  };
+  const getDot = (obj: any, path: string): any => {
+    const parts = path.split(".");
+    let cur = obj;
+    for (let i = 0; i < parts.length; i++) {
+      if (cur == null) return undefined;
+      cur = cur[parts[i]];
+    }
+    return cur;
+  };
+  const apply = (target: any, data: any) => {
+    for (const k in data) {
+      const v = data[k];
+      if (k.includes(".")) setDot(target, k, v);
+      else if (v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Date) && target[k] && typeof target[k] === "object" && !Array.isArray(target[k])) {
+        Object.assign(target[k], v);
+      } else {
+        target[k] = v;
+      }
+    }
+  };
+  return {
+    update(obj: any, data: any) {
+      if (!obj || !data) return;
+      const target = typeof obj === "object" ? obj : store?.[obj];
+      if (!target) return;
+      apply(target, data);
+      if (store && target._id && store[target._id] && store[target._id] !== target) {
+        apply(store[target._id], data);
+      }
+    },
+    insert(data: any, id?: string) {
+      const copy = JSON.parse(JSON.stringify(data));
+      const newId = id || copy._id || `m${seq++}`;
+      copy._id = newId;
+      if (store) store[newId] = copy;
+      if (listOut) listOut.push(copy);
+      return newId;
+    },
+    remove(id: any) {
+      const key = typeof id === "object" && id ? id._id : id;
+      if (store && key !== undefined) delete store[key];
+    },
+    inc(obj: any, k: string, v: number) {
+      const target = typeof obj === "object" ? obj : store?.[obj];
+      if (!target) return;
+      if (k.includes(".")) setDot(target, k, (getDot(target, k) || 0) + v);
+      else target[k] = (target[k] || 0) + v;
+      if (store && target._id && store[target._id] && store[target._id] !== target) {
+        const w = store[target._id];
+        if (k.includes(".")) setDot(w, k, (getDot(w, k) || 0) + v);
+        else w[k] = (w[k] || 0) + v;
+      }
+    },
+    addToSet() {},
+    pull() {},
+    execute() { return Promise.resolve(); },
+  };
+}
+
+// Execute @screeps/engine processor/global-intents/market.js with isolated in-memory bulks for market orders & deals.
+export function runRefereeMarketGlobalTick(params: {
+  roomObjectsList: Array<Record<string, any>>;
+  usersById: Record<string, any>;
+  orders: any[];
+  userIntents: Array<{ user: string; intents: Record<string, any[]> }> | null;
+  gameTime: number;
+  worldRoomNames: string[];
+  activeNodeRooms?: string[];
+}): { transactions: any[]; orders: Record<string, any>; usersById: Record<string, any> } {
+  const { roomObjectsList, usersById, orders, userIntents, gameTime, worldRoomNames, activeNodeRooms = [] } = params;
+  const eng = loadReferenceEngine();
+  const terminals: any[] = [];
+  const byId: Record<string, any> = {};
+  for (const objs of roomObjectsList) {
+    for (const key in objs) {
+      const o = objs[key];
+      if (o && o.type === "terminal") {
+        terminals.push(o);
+        byId[o._id] = o;
+      }
+    }
+  }
+  const orderMap: Record<string, any> = {};
+  for (const o of orders) orderMap[o._id] = o;
+  const transactions: any[] = [];
+
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const rn of worldRoomNames) {
+    const xy = parseRoomXY(rn);
+    if (!xy) continue;
+    if (xy[0] < minX) minX = xy[0];
+    if (xy[1] < minY) minY = xy[1];
+    if (xy[0] > maxX) maxX = xy[0];
+    if (xy[1] > maxY) maxY = xy[1];
+  }
+  const bounds = Number.isFinite(minX)
+    ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 }
+    : { x: 0, y: 0, width: 0, height: 0 };
+  const terminalConnectivity = eng.terminalNetwork.buildGrid(activeNodeRooms, bounds);
+  eng.driver.resetWorld(byId);
+
+  eng.marketProcessor({
+    orders,
+    userIntents,
+    usersById,
+    gameTime,
+    roomObjectsByType: { terminal: terminals },
+    bulkObjects: eng.driver.bulkObjectsWrite(),
+    bulkUsers: makeMapBulk(usersById),
+    bulkTransactions: makeMapBulk(undefined, transactions),
+    bulkUsersMoney: makeMapBulk(),
+    bulkUsersResources: makeMapBulk(),
+    bulkMarketOrders: makeMapBulk(orderMap),
+    bulkMarketIntershardOrders: makeMapBulk(),
+    terminalConnectivity,
+  });
+
+  return { transactions, orders: orderMap, usersById };
+}
+
 // Execute @screeps/engine processor/global-intents/power.js dying powerCreep cleanup across rooms.
 export function runRefereePowerTick(
   roomObjectsList: Array<Record<string, any>>,
@@ -891,6 +1081,7 @@ export function applyRefereeObjectsToWorld(
   const seenCreepIds = new Set<string>();
   const prevPowerCreepIds = new Set<string>();
   const seenPowerCreepIds = new Set<string>();
+  const seenDepositIds = new Set<string>();
   const prevExitedOnTick = new Map<string, number | undefined>();
   for (const c of Object.values(world.creeps)) {
     if (c.pos.roomName === roomName) {
@@ -953,6 +1144,7 @@ export function applyRefereeObjectsToWorld(
         existing.spawning = Boolean(o.spawning);
         existing.exitedOnTick = prevExitedOnTick.get(id);
         existing.memorySourceId = o.memory_sourceId;
+        existing.strongholdId = o.strongholdId;
         existing.saying = o.actionLog?.say?.message;
         existing.notifyWhenAttacked = true;
         existing.effects = [];
@@ -972,13 +1164,23 @@ export function applyRefereeObjectsToWorld(
           spawning: Boolean(o.spawning),
           exitedOnTick: prevExitedOnTick.get(id),
           memorySourceId: o.memory_sourceId,
+          strongholdId: o.strongholdId,
           saying: o.actionLog?.say?.message,
           notifyWhenAttacked: true,
           effects: [],
         };
       }
       if (o.interRoom && world.rooms[o.interRoom.room]) {
-        interRoomMoves.push({ creepId: id, room: o.interRoom.room, x: o.interRoom.x, y: o.interRoom.y });
+        const onPortal = Object.values(refObjects).some(
+          (p: any) => p && p.type === "portal" && p.x === o.x && p.y === o.y,
+        );
+        interRoomMoves.push({
+          creepId: id,
+          room: o.interRoom.room,
+          x: o.interRoom.x,
+          y: o.interRoom.y,
+          ...(onPortal ? { isPortal: true } : {}),
+        });
       }
       if (!prevCreepIds.has(id)) {
         const fac = world.factions[ownerId];
@@ -1005,25 +1207,50 @@ export function applyRefereeObjectsToWorld(
         world.sources[id].energy = o.energy;
         if (o.energyCapacity != null) world.sources[id].energyCapacity = o.energyCapacity;
         if (o.nextRegenerationTime != null) {
-          world.sources[id].ticksToRegeneration = Math.max(0, o.nextRegenerationTime - world.time);
+          world.sources[id].regenActive = true;
+          world.sources[id].ticksToRegeneration = o.nextRegenerationTime - world.time;
         } else {
+          world.sources[id].regenActive = false;
           world.sources[id].ticksToRegeneration = C.ENERGY_REGEN_TIME;
         }
+        world.sources[id].effects = Array.isArray(o.effects)
+          ? o.effects
+              .filter((e: any) => e && (e.endTime ?? 0) >= world.time)
+              .map((e: any) => ({
+                effect: e.power ?? e.effect,
+                level: e.level,
+                ticksRemaining: Math.max(0, (e.endTime ?? world.time) - world.time),
+              }))
+          : [];
       }
     } else if (o.type === "mineral") {
       if (world.minerals[id]) {
         world.minerals[id].mineralAmount = o.mineralAmount;
+        if (o.density != null) world.minerals[id].density = o.density;
         if (o.nextRegenerationTime != null) {
-          world.minerals[id].ticksToRegeneration = Math.max(0, o.nextRegenerationTime - world.time);
+          world.minerals[id].regenActive = true;
+          world.minerals[id].ticksToRegeneration = o.nextRegenerationTime - world.time;
         } else {
+          world.minerals[id].regenActive = false;
           world.minerals[id].ticksToRegeneration = C.MINERAL_REGEN_TIME;
         }
+        world.minerals[id].effects = Array.isArray(o.effects)
+          ? o.effects
+              .filter((e: any) => e && (e.endTime ?? 0) >= world.time)
+              .map((e: any) => ({
+                effect: e.power ?? e.effect,
+                level: e.level,
+                ticksRemaining: Math.max(0, (e.endTime ?? world.time) - world.time),
+              }))
+          : [];
       }
     } else if (o.type === "deposit") {
+      seenDepositIds.add(id);
       if (world.deposits[id]) {
         world.deposits[id].harvested = o.harvested ?? 0;
         world.deposits[id].lastCooldown = o.lastCooldown ?? 0;
         world.deposits[id].cooldown = o.cooldownTime ? Math.max(0, o.cooldownTime - world.time) : 0;
+        if (o.decayTime != null) world.deposits[id].ticksToDecay = o.decayTime - world.time;
       }
     } else if (o.type === "constructionSite") {
       world.constructionSites[id] = {
@@ -1150,7 +1377,17 @@ export function applyRefereeObjectsToWorld(
         progressTotal: o.progressTotal,
         isPublic: o.isPublic,
         isPowerEnabled: o.type === "controller" ? Boolean(o.isPowerEnabled) : undefined,
-        cooldown: o.cooldownTime ? Math.max(0, o.cooldownTime - world.time) : (o.cooldown ?? 0),
+        cooldown:
+          o.type === "link" || o.type === "extractor"
+            ? (o.cooldown ?? 0)
+            : (o.cooldownTime ? Math.max(0, o.cooldownTime - world.time) : (o.cooldown ?? 0)),
+        observeRoom: o.type === "observer" ? (o.observeRoom ?? null) : undefined,
+        strongholdId: o.strongholdId,
+        hitsTarget: o.hitsTarget,
+        templateName: o.templateName,
+        strongholdBehavior: o.strongholdBehavior,
+        depositType: o.depositType,
+        population: o.population,
         ticksToDowngrade: o.downgradeTime ? Math.max(0, o.downgradeTime - world.time) : undefined,
         safeMode: o.safeMode ? Math.max(0, o.safeMode - world.time) : undefined,
         safeModeAvailable: o.safeModeAvailable,
@@ -1186,7 +1423,25 @@ export function applyRefereeObjectsToWorld(
         if (o.destination) {
           s.destination = { x: o.destination.x, y: o.destination.y, roomName: o.destination.room };
         }
-        s.ticksToDecay = o.decayTime != null ? Math.max(0, o.decayTime - world.time) : undefined;
+        s.ticksToDecay = o.decayTime != null ? o.decayTime - world.time : undefined;
+      }
+      if (o.type === "invaderCore") {
+        s.ticksToDeploy = o.deployTime != null ? Math.max(0, o.deployTime - world.time) : undefined;
+        s.ticksToDecay = o.decayTime != null ? o.decayTime - world.time : undefined;
+        if (o.spawning) {
+          const rem = Math.max(0, (o.spawning.spawnTime ?? world.time) - world.time);
+          s.spawning = {
+            name: o.spawning.name,
+            needTime: o.spawning.needTime,
+            remainingTime: rem,
+            directions: o.spawning.directions,
+            body: [],
+            ownerId: ownerId ?? "Invader",
+            cost: 0,
+          };
+        } else {
+          s.spawning = null;
+        }
       }
       if (o.type === "spawn" && o.spawning) {
         const rem = Math.max(0, (o.spawning.spawnTime ?? world.time) - world.time);
@@ -1210,6 +1465,9 @@ export function applyRefereeObjectsToWorld(
   for (const oldId of prevCreepIds) {
     if (!seenCreepIds.has(oldId)) delete world.creeps[oldId];
   }
+  for (const [did, d] of Object.entries(world.deposits)) {
+    if (d.pos.roomName === roomName && !seenDepositIds.has(did)) delete world.deposits[did];
+  }
   for (const oldPcId of prevPowerCreepIds) {
     if (!seenPowerCreepIds.has(oldPcId) && world.powerCreeps[oldPcId]) {
       world.powerCreeps[oldPcId].pos = null;
@@ -1226,11 +1484,15 @@ export function applyInterRoomMoves(world: WorldState, moves: InterRoomMove[]): 
       const pc = world.powerCreeps[m.creepId];
       if (!pc) continue;
       pc.pos = { x: m.x, y: m.y, roomName: m.room };
-      pc.exitedOnTick = world.time;
+      if (!m.isPortal) pc.exitedOnTick = world.time;
       continue;
     }
     const c = world.creeps[m.creepId];
     if (!c) continue;
+    if (m.isPortal) {
+      c.pos = { x: m.x, y: m.y, roomName: m.room };
+      continue;
+    }
     if (c.exitedOnTick === world.time - 1) {
       const f = world.factions[c.ownerId];
       if (f) f.ledger.borderBounces++;
@@ -1295,6 +1557,10 @@ export function diffRoomStates(
     const rBoosts = (rc.body ?? []).map((p: any) => p.boost ?? "").join(",");
     push(rc._id, "creep", "bodyBoosts", fBoosts, rBoosts);
     push(rc._id, "creep", "storeCapacity", fc.storeCapacity, rc.storeCapacity ?? 0);
+    if (!fc.spawning && !rc.spawning && rc.ageTime != null) {
+      const refTtl = Math.max(0, rc.ageTime - (tick + 1));
+      push(rc._id, "creep", "ticksToLive", fc.ticksToLive, refTtl);
+    }
   }
   for (const c of Object.values(fastWorld.creeps)) {
     if (c.pos.roomName !== roomName || seenIds.has(c.id)) continue;
@@ -1327,6 +1593,8 @@ export function diffRoomStates(
     push(rpc._id, "powerCreep", "pos", `${fpc.pos.roomName}:${fpc.pos.x},${fpc.pos.y}`, `${rRoom}:${rx},${ry}`);
     push(rpc._id, "powerCreep", "hits", fpc.hits, rpc.hits ?? 0);
     push(rpc._id, "powerCreep", "store.ops", fpc.store.ops ?? 0, rpc.store?.ops ?? 0);
+    const refPcTtl = rpc.ageTime != null ? Math.max(0, rpc.ageTime - (tick + 1)) : 0;
+    push(rpc._id, "powerCreep", "ticksToLive", fpc.ticksToLive, refPcTtl);
     const powerIds = new Set([
       ...Object.keys(fpc.powers ?? {}),
       ...Object.keys(rpc.powers ?? {}),
@@ -1486,6 +1754,58 @@ export function diffRoomStates(
       const refCd = rs.cooldownTime != null && rs.cooldownTime > tick + 1 ? rs.cooldownTime - (tick + 1) : 0;
       push(rs._id, rs.type, "cooldown", fs.cooldown ?? 0, refCd);
     }
+    if (rs.type === "extractor") {
+      push(rs._id, rs.type, "cooldown", fs.cooldown ?? 0, rs.cooldown ?? 0);
+    }
+    if (rs.type === "factory") {
+      const keys = new Set([...Object.keys(fs.store ?? {}), ...Object.keys(rs.store ?? {})]);
+      for (const rk of keys) {
+        push(rs._id, rs.type, `store.${rk}`, fs.store?.[rk] ?? 0, rs.store?.[rk] ?? 0);
+      }
+      push(rs._id, rs.type, "level", fs.level ?? 0, rs.level ?? 0);
+      push(rs._id, rs.type, "storeCapacity", fs.storeCapacity ?? 0, rs.storeCapacity ?? 0);
+      const refCd = rs.cooldownTime != null && rs.cooldownTime > tick + 1 ? rs.cooldownTime - (tick + 1) : 0;
+      push(rs._id, rs.type, "cooldown", fs.cooldown ?? 0, refCd);
+    }
+    if (rs.type === "observer") {
+      push(rs._id, rs.type, "observeRoom", fs.observeRoom ?? null, rs.observeRoom ?? null);
+    }
+    if (rs.type === "powerSpawn") {
+      push(rs._id, rs.type, "store.energy", fs.store.energy ?? 0, rs.store?.energy ?? 0);
+      push(rs._id, rs.type, "store.power", fs.store.power ?? 0, rs.store?.power ?? 0);
+    }
+    if (rs.type === "powerBank") {
+      push(rs._id, rs.type, "store.power", fs.store.power ?? fs.power ?? 0, rs.store?.power ?? 0);
+      if (fastWorld.config.enableDecay) {
+        const refTtd = rs.decayTime != null ? rs.decayTime - (tick + 1) : undefined;
+        push(rs._id, rs.type, "ticksToDecay", fs.ticksToDecay, refTtd);
+      }
+    }
+    if (rs.type === "portal" && fastWorld.config.enableDecay && (fs.ticksToDecay !== undefined || rs.decayTime != null)) {
+      const refTtd = rs.decayTime != null ? rs.decayTime - (tick + 1) : undefined;
+      push(rs._id, rs.type, "ticksToDecay", fs.ticksToDecay, refTtd);
+    }
+    if (rs.type === "storage") {
+      const keys = new Set([...Object.keys(fs.store ?? {}), ...Object.keys(rs.store ?? {})]);
+      for (const rk of keys) {
+        push(rs._id, rs.type, `store.${rk}`, fs.store?.[rk] ?? 0, rs.store?.[rk] ?? 0);
+      }
+      push(rs._id, rs.type, "storeCapacity", fs.storeCapacity ?? 0, rs.storeCapacity ?? 0);
+    }
+    if (rs.type === "invaderCore") {
+      push(rs._id, rs.type, "level", fs.level ?? 0, rs.level ?? 0);
+      const fSp = fs.spawning;
+      const rSp = rs.spawning;
+      push(rs._id, rs.type, "spawning.active", Boolean(fSp), Boolean(rSp));
+      if (fSp && rSp) {
+        const refRem = Math.max(0, (rSp.spawnTime ?? tick + 1) - (tick + 1));
+        push(rs._id, rs.type, "spawning.remainingTime", fSp.remainingTime, refRem);
+      }
+      if (fs.ticksToDeploy !== undefined || rs.deployTime != null) {
+        const refTtd = rs.deployTime != null ? Math.max(0, rs.deployTime - (tick + 1)) : undefined;
+        push(rs._id, rs.type, "ticksToDeploy", fs.ticksToDeploy, refTtd);
+      }
+    }
   }
 
   // Detect extra structures that exist only in fastWorld (catches asymmetric destruction in both directions)
@@ -1618,6 +1938,14 @@ export function diffRoomStates(
       continue;
     }
     matchedFastRuins.add(fr.id);
+    if (fastWorld.config.enableDecay || fr.destroyTime === tick) {
+      const refTtd = Math.max(0, (rr.decayTime ?? tick + 1) - (tick + 1));
+      push(rr._id, "ruin", "ticksToDecay", fr.ticksToDecay, refTtd);
+    }
+    const rKeys = new Set([...Object.keys(fr.store ?? {}), ...Object.keys(rr.store ?? {})]);
+    for (const rk of rKeys) {
+      push(rr._id, "ruin", `store.${rk}`, fr.store?.[rk] ?? 0, rr.store?.[rk] ?? 0);
+    }
   }
   for (const fr of fastRuins) {
     if (matchedFastRuins.has(fr.id)) continue;
@@ -1651,7 +1979,51 @@ export function diffRoomStates(
   for (const rSrc of Object.values(refObjects)) {
     if (!rSrc || rSrc.type !== "source") continue;
     const fSrc = fastWorld.sources[rSrc._id];
-    if (fSrc) push(rSrc._id, "source", "energy", fSrc.energy, rSrc.energy);
+    if (!fSrc) continue;
+    push(rSrc._id, "source", "energy", fSrc.energy, rSrc.energy);
+    push(rSrc._id, "source", "energyCapacity", fSrc.energyCapacity, rSrc.energyCapacity);
+    push(rSrc._id, "source", "effects", encodeFastEffects(fSrc.effects), encodeRefEffects(rSrc.effects));
+    if (fSrc.regenActive || rSrc.nextRegenerationTime != null) {
+      const fTtr = fSrc.regenActive ? fSrc.ticksToRegeneration : null;
+      const rTtr = rSrc.nextRegenerationTime != null ? rSrc.nextRegenerationTime - (tick + 1) : null;
+      push(rSrc._id, "source", "ticksToRegeneration", fTtr, rTtr);
+    }
+  }
+
+  for (const rMin of Object.values(refObjects)) {
+    if (!rMin || rMin.type !== "mineral") continue;
+    const fMin = fastWorld.minerals[rMin._id];
+    if (!fMin) continue;
+    push(rMin._id, "mineral", "mineralAmount", fMin.mineralAmount, rMin.mineralAmount);
+    push(rMin._id, "mineral", "effects", encodeFastEffects(fMin.effects), encodeRefEffects(rMin.effects));
+    if (fMin.regenActive || rMin.nextRegenerationTime != null) {
+      const fTtr = fMin.regenActive ? fMin.ticksToRegeneration : null;
+      const rTtr = rMin.nextRegenerationTime != null ? rMin.nextRegenerationTime - (tick + 1) : null;
+      push(rMin._id, "mineral", "ticksToRegeneration", fTtr, rTtr);
+    }
+  }
+
+  const fastDeposits = Object.values(fastWorld.deposits).filter((d) => d.pos.roomName === roomName);
+  const matchedFastDeposits = new Set<string>();
+  for (const rDep of Object.values(refObjects)) {
+    if (!rDep || rDep.type !== "deposit") continue;
+    const fDep = fastWorld.deposits[rDep._id];
+    if (!fDep) {
+      diffs.push({ roomName, tick, objectId: rDep._id, objectType: "deposit", field: "exists", fastValue: false, refValue: true, intents: [] });
+      continue;
+    }
+    matchedFastDeposits.add(fDep.id);
+    push(rDep._id, "deposit", "harvested", fDep.harvested, rDep.harvested ?? 0);
+    const refCd = rDep.cooldownTime && rDep.cooldownTime > tick + 1 ? rDep.cooldownTime - (tick + 1) : 0;
+    push(rDep._id, "deposit", "cooldown", fDep.cooldown, refCd);
+    if (fastWorld.config.enableDecay) {
+      const refTtd = rDep.decayTime != null ? rDep.decayTime - (tick + 1) : undefined;
+      push(rDep._id, "deposit", "ticksToDecay", fDep.ticksToDecay, refTtd);
+    }
+  }
+  for (const fDep of fastDeposits) {
+    if (matchedFastDeposits.has(fDep.id)) continue;
+    diffs.push({ roomName, tick, objectId: fDep.id, objectType: "deposit", field: "exists", fastValue: true, refValue: false, intents: [] });
   }
 
   return diffs;

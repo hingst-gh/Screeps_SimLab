@@ -149,6 +149,10 @@ function cloneWorldState(w: ReturnType<typeof createWorldState>) {
     const m = w.minerals[k];
     c.minerals[k] = { ...m, pos: { ...m.pos }, effects: cloneEffects(m.effects) };
   }
+  for (const k in w.deposits) {
+    const d = w.deposits[k];
+    c.deposits[k] = { ...d, pos: { ...d.pos } };
+  }
   for (const k in w.constructionSites) {
     const cs = w.constructionSites[k];
     c.constructionSites[k] = { ...cs, pos: { ...cs.pos } };
@@ -197,6 +201,8 @@ function generateRandomIntentsForTick(
 
   const creeps = Object.values(world.creeps).filter((c) => !c.spawning);
   const sources = Object.values(world.sources);
+  const minerals = Object.values(world.minerals);
+  const deposits = Object.values(world.deposits);
   const ctrls = Object.values(world.structures).filter((s) => s.structureType === "controller");
   const sites = Object.values(world.constructionSites);
   const drops = Object.values(world.resources);
@@ -208,9 +214,16 @@ function generateRandomIntentsForTick(
   const damageableStructs = allStructs.filter(
     (s) => s.hitsMax > 0 && Boolean(C.CONSTRUCTION_COST[s.structureType]),
   );
+  const extensions = allStructs.filter((s) => s.structureType === "extension");
+  const extractors = allStructs.filter((s) => s.structureType === "extractor");
+  const factories = allStructs.filter((s) => s.structureType === "factory");
+  const observers = allStructs.filter((s) => s.structureType === "observer");
+  const powerSpawns = allStructs.filter((s) => s.structureType === "powerSpawn");
+  const powerBanks = allStructs.filter((s) => s.structureType === "powerBank");
+  const storages = allStructs.filter((s) => s.structureType === "storage");
 
   for (const cr of creeps) {
-    // Let fast emitNpcIntents and @screeps/engine pretick AI control NPCs head-to-head (N1, N2, N4)
+    // Let fast emitNpcIntents and @screeps/engine pretick AI control NPCs head-to-head (N1, N2, N4, N5)
     if (cr.ownerId === "Source Keeper" || cr.ownerId === "Invader") continue;
     if (cr.name === "r_foe" && cr.pos.x === 19 && cr.pos.y === 18 && rng() < 0.7) {
       push(cr.ownerId, "move", cr.id, { direction: 7 });
@@ -261,11 +274,21 @@ function generateRandomIntentsForTick(
       }
     } else if (hasPart("work") && actRoll < 0.85) {
       const nearSrc = sources.find((s) => sameRoom(s) && posRange(s.pos.x, s.pos.y, cr.pos.x, cr.pos.y) <= 1);
+      const nearMin = minerals.find((m) => {
+        if (!sameRoom(m) || m.mineralAmount <= 0 || posRange(m.pos.x, m.pos.y, cr.pos.x, cr.pos.y) > 1) return false;
+        const ext = extractors.find((e) => e.pos.roomName === m.pos.roomName && e.pos.x === m.pos.x && e.pos.y === m.pos.y);
+        return Boolean(ext && (!ext.ownerId || ext.ownerId === cr.ownerId) && (ext.cooldown ?? 0) === 0);
+      });
+      const nearDep = deposits.find((d) => sameRoom(d) && d.cooldown === 0 && posRange(d.pos.x, d.pos.y, cr.pos.x, cr.pos.y) <= 1);
       const nearCtrl = ctrls.find((c) => c.ownerId === cr.ownerId && sameRoom(c) && posRange(c.pos.x, c.pos.y, cr.pos.x, cr.pos.y) <= 3);
       const nearSite = sites.find((s) => s.ownerId === cr.ownerId && sameRoom(s) && posRange(s.pos.x, s.pos.y, cr.pos.x, cr.pos.y) <= 3);
       const nearRep = damageableStructs.find((s) => sameRoom(s) && s.hits < s.hitsMax && posRange(s.pos.x, s.pos.y, cr.pos.x, cr.pos.y) <= 3);
       const nearDisList = allStructs.filter((s) => s.ownerId !== cr.ownerId && sameRoom(s) && posRange(s.pos.x, s.pos.y, cr.pos.x, cr.pos.y) <= 1);
-      if (nearCtrl && (cr.store.energy ?? 0) > 0 && rng() < 0.55) {
+      if (nearDep && rng() < 0.5) {
+        push(cr.ownerId, "harvest", cr.id, { targetId: nearDep.id });
+      } else if (nearMin && rng() < 0.45) {
+        push(cr.ownerId, "harvest", cr.id, { targetId: nearMin.id });
+      } else if (nearCtrl && (cr.store.energy ?? 0) > 0 && rng() < 0.55) {
         push(cr.ownerId, "upgrade_controller", cr.id, { targetId: nearCtrl.id });
       } else if (nearSrc && rng() < 0.45) {
         push(cr.ownerId, "harvest", cr.id, { targetId: nearSrc.id });
@@ -318,6 +341,7 @@ function generateRandomIntentsForTick(
   const wallsAndRamparts = allStructs.filter((s) => s.structureType === "rampart" || s.structureType === "constructedWall");
 
   for (const s of allStructs) {
+    if (s.ownerId === "Invader" || s.ownerId === "Source Keeper") continue;
     if (s.structureType === "tower" && (s.store.energy ?? 0) >= 10 && rng() < 0.65) {
       const enemies = creeps.filter((c) => c.ownerId !== s.ownerId && c.pos.roomName === s.pos.roomName);
       const enemyStructs = allStructs.filter((st) => st.id !== s.id && st.ownerId !== s.ownerId && st.pos.roomName === s.pos.roomName);
@@ -328,10 +352,22 @@ function generateRandomIntentsForTick(
       }
     } else if (s.structureType === "spawn" && !s.spawning) {
       const adjOwn = creeps.filter((c) => c.ownerId === s.ownerId && c.pos.roomName === s.pos.roomName && posRange(c.pos.x, c.pos.y, s.pos.x, s.pos.y) <= 1);
-      if (adjOwn.length > 0 && rng() < 0.08) {
+      if (adjOwn.length > 0 && rng() < 0.45) {
+        push(s.ownerId!, "renew_creep", s.id, { targetId: adjOwn[Math.floor(rng() * adjOwn.length)].id });
+      } else if (adjOwn.length > 0 && rng() < 0.12) {
         push(s.ownerId!, "recycle_creep", s.id, { targetId: adjOwn[Math.floor(rng() * adjOwn.length)].id });
-      } else if ((s.store.energy ?? 0) >= 200 && rng() < 0.25) {
-        push(s.ownerId!, "spawn_creep", s.id, { name: `fc_${world.time}_${s.id.slice(-3)}`, body: ["move", "carry", "work"] });
+      } else if ((s.store.energy ?? 0) >= 200 && rng() < 0.35) {
+        const roomExts = extensions.filter((e) => e.ownerId === s.ownerId && e.pos.roomName === s.pos.roomName);
+        const energyStructures = roomExts.length > 0 && rng() < 0.6
+          ? [...roomExts.slice().reverse().map((e) => e.id), s.id]
+          : undefined;
+        const totalEnergy = (s.store.energy ?? 0) + roomExts.reduce((sum, e) => sum + (e.store.energy ?? 0), 0);
+        const body = totalEnergy >= 650 && rng() < 0.25 ? ["claim", "move"] : ["move", "carry", "work"];
+        push(s.ownerId!, "spawn_creep", s.id, {
+          name: `fc_${world.time}_${s.id.slice(-3)}`,
+          body,
+          ...(energyStructures ? { energyStructures } : {}),
+        });
       }
     } else if (s.structureType === "rampart" && s.ownerId && rng() < 0.55) {
       push(s.ownerId, "rampart_set_public", s.id, { isPublic: rng() < 0.5 });
@@ -355,6 +391,16 @@ function generateRandomIntentsForTick(
           push(s.ownerId, "lab_boost", s.id, { creepId: cr.id, bodyPartsCount: count });
         }
       }
+    } else if (s.structureType === "factory" && s.ownerId && (s.cooldown ?? 0) <= 0 && rng() < 0.75) {
+      if (s.level === 1) {
+        push(s.ownerId, "factory_produce", s.id, { resourceType: "switch" });
+      } else if ((s.store.U ?? 0) >= 500 && (s.store.energy ?? 0) >= 200) {
+        push(s.ownerId, "factory_produce", s.id, { resourceType: "utrium_bar" });
+      }
+    } else if (s.structureType === "observer" && s.ownerId && rng() < 0.75) {
+      push(s.ownerId, "observe_room", s.id, { roomName: rng() < 0.5 ? "W0N1" : "W15N1" });
+    } else if (s.structureType === "powerSpawn" && s.ownerId && (s.store.power ?? 0) >= 1 && (s.store.energy ?? 0) >= 50 && rng() < 0.8) {
+      push(s.ownerId, "process_power", s.id, {});
     } else if (s.structureType === "terminal" && s.ownerId && rng() < 0.75) {
       const dstRoom = s.pos.roomName === "W1N1" ? "W0N1" : "W1N1";
       const resKeys = Object.keys(s.store).filter((k) => (s.store[k] ?? 0) > 0);
@@ -384,10 +430,18 @@ function generateRandomIntentsForTick(
 
   for (const pc of Object.values(world.powerCreeps)) {
     if (!pc.pos) continue;
-    const rn = pc.pos.roomName;
+    const pcPos = pc.pos;
+    const rn = pcPos.roomName;
     const ctrl = ctrls.find((c) => c.pos.roomName === rn);
-    if (ctrl && !ctrl.isPowerEnabled && posRange(pc.pos.x, pc.pos.y, ctrl.pos.x, ctrl.pos.y) <= 1 && rng() < 0.5) {
+    if (ctrl && !ctrl.isPowerEnabled && posRange(pcPos.x, pcPos.y, ctrl.pos.x, ctrl.pos.y) <= 1 && rng() < 0.5) {
       push(pc.ownerId, "pc_enable_room", pc.id, { targetId: ctrl.id });
+      continue;
+    }
+    const renewTarget = [...powerSpawns, ...powerBanks].find(
+      (t) => t.pos.roomName === rn && posRange(pcPos.x, pcPos.y, t.pos.x, t.pos.y) <= 1,
+    );
+    if (renewTarget && rng() < 0.25) {
+      push(pc.ownerId, "pc_renew", pc.id, { targetId: renewTarget.id });
       continue;
     }
     const candidates: Array<{ power: number; targetId?: string }> = [];
@@ -401,6 +455,37 @@ function generateRandomIntentsForTick(
       if (sp.pos.roomName === rn && posRange(pc.pos.x, pc.pos.y, sp.pos.x, sp.pos.y) <= 3) {
         if (pc.powers[C.PWR_OPERATE_SPAWN]) candidates.push({ power: C.PWR_OPERATE_SPAWN, targetId: sp.id });
         if (pc.powers[C.PWR_DISRUPT_SPAWN]) candidates.push({ power: C.PWR_DISRUPT_SPAWN, targetId: sp.id });
+      }
+    }
+    for (const fac of factories) {
+      if (fac.pos.roomName === rn && posRange(pc.pos.x, pc.pos.y, fac.pos.x, fac.pos.y) <= 3) {
+        if (pc.powers[C.PWR_OPERATE_FACTORY]) candidates.push({ power: C.PWR_OPERATE_FACTORY, targetId: fac.id });
+      }
+    }
+    for (const ps of powerSpawns) {
+      if (ps.pos.roomName === rn && posRange(pc.pos.x, pc.pos.y, ps.pos.x, ps.pos.y) <= 3) {
+        if (pc.powers[C.PWR_OPERATE_POWER]) candidates.push({ power: C.PWR_OPERATE_POWER, targetId: ps.id });
+      }
+    }
+    for (const obs of observers) {
+      if (obs.pos.roomName === rn && posRange(pc.pos.x, pc.pos.y, obs.pos.x, obs.pos.y) <= 3) {
+        if (pc.powers[C.PWR_OPERATE_OBSERVER]) candidates.push({ power: C.PWR_OPERATE_OBSERVER, targetId: obs.id });
+      }
+    }
+    for (const st of storages) {
+      if (st.pos.roomName === rn && posRange(pc.pos.x, pc.pos.y, st.pos.x, st.pos.y) <= 3) {
+        if (pc.powers[C.PWR_OPERATE_EXTENSION]) candidates.push({ power: C.PWR_OPERATE_EXTENSION, targetId: st.id });
+      }
+    }
+    for (const src of sources) {
+      if (src.pos.roomName === rn && posRange(pc.pos.x, pc.pos.y, src.pos.x, src.pos.y) <= 3) {
+        if (pc.powers[C.PWR_DISRUPT_SOURCE]) candidates.push({ power: C.PWR_DISRUPT_SOURCE, targetId: src.id });
+        if (pc.powers[C.PWR_REGEN_SOURCE]) candidates.push({ power: C.PWR_REGEN_SOURCE, targetId: src.id });
+      }
+    }
+    for (const mn of minerals) {
+      if (mn.pos.roomName === rn && posRange(pc.pos.x, pc.pos.y, mn.pos.x, mn.pos.y) <= 3) {
+        if (pc.powers[C.PWR_REGEN_MINERAL]) candidates.push({ power: C.PWR_REGEN_MINERAL, targetId: mn.id });
       }
     }
     for (const w of wallsAndRamparts) {
@@ -579,7 +664,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
     let swapIds: { a: string; b: string; c: string } | null = null;
     let pullTickIntents: Array<Array<{ factionId: string; kind: string; actorId: string; args: Record<string, any> }>> | null = null;
 
-    if (archetype < 0.06) {
+    if (archetype < 0.05) {
       // Border crossing archetype (M1, M2, M3): creeps on/beside W1N1:48/49 & W0N1:0/1
       spawnCreepRecord(fastWorld, {
         name: "b_exit", ownerId: "blue", pos: { x: 48, y: 25, roomName: "W1N1" },
@@ -589,7 +674,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         name: "r_exit", ownerId: "red", pos: { x: 1, y: 25, roomName: "W0N1" },
         body: ["move"],
       });
-    } else if (archetype >= 0.06 && archetype < 0.11) {
+    } else if (archetype >= 0.05 && archetype < 0.10) {
       // Review 9 Fault 1 archetype: indestructible & special objects in attack/ranged/mass/dismantle/tower/nuke range
       fastWorld.config.enableKeepers = true;
       for (let y = 13; y <= 18; y++) {
@@ -663,8 +748,10 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
           ownerId: "red", timeToLand: 1,
         };
       }
-    } else if (archetype < 0.17 && ctrlLevel === 8) {
+    } else if (archetype >= 0.10 && archetype < 0.13) {
       // L3 archetype: 3x 15-WORK upgraders beside RCL 8 controller
+      fastWorld.structures["ctrl1"].level = 8;
+      fastWorld.structures["ctrl1"].progressTotal = 0;
       for (let u = 0; u < 3; u++) {
         const up = pickFree("W1N1", t1, Math.max(0, ctrlPos.x - 2), Math.min(49, ctrlPos.x + 2), Math.max(0, ctrlPos.y - 2), Math.min(49, ctrlPos.y + 2));
         const cr = spawnCreepRecord(fastWorld, {
@@ -673,7 +760,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         });
         cr.store.energy = 50;
       }
-    } else if (archetype >= 0.17 && archetype < 0.21) {
+    } else if (archetype >= 0.15 && archetype < 0.19) {
       // Swap priority archetype (M5): slow A & B swap while faster C contests B's tile
       t1[30 * 50 + 30] = 0;
       t1[30 * 50 + 31] = 0;
@@ -682,7 +769,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       const swB = spawnCreepRecord(fastWorld, { name: "swB", ownerId: "blue", pos: { x: 31, y: 30, roomName: "W1N1" }, body: ["move"] });
       const swC = spawnCreepRecord(fastWorld, { name: "swC", ownerId: "blue", pos: { x: 31, y: 31, roomName: "W1N1" }, body: ["move", "move"] });
       swapIds = { a: swA.id, b: swB.id, c: swC.id };
-    } else if (archetype >= 0.21 && archetype < 0.30) {
+    } else if (archetype >= 0.19 && archetype < 0.26) {
       // Group 1 squad fight archetype (C5, C6, C7, L6): boosted 50-part squads, towers on both sides, ramparts
       if (!fastWorld.structures["tw1"]) {
         fastWorld.structures["tw1"] = {
@@ -721,7 +808,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       if (rng() < 0.15) {
         fastWorld.structures["ctrl1"].safeMode = 50;
       }
-    } else if (archetype >= 0.30 && archetype < 0.39) {
+    } else if (archetype >= 0.26 && archetype < 0.33) {
       // Group 2 Keeper Lair + Source Keeper archetype (N1, N2 including active respawn countdown 1..20t)
       fastWorld.config.enableKeepers = true;
       const lairVariant = rng();
@@ -760,7 +847,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
           body: ["tough", "move"],
         });
       }
-    } else if (archetype >= 0.39 && archetype < 0.43) {
+    } else if (archetype >= 0.33 && archetype < 0.36) {
       // Group 2 Level 0 Invader Core archetype (N4)
       fastWorld.config.enableInvaders = true;
       delete fastWorld.structures["sp1"];
@@ -773,7 +860,95 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         pos: { x: 14, y: 14, roomName: "W1N1" }, hits: 100000, hitsMax: 100000, store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
       };
       spawnCreepRecord(fastWorld, { name: "b_obs", ownerId: "blue", pos: { x: 20, y: 20, roomName: "W1N1" }, body: ["move"] });
-    } else if (archetype >= 0.43 && archetype < 0.52) {
+    } else if (archetype >= 0.36 && archetype < 0.40) {
+      // N5 Stronghold L4/L5 deterministic subset: collapse timer, invaderCore.spawning, tower refill (chance=1)
+      fastWorld.config.enableInvaders = true;
+      ticks = Math.max(ticks, 5);
+      for (let y = 22; y <= 28; y++) {
+        for (let x = 22; x <= 28; x++) t1[y * 50 + x] = 0;
+      }
+      for (const [sid, st] of Object.entries(fastWorld.structures)) {
+        if (sid === "ctrl1") continue;
+        if (st.pos.roomName === "W1N1" && st.pos.x >= 22 && st.pos.x <= 28 && st.pos.y >= 22 && st.pos.y <= 28) {
+          delete fastWorld.structures[sid];
+        }
+      }
+      const shLvl = rng() < 0.5 ? 4 : 5;
+      const collapseT = Math.floor(rng() * 4);
+      const ctrl = fastWorld.structures["ctrl1"];
+      ctrl.ownerId = "Invader";
+      ctrl.level = 8;
+      ctrl.progress = 0;
+      ctrl.progressTotal = 0;
+      ctrl.ticksToDowngrade = 150000;
+      ctrl.effects = [{ effect: C.EFFECT_INVULNERABILITY, ticksRemaining: 100 }];
+      const spawningDef = {
+        name: "sh_def",
+        needTime: 6,
+        remainingTime: 5,
+        body: ["attack", "move"],
+        ownerId: "Invader",
+        cost: 0,
+      };
+      fastWorld.structures["core_sh"] = {
+        id: "core_sh",
+        structureType: "invaderCore",
+        ownerId: "Invader",
+        level: shLvl,
+        strongholdId: "sh1",
+        strongholdBehavior: shLvl === 4 ? "bunker4" : "bunker5",
+        pos: { x: 25, y: 25, roomName: "W1N1" },
+        hits: 100000,
+        hitsMax: 100000,
+        store: { energy: 5000 },
+        storeCapacity: 0,
+        ticksToDecay: 50000,
+        spawning: spawningDef,
+        effects: [{ effect: C.EFFECT_COLLAPSE_TIMER, ticksRemaining: collapseT }],
+        notifyWhenAttacked: true,
+      };
+      spawnCreepRecord(fastWorld, {
+        name: "sh_def",
+        ownerId: "Invader",
+        pos: { x: 25, y: 25, roomName: "W1N1" },
+        body: ["attack", "move"],
+        spawning: true,
+        strongholdId: "sh1",
+      });
+      fastWorld.structures["tw_sh"] = {
+        id: "tw_sh",
+        structureType: "tower",
+        ownerId: "Invader",
+        strongholdId: "sh1",
+        pos: { x: 26, y: 25, roomName: "W1N1" },
+        hits: C.TOWER_HITS,
+        hitsMax: C.TOWER_HITS,
+        store: { energy: 400 },
+        storeCapacity: C.TOWER_CAPACITY,
+        effects: [{ effect: C.EFFECT_COLLAPSE_TIMER, ticksRemaining: collapseT }],
+        notifyWhenAttacked: true,
+      };
+      fastWorld.structures["r_sh"] = {
+        id: "r_sh",
+        structureType: "rampart",
+        ownerId: "Invader",
+        strongholdId: "sh1",
+        pos: { x: 25, y: 25, roomName: "W1N1" },
+        hits: 100000,
+        hitsMax: 100000,
+        store: {},
+        storeCapacity: 0,
+        isPublic: false,
+        effects: [{ effect: C.EFFECT_COLLAPSE_TIMER, ticksRemaining: collapseT }],
+        notifyWhenAttacked: true,
+      };
+      spawnCreepRecord(fastWorld, {
+        name: "sh_foe",
+        ownerId: "blue",
+        pos: { x: 23, y: 25, roomName: "W1N1" },
+        body: ["move", "attack"],
+      });
+    } else if (archetype >= 0.40 && archetype < 0.47) {
       // M8 Pull archetype: chain of 2, chain of 3, and border pull across W1N1 <-> W0N1
       const pVar = rng();
       if (pVar < 0.34) {
@@ -848,7 +1023,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         ];
         pullTickIntents = [t0, t1Intents, t2Intents];
       }
-    } else if (archetype >= 0.52 && archetype < 0.61) {
+    } else if (archetype >= 0.47 && archetype < 0.54) {
       // Review 2.1 & 2.4 archetype: recycle_creep, remove_site (progress > 1), no-CARRY harvest overflow,
       // expiring tombstone onto existing ground pile, and short TTL (1..20t) death
       if (!fastWorld.structures["sp1"]) {
@@ -904,7 +1079,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         body: [...Array(10).fill("claim"), ...Array(10).fill("heal")],
       });
       heavy.ticksToLive = 1 + Math.floor(rng() * 3);
-    } else if (archetype >= 0.61 && archetype < 0.79) {
+    } else if (archetype >= 0.54 && archetype < 0.70) {
       // Commit 2 siege-limits archetype: S1, S2, S4, S5, L4 (level-up, level-down, safeMode threshold), L5
       fastWorld.config.enableDecay = true;
       const sub = rng();
@@ -1034,7 +1209,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
           };
         }
       }
-    } else if (archetype >= 0.79 && archetype < 0.83) {
+    } else if (archetype >= 0.70 && archetype < 0.74) {
       // C8 nuke archetype: ready RCL 8 nuker + incoming nuke (timeToLand 1..3), rampart overflow, PWR_FORTIFY, safeMode, wipe targets
       ticks = Math.max(ticks, 4);
       const ctrl = fastWorld.structures["ctrl1"];
@@ -1104,7 +1279,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         id: "nuke0", pos: { x: 20, y: 20, roomName: "W1N1" }, launchRoomName: "W0N1",
         ownerId: "red", timeToLand: 1 + Math.floor(rng() * 3),
       };
-    } else if (archetype >= 0.83 && archetype < 0.88) {
+    } else if (archetype >= 0.74 && archetype < 0.79) {
       // Step 6: Labs boostCreep & unboostCreep (reverse order, costs, mineral depletion, mineral drop, cooldown)
       fastWorld.config.enableDecay = true;
       fastWorld.structures["ctrl1"].level = 8;
@@ -1128,7 +1303,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         boosts: rng() < 0.5 ? { work: "LH", carry: "KH" } : undefined,
       });
       cr.store.energy = rng() < 0.5 ? 25 : 0;
-    } else if (archetype >= 0.88 && archetype < 0.93) {
+    } else if (archetype >= 0.79 && archetype < 0.84) {
       // Step 6: Links transferEnergy & Terminal send across W1N1 <-> W0N1
       fastWorld.structures["ctrl1"].level = 8;
       t1[20 * 50 + 20] = 0; t1[20 * 50 + 30] = 0; t1[22 * 50 + 22] = 0; t2[22 * 50 + 22] = 0;
@@ -1166,7 +1341,7 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         store: { energy: rng() < 0.35 ? C.TERMINAL_CAPACITY - 100 - Math.floor(rng() * 500) : 10000 },
         storeCapacity: C.TERMINAL_CAPACITY, cooldown: 0, effects: [], notifyWhenAttacked: true,
       };
-    } else if (archetype >= 0.93) {
+    } else if (archetype >= 0.84 && archetype < 0.90) {
       // Step 6: PowerCreep enableRoom + 6 powers (OPERATE/DISRUPT_TOWER, FORTIFY, SHIELD, DISRUPT/OPERATE_SPAWN)
       ticks = Math.max(ticks, 5);
       for (let y = 18; y <= 22; y++) {
@@ -1237,6 +1412,221 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
         name: "pc_foe", ownerId: "red", pos: { x: 22, y: 21, roomName: "W1N1" },
         body: ["tough", "work", "work", "attack", "move"],
       });
+    } else if (archetype >= 0.90 && archetype < 0.94) {
+      // S6 + N6: source disrupt/regen, mineral regen + extractor cooldown, deposit harvest/decay, portal decay, powerBank hitback/decay
+      ticks = Math.max(ticks, 5);
+      fastWorld.config.enableDecay = true;
+      fastWorld.structures["ctrl1"].level = 8;
+      for (let y = 19; y <= 25; y++) {
+        for (let x = 19; x <= 29; x++) t1[y * 50 + x] = 0;
+      }
+      for (const [sid, st] of Object.entries(fastWorld.structures)) {
+        if (sid === "ctrl1") continue;
+        if (st.pos.roomName === "W1N1" && st.pos.x >= 19 && st.pos.x <= 29 && st.pos.y >= 19 && st.pos.y <= 25) {
+          delete fastWorld.structures[sid];
+        }
+      }
+      fastWorld.sources["src1"] = {
+        id: "src1",
+        pos: { x: 20, y: 20, roomName: "W1N1" },
+        energy: 2500,
+        energyCapacity: C.SOURCE_ENERGY_CAPACITY,
+        regenActive: true,
+        ticksToRegeneration: 10 + Math.floor(rng() * 16),
+        effects: rng() < 0.5
+          ? [{ effect: C.PWR_DISRUPT_SOURCE, level: 1 + Math.floor(rng() * 5), ticksRemaining: 8 }]
+          : [{ effect: C.PWR_REGEN_SOURCE, level: 1 + Math.floor(rng() * 5), ticksRemaining: 30 }],
+      };
+      const minEmpty = rng() < 0.5;
+      fastWorld.minerals["min1"] = {
+        id: "min1",
+        pos: { x: 23, y: 20, roomName: "W1N1" },
+        mineralType: "H",
+        mineralAmount: minEmpty ? 0 : 100,
+        density: 1 + Math.floor(rng() * 4),
+        regenActive: minEmpty,
+        ticksToRegeneration: minEmpty ? 1 + Math.floor(rng() * 4) : C.MINERAL_REGEN_TIME,
+        effects: !minEmpty && rng() < 0.5
+          ? [{ effect: C.PWR_REGEN_MINERAL, level: 1 + Math.floor(rng() * 5), ticksRemaining: 20 }]
+          : [],
+      };
+      fastWorld.structures["ext_min1"] = {
+        id: "ext_min1",
+        structureType: "extractor",
+        ownerId: "blue",
+        pos: { x: 23, y: 20, roomName: "W1N1" },
+        hits: C.EXTRACTOR_HITS,
+        hitsMax: C.EXTRACTOR_HITS,
+        store: {},
+        storeCapacity: 0,
+        cooldown: 0,
+        effects: [],
+        notifyWhenAttacked: true,
+      };
+      spawnCreepRecord(fastWorld, {
+        name: "s6_m", ownerId: "blue", pos: { x: 23, y: 21, roomName: "W1N1" },
+        body: ["work", "work", "carry", "move"],
+      });
+      fastWorld.deposits["dep1"] = {
+        id: "dep1",
+        pos: { x: 25, y: 20, roomName: "W1N1" },
+        depositType: "silicon",
+        harvested: 10,
+        cooldown: 0,
+        lastCooldown: 0,
+        ticksToDecay: 1 + Math.floor(rng() * 25),
+      };
+      spawnCreepRecord(fastWorld, {
+        name: "n6_d", ownerId: "blue", pos: { x: 25, y: 21, roomName: "W1N1" },
+        body: ["work", "work", "carry", "move"],
+      });
+      fastWorld.structures["port1"] = {
+        id: "port1",
+        structureType: "portal",
+        pos: { x: 27, y: 20, roomName: "W1N1" },
+        hits: 0,
+        hitsMax: 0,
+        store: {},
+        storeCapacity: 0,
+        destination: { x: 25, y: 25, roomName: "W0N1" },
+        ticksToDecay: Math.floor(rng() * 3),
+        effects: [],
+        notifyWhenAttacked: true,
+      };
+      fastWorld.structures["port_wall"] = {
+        id: "port_wall",
+        structureType: "constructedWall",
+        pos: { x: 28, y: 21, roomName: "W1N1" },
+        hits: 1000,
+        hitsMax: C.WALL_HITS_MAX,
+        store: {},
+        storeCapacity: 0,
+        effects: [],
+        notifyWhenAttacked: true,
+      };
+      fastWorld.structures["pb1"] = {
+        id: "pb1",
+        structureType: "powerBank",
+        pos: { x: 22, y: 23, roomName: "W1N1" },
+        hits: 50000,
+        hitsMax: C.POWER_BANK_HITS,
+        power: 5000,
+        store: { power: 5000 },
+        storeCapacity: 0,
+        ticksToDecay: 1 + Math.floor(rng() * 6),
+        effects: [],
+        notifyWhenAttacked: true,
+      };
+      spawnCreepRecord(fastWorld, {
+        name: "n6_att", ownerId: "blue", pos: { x: 21, y: 23, roomName: "W1N1" },
+        body: ["tough", "tough", "attack", "attack", "move"],
+      });
+    } else if (archetype >= 0.94 && archetype < 0.97) {
+      // L1 + L2: custom energyStructures spawn ordering, renew boost stripping + excess drop, CLAIM non-renewable check
+      ticks = Math.max(ticks, 5);
+      fastWorld.structures["ctrl1"].level = 8;
+      for (let y = 19; y <= 23; y++) {
+        for (let x = 19; x <= 27; x++) t1[y * 50 + x] = 0;
+      }
+      for (const [sid, st] of Object.entries(fastWorld.structures)) {
+        if (sid === "ctrl1") continue;
+        if (st.pos.roomName === "W1N1" && st.pos.x >= 19 && st.pos.x <= 27 && st.pos.y >= 19 && st.pos.y <= 23) {
+          delete fastWorld.structures[sid];
+        }
+      }
+      fastWorld.structures["sp1"] = {
+        id: "sp1", structureType: "spawn", ownerId: "blue", name: "Spawn1",
+        pos: { x: 20, y: 20, roomName: "W1N1" }, hits: C.SPAWN_HITS, hitsMax: C.SPAWN_HITS,
+        store: { energy: 300 }, storeCapacity: C.SPAWN_ENERGY_CAPACITY, effects: [], notifyWhenAttacked: true,
+      };
+      fastWorld.structures["ext_l1_1"] = {
+        id: "ext_l1_1", structureType: "extension", ownerId: "blue",
+        pos: { x: 24, y: 20, roomName: "W1N1" }, hits: C.EXTENSION_HITS, hitsMax: C.EXTENSION_HITS,
+        store: { energy: 100 }, storeCapacity: 200, effects: [], notifyWhenAttacked: true,
+      };
+      fastWorld.structures["ext_l1_2"] = {
+        id: "ext_l1_2", structureType: "extension", ownerId: "blue",
+        pos: { x: 26, y: 20, roomName: "W1N1" }, hits: C.EXTENSION_HITS, hitsMax: C.EXTENSION_HITS,
+        store: { energy: 100 }, storeCapacity: 200, effects: [], notifyWhenAttacked: true,
+      };
+      const boosted = spawnCreepRecord(fastWorld, {
+        name: "l1_c", ownerId: "blue", pos: { x: 21, y: 20, roomName: "W1N1" },
+        body: ["carry", "work", "move"],
+        boosts: { carry: "KH", work: "LH" },
+        ticksToLive: 800,
+      });
+      boosted.store.energy = 100;
+      spawnCreepRecord(fastWorld, {
+        name: "l2_c", ownerId: "blue", pos: { x: 20, y: 21, roomName: "W1N1" },
+        body: ["claim", "move"],
+        ticksToLive: 300,
+      });
+    } else if (archetype >= 0.97) {
+      // S8: factory (leveled + PWR_OPERATE_FACTORY), powerSpawn (PWR_OPERATE_POWER), observer, storage, PWR_OPERATE_EXTENSION
+      ticks = Math.max(ticks, 5);
+      fastWorld.structures["ctrl1"].level = 8;
+      fastWorld.structures["ctrl1"].isPowerEnabled = true;
+      for (let y = 19; y <= 24; y++) {
+        for (let x = 19; x <= 24; x++) t1[y * 50 + x] = 0;
+      }
+      for (const [sid, st] of Object.entries(fastWorld.structures)) {
+        if (sid === "ctrl1") continue;
+        if (st.pos.roomName === "W1N1" && st.pos.x >= 19 && st.pos.x <= 24 && st.pos.y >= 19 && st.pos.y <= 24) {
+          delete fastWorld.structures[sid];
+        }
+      }
+      const hasFacLevel = rng() < 0.7;
+      fastWorld.structures["fac1"] = {
+        id: "fac1", structureType: "factory", ownerId: "blue",
+        level: hasFacLevel ? 1 : undefined,
+        pos: { x: 20, y: 20, roomName: "W1N1" }, hits: C.FACTORY_HITS, hitsMax: C.FACTORY_HITS,
+        store: { wire: 100, oxidant: 200, utrium_bar: 100, U: 1000, energy: 2000 },
+        storeCapacity: C.FACTORY_CAPACITY, cooldown: 0,
+        effects: hasFacLevel && rng() < 0.5
+          ? [{ effect: C.PWR_OPERATE_FACTORY, level: 1, ticksRemaining: 10 }]
+          : [],
+        notifyWhenAttacked: true,
+      };
+      fastWorld.structures["ps1"] = {
+        id: "ps1", structureType: "powerSpawn", ownerId: "blue",
+        pos: { x: 21, y: 20, roomName: "W1N1" }, hits: C.POWER_SPAWN_HITS, hitsMax: C.POWER_SPAWN_HITS,
+        store: { power: 50, energy: 5000 },
+        storeCapacity: C.POWER_SPAWN_ENERGY_CAPACITY + C.POWER_SPAWN_POWER_CAPACITY,
+        effects: rng() < 0.7
+          ? [{ effect: C.PWR_OPERATE_POWER, level: 2, ticksRemaining: 10 }]
+          : [],
+        notifyWhenAttacked: true,
+      };
+      fastWorld.structures["obs1"] = {
+        id: "obs1", structureType: "observer", ownerId: "blue",
+        pos: { x: 22, y: 20, roomName: "W1N1" }, hits: C.OBSERVER_HITS, hitsMax: C.OBSERVER_HITS,
+        store: {}, storeCapacity: 0, effects: [], notifyWhenAttacked: true,
+      };
+      fastWorld.structures["stor1"] = {
+        id: "stor1", structureType: "storage", ownerId: "blue",
+        pos: { x: 20, y: 21, roomName: "W1N1" }, hits: C.STORAGE_HITS, hitsMax: C.STORAGE_HITS,
+        store: { energy: 50000 }, storeCapacity: C.STORAGE_CAPACITY, effects: [], notifyWhenAttacked: true,
+      };
+      fastWorld.structures["ext_s8"] = {
+        id: "ext_s8", structureType: "extension", ownerId: "blue",
+        pos: { x: 21, y: 21, roomName: "W1N1" }, hits: C.EXTENSION_HITS, hitsMax: C.EXTENSION_HITS,
+        store: { energy: 0 }, storeCapacity: 200, effects: [], notifyWhenAttacked: true,
+      };
+      fastWorld.powerCreeps["pc_s8"] = {
+        id: "pc_s8", name: "OpS8", ownerId: "blue", className: "operator", level: 25,
+        pos: { x: 21, y: 22, roomName: "W1N1" }, hits: 5000, hitsMax: 5000,
+        store: { ops: 300 }, storeCapacity: 500, ticksToLive: 1000, spawnCooldownTime: 0,
+        powers: {
+          [C.PWR_OPERATE_FACTORY]: { level: 1, cooldown: 0 },
+          [C.PWR_OPERATE_POWER]: { level: 2, cooldown: 0 },
+          [C.PWR_OPERATE_OBSERVER]: { level: 1, cooldown: 0 },
+          [C.PWR_OPERATE_EXTENSION]: { level: 1, cooldown: 0 },
+          [C.PWR_DISRUPT_SOURCE]: { level: 1, cooldown: 0 },
+          [C.PWR_REGEN_SOURCE]: { level: 1, cooldown: 0 },
+          [C.PWR_REGEN_MINERAL]: { level: 1, cooldown: 0 },
+        },
+        effects: [], notifyWhenAttacked: true,
+      };
     } else {
       const creepCount = 2 + Math.floor(rng() * 6);
       for (let k = 0; k < creepCount; k++) {
@@ -1289,6 +1679,9 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
       for (const t of Object.values(refWorld.tombstones)) activeRooms.add(t.pos.roomName);
       for (const ru of Object.values(refWorld.ruins)) activeRooms.add(ru.pos.roomName);
       for (const n of Object.values(refWorld.nukes)) activeRooms.add(n.pos.roomName);
+      for (const s of Object.values(refWorld.sources)) activeRooms.add(s.pos.roomName);
+      for (const m of Object.values(refWorld.minerals)) activeRooms.add(m.pos.roomName);
+      for (const d of Object.values(refWorld.deposits)) activeRooms.add(d.pos.roomName);
       for (const it of intentsCopy) {
         if (it.kind === "create_site" && refWorld.rooms[it.actorId]) activeRooms.add(it.actorId);
         if (it.kind === "launch_nuke" && it.args?.pos?.roomName && refWorld.rooms[it.args.pos.roomName]) {
@@ -1508,6 +1901,10 @@ export async function runFuzzSuite(opts: FuzzOptions): Promise<FuzzResult> {
             refWorld.ruins[fr.id] = match;
           }
         }
+      }
+      for (const fm of Object.values(fastWorld.minerals)) {
+        const rm = refWorld.minerals[fm.id];
+        if (rm && rm.density !== fm.density) rm.density = fm.density;
       }
     }
   }

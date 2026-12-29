@@ -120,6 +120,7 @@ export interface CreepState {
   roleHint?: string;
   lairId?: string;
   memorySourceId?: string;
+  strongholdId?: string;
 }
 
 export interface PowerCreepState {
@@ -135,6 +136,7 @@ export interface PowerCreepState {
   storeCapacity: number;
   ticksToLive: number;
   spawnCooldownTime: number;
+  deleteTime?: number;
   powers: Record<number, { level: number; cooldown: number }>;
   saying?: string;
   notifyWhenAttacked: boolean;
@@ -166,7 +168,7 @@ export interface StructureState {
 
   // Type-specific fields
   name?: string; // spawn
-  spawning?: SpawningState | null; // spawn
+  spawning?: SpawningState | null; // spawn, invaderCore
   level?: number; // controller, factory, invaderCore
   progress?: number; // controller
   progressTotal?: number; // controller
@@ -186,6 +188,14 @@ export interface StructureState {
   destination?: PosData; // portal
   power?: number; // powerBank
   spawnedCreepIds?: string[]; // keeperLair / invaderCore
+  observeRoom?: string | null; // observer
+  strongholdId?: string; // invaderCore & stronghold structures
+  templateName?: string; // invaderCore
+  strongholdBehavior?: string; // invaderCore
+  depositType?: string; // invaderCore
+  ticksToDeploy?: number; // invaderCore
+  hitsTarget?: number; // stronghold rampart
+  population?: Array<{ body: string; behavior: string }>; // invaderCore
 }
 
 export interface SourceState {
@@ -194,6 +204,7 @@ export interface SourceState {
   energy: number;
   energyCapacity: number;
   ticksToRegeneration: number;
+  regenActive?: boolean;
   effects: EffectState[];
 }
 
@@ -204,6 +215,7 @@ export interface MineralState {
   mineralAmount: number;
   density: number;
   ticksToRegeneration: number;
+  regenActive?: boolean;
   effects: EffectState[];
 }
 
@@ -283,6 +295,7 @@ export interface MarketOrderState {
   ownerId: string; // "npc" for seeded NPC liquidity
   amount: number;
   remainingAmount: number;
+  totalAmount?: number;
   price: number;
 }
 
@@ -959,17 +972,19 @@ export function spawnCreepRecord(
     ownerId: string;
     pos: PosData;
     body: string[];
-    boosts?: Record<string, string>;
+    boosts?: Record<string, string> | Array<string | undefined>;
     spawning?: boolean;
     roleHint?: string;
     lairId?: string;
+    strongholdId?: string;
+    ticksToLive?: number;
   },
 ): CreepState {
   const id = world.ids.nextId();
-  const body: BodyPartState[] = opts.body.map((type) => ({
+  const body: BodyPartState[] = opts.body.map((type, idx) => ({
     type,
     hits: 100,
-    boost: opts.boosts?.[type],
+    boost: Array.isArray(opts.boosts) ? opts.boosts[idx] : opts.boosts?.[type],
   }));
   const hitsMax = body.length * 100;
   const hasClaim = opts.body.includes("claim");
@@ -984,15 +999,29 @@ export function spawnCreepRecord(
     fatigue: 0,
     store: { energy: 0 },
     storeCapacity: calcCreepCarryCapacity(body),
-    ticksToLive: hasClaim ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME,
+    ticksToLive: opts.ticksToLive ?? (hasClaim ? C.CREEP_CLAIM_LIFE_TIME : C.CREEP_LIFE_TIME),
     spawning: Boolean(opts.spawning),
     notifyWhenAttacked: true,
     effects: [],
     roleHint: opts.roleHint,
     lairId: opts.lairId,
+    strongholdId: opts.strongholdId,
   };
   world.creeps[id] = creep;
   return creep;
+}
+
+export function updateFactionGpl(faction: FactionState, powerDelta: number): void {
+  const curBase = Math.pow(faction.gpl.level, C.POWER_LEVEL_POW) * C.POWER_LEVEL_MULTIPLY;
+  const totalPower = Math.max(0, curBase + faction.gpl.progress + powerDelta);
+  const level = Math.floor(Math.pow(totalPower / C.POWER_LEVEL_MULTIPLY, 1 / C.POWER_LEVEL_POW));
+  const base = Math.pow(level, C.POWER_LEVEL_POW) * C.POWER_LEVEL_MULTIPLY;
+  const next = Math.pow(level + 1, C.POWER_LEVEL_POW) * C.POWER_LEVEL_MULTIPLY;
+  faction.gpl = {
+    level,
+    progress: totalPower - base,
+    progressTotal: next - base,
+  };
 }
 
 // Match @screeps/engine src/utils.js:690-694 (used by labs/unboost-creep.js:47)

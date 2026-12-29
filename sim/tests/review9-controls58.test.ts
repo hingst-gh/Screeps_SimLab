@@ -561,7 +561,10 @@ module.exports.loop = function() {
       excl.rules.map((r: any) => r.id),
       EXCLUDED_RULES.map((r) => r.id),
     );
-    assert.deepEqual(excl.rules.map((r: any) => r.id), ["S6", "S8", "L1", "L2", "N5", "N6"]);
+    assert.deepEqual(excl.rules.map((r: any) => r.id), []);
+    assert.equal(all.counts.excluded, 0);
+    assert.equal(all.counts.done, 43);
+    assert.equal(all.counts.missing, 4);
 
     const missRes = runCli(["rules", "--state", "missing", "--json"]);
     assert.equal(missRes.status, 0, missRes.stderr);

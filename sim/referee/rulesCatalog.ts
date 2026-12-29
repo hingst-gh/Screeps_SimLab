@@ -48,13 +48,13 @@ export const RULES_CATALOG: readonly RuleCatalogEntry[] = [
   { id: "S3", section: "3.4 Structures", state: "done", summary: "Road/container decay timers, swamp/wall scaling, wearout after decay, and container drop" },
   { id: "S4", section: "3.4 Structures", state: "done", summary: "createConstructionSite enforces MAX_CONSTRUCTION_SITES, CONTROLLER_STRUCTURES, exits, walls, and overlap" },
   { id: "S5", section: "3.4 Structures", state: "done", summary: "Downgrade deactivates farthest structures by Chebyshev distance excluding inactive spawns/extensions" },
-  { id: "S6", section: "3.4 Structures", state: "excluded", summary: "source/mineral regen edge cases deferred to Phase 2", phase: "Should" },
+  { id: "S6", section: "3.4 Structures", state: "done", summary: "Source/mineral regen timers, PWR_DISRUPT_SOURCE, PWR_REGEN_SOURCE/MINERAL, pre-reroll density, extractor cooldown" },
   { id: "S7", section: "3.4 Structures", state: "done", summary: "Tombstone body energy refund, boost drop, container priority, and decay ordering" },
-  { id: "S8", section: "3.4 Structures", state: "excluded", summary: "market, factory, observer, power spawn full parity deferred", phase: "Later" },
+  { id: "S8", section: "3.4 Structures", state: "done", summary: "Market orders/deals, factory levels/operate, observer vision/operate, powerSpawn/GPL, and PowerCreep lifecycle" },
 
   // 3.5 Spawning, controllers, creeps' lives
-  { id: "L1", section: "3.5 Lifecycle", state: "excluded", summary: "spawn energyStructures ordering & renew/recycle boost removal deferred", phase: "Should" },
-  { id: "L2", section: "3.5 Lifecycle", state: "excluded", summary: "claimer 600t TTL & non-renewable check deferred to Phase 2", phase: "Should" },
+  { id: "L1", section: "3.5 Lifecycle", state: "done", summary: "spawnCreep energyStructures ordering/dedupe, renewCreep boost stripping + excess drop, recycleCreep" },
+  { id: "L2", section: "3.5 Lifecycle", state: "done", summary: "CLAIM creep 600t TTL at birth and non-renewable rejection in API and tickResolver" },
   { id: "L3", section: "3.5 Lifecycle", state: "done", summary: "RCL 8 controller caps upgrading at 15 energy per controller per tick total" },
   { id: "L4", section: "3.5 Lifecycle", state: "done", summary: "Downgrade retains 90% progress; attackController blocks safe mode and upgrading" },
   { id: "L5", section: "3.5 Lifecycle", state: "done", summary: "reserveController early-returns at 5000 without clamping; claimController enforces GCL" },
@@ -65,8 +65,8 @@ export const RULES_CATALOG: readonly RuleCatalogEntry[] = [
   { id: "N2", section: "3.6 NPCs", state: "done", summary: "Keeper lair starts exact 299-tick countdown on first damage and alternates keeper bodies" },
   { id: "N3", section: "3.6 NPCs", state: "done", summary: "Invader raid generator matches body choice, raid size bounds, SK rooms, and energy trigger" },
   { id: "N4", section: "3.6 NPCs", state: "done", summary: "Level 0 Invader core reserves unowned controller each tick up to CONTROLLER_RESERVE_MAX" },
-  { id: "N5", section: "3.6 NPCs", state: "excluded", summary: "Strongholds levels 1-5 deferred to Phase 2+", phase: "Later" },
-  { id: "N6", section: "3.6 NPCs", state: "excluded", summary: "Power banks, deposits, portals fine audit deferred to Phase 2+", phase: "Later" },
+  { id: "N5", section: "3.6 NPCs", state: "done", summary: "Strongholds levels 1-5 templates, deploy/collapse timers, spawning, tower refill, coreRewards ruin" },
+  { id: "N6", section: "3.6 NPCs", state: "done", summary: "Power bank hit-back/ruin/decay, deposit cooldown/decay reset, portal teleport & wall cleanup" },
 
   // 3.7 CPU and Memory
   { id: "U1", section: "3.7 CPU/Mem", state: "done", summary: "10 accepted move orders charge exactly 2.0 Game CPU in model mode" },

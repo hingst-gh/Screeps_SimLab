@@ -137,11 +137,13 @@ export function computeActiveRooms(world: WorldState): Set<string> {
           (s.upgradeBlocked ?? 0) > 0)) ||
       (keepersOn && s.structureType === "keeperLair") ||
       (invadersOn && s.structureType === "invaderCore") ||
+      s.ticksToDeploy !== undefined ||
       (decayOn &&
         (s.structureType === "road" ||
           s.structureType === "container" ||
           s.structureType === "rampart" ||
-          s.structureType === "powerBank"))
+          s.structureType === "powerBank" ||
+          s.structureType === "portal"))
     ) {
       active.add(rn);
     }
@@ -151,7 +153,7 @@ export function computeActiveRooms(world: WorldState): Set<string> {
     const s = world.sources[id];
     const rn = s.pos.roomName;
     if (active.has(rn)) continue;
-    if (s.energy < s.energyCapacity || (s.effects && s.effects.length > 0)) {
+    if (s.energy < s.energyCapacity || s.regenActive || (s.effects && s.effects.length > 0)) {
       active.add(rn);
     }
   }
@@ -159,7 +161,7 @@ export function computeActiveRooms(world: WorldState): Set<string> {
     const m = world.minerals[id];
     const rn = m.pos.roomName;
     if (active.has(rn)) continue;
-    if (m.mineralAmount <= 0 || (m.effects && m.effects.length > 0)) {
+    if (m.mineralAmount <= 0 || m.regenActive || (m.effects && m.effects.length > 0)) {
       active.add(rn);
     }
   }

@@ -243,6 +243,7 @@ export function createScreepsRealm(params: {
   // Dynamic object cache rebuilt each tick so identity matches within a tick.
   let wrappedObjects = new Map<string, any>();
   let wrappedRooms = new Map<string, any>();
+  let createdCreepNames = new Set<string>();
   let intentCountThisTick = 0;
   let intentCpuThisTick = 0;
 
@@ -704,19 +705,58 @@ export function createScreepsRealm(params: {
       return res === C.OK ? n : res;
     }
     spawnCreep(body: string[], name: string, opts: any = {}): number {
-      if (!this.my) return C.ERR_NOT_OWNER;
-      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
-      if (this.spawning) return C.ERR_BUSY;
-      if (!Array.isArray(body) || body.length === 0 || body.length > C.MAX_CREEP_SIZE) return C.ERR_INVALID_ARGS;
-      if (!name || typeof name !== "string") return C.ERR_INVALID_ARGS;
+      if (!name || typeof opts !== "object" || opts === null) return C.ERR_INVALID_ARGS;
+      name = String(name);
+      if (name.length > 100) return C.ERR_INVALID_ARGS;
       const world = getWorld();
+      if (createdCreepNames.has(name)) return C.ERR_NAME_EXISTS;
       for (const c of Object.values(world.creeps)) {
         if (c.name === name && c.ownerId === factionId) return C.ERR_NAME_EXISTS;
       }
+      const energyStructures: string[] | undefined = Array.isArray(opts.energyStructures)
+        ? Array.from(
+            new Set(
+              (opts.energyStructures as any[])
+                .map((s) => s?.id)
+                .filter((id): id is string => typeof id === "string"),
+            ),
+          )
+        : undefined;
+      let directions: number[] | undefined = opts.directions;
+      if (directions !== undefined) {
+        if (!Array.isArray(directions)) return C.ERR_INVALID_ARGS;
+        directions = [...new Set(directions.map((d: any) => Number(d)))];
+        if (
+          directions.length === 0 ||
+          !directions.every((d) => d >= 1 && d <= 8 && d === (d | 0))
+        ) {
+          return C.ERR_INVALID_ARGS;
+        }
+      }
+      if (!this.my) return C.ERR_NOT_OWNER;
+      if (this.spawning) return C.ERR_BUSY;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
+      if (!Array.isArray(body) || body.length === 0 || body.length > C.MAX_CREEP_SIZE) return C.ERR_INVALID_ARGS;
+      for (let i = 0; i < body.length; i++) {
+        if (!C.BODYPARTS_ALL.includes(body[i])) return C.ERR_INVALID_ARGS;
+      }
       const cost = calcBodyCost(body);
-      const stats = getRoomEnergyStats(world, this.pos.roomName, factionId);
-      if (stats.energyAvailable < cost) return C.ERR_NOT_ENOUGH_ENERGY;
+      let energyAvailable: number;
+      if (energyStructures) {
+        energyAvailable = 0;
+        for (const id of energyStructures) {
+          const s = world.structures[id];
+          if (!s || s.pos.roomName !== this.pos.roomName || s.ownerId !== factionId) continue;
+          if (s.structureType !== "spawn" && s.structureType !== "extension") continue;
+          if (!isStructureActive(world, s)) continue;
+          energyAvailable += s.store.energy ?? 0;
+        }
+      } else {
+        energyAvailable = getRoomEnergyStats(world, this.pos.roomName, factionId).energyAvailable;
+      }
+      if (energyAvailable < cost) return C.ERR_NOT_ENOUGH_ENERGY;
       if (opts.dryRun) return C.OK;
+      createdCreepNames.add(name);
       if (opts.memory) {
         const m = ensureMemory();
         if (!m.creeps) m.creeps = {};
@@ -725,18 +765,31 @@ export function createScreepsRealm(params: {
       emit("spawn_creep", this.id, {
         body: [...body],
         name,
-        directions: opts.directions,
-        energyStructures: Array.isArray(opts.energyStructures)
-          ? opts.energyStructures.map((s: any) => s.id)
-          : undefined,
+        directions,
+        energyStructures,
       });
       return C.OK;
     }
     renewCreep(target: any): number {
-      if (!this.my) return C.ERR_NOT_OWNER;
-      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
-      if (!target || !this.pos.isNearTo(target)) return C.ERR_NOT_IN_RANGE;
       if (this.spawning) return C.ERR_BUSY;
+      if (
+        !target ||
+        !target.id ||
+        !(target instanceof Creep) ||
+        target.spawning ||
+        !Array.isArray(target.body) ||
+        target.body.some((p: any) => p.type === C.CLAIM)
+      ) {
+        return C.ERR_INVALID_TARGET;
+      }
+      if (!this.my || !target.my) return C.ERR_NOT_OWNER;
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
+      if (!this.pos.isNearTo(target)) return C.ERR_NOT_IN_RANGE;
+      const bodyTypes = target.body.map((p: any) => p.type);
+      const cost = Math.ceil((C.SPAWN_RENEW_RATIO * calcBodyCost(bodyTypes)) / C.CREEP_SPAWN_TIME / bodyTypes.length);
+      if ((this.room?.energyAvailable ?? 0) < cost) return C.ERR_NOT_ENOUGH_ENERGY;
+      const effect = Math.floor((C.SPAWN_RENEW_RATIO * C.CREEP_LIFE_TIME) / C.CREEP_SPAWN_TIME / bodyTypes.length);
+      if ((target.ticksToLive ?? 0) + effect > C.CREEP_LIFE_TIME) return C.ERR_FULL;
       emit("renew_creep", this.id, { targetId: target.id });
       return C.OK;
     }
@@ -932,8 +985,12 @@ export function createScreepsRealm(params: {
   class StructureObserver extends OwnedStructure {
     observeRoom(roomName: string): number {
       if (!this.my) return C.ERR_NOT_OWNER;
+      if (typeof roomName !== "string" || !/^(W|E)\d+(S|N)\d+$/.test(roomName)) {
+        return C.ERR_INVALID_ARGS;
+      }
       if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
-      if (getRoomLinearDistance(this.pos.roomName, roomName) > C.OBSERVER_RANGE) {
+      const hasOp = this.effects.some((e) => e.effect === C.PWR_OPERATE_OBSERVER && e.ticksRemaining > 0);
+      if (!hasOp && getRoomLinearDistance(this.pos.roomName, roomName) > C.OBSERVER_RANGE) {
         return C.ERR_NOT_IN_RANGE;
       }
       emit("observe_room", this.id, { roomName });
@@ -960,10 +1017,19 @@ export function createScreepsRealm(params: {
         power: C.POWER_SPAWN_POWER_CAPACITY,
       });
     }
+    get energy() { return this.store.energy; }
+    get energyCapacity() { return C.POWER_SPAWN_ENERGY_CAPACITY; }
+    get power() { return this.store.power ?? 0; }
+    get powerCapacity() { return C.POWER_SPAWN_POWER_CAPACITY; }
     processPower(): number {
       if (!this.my) return C.ERR_NOT_OWNER;
       if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
-      if (this.store.energy < C.POWER_SPAWN_ENERGY_RATIO || (this.store.power ?? 0) < 1) {
+      let amount = 1;
+      const eff = this.effects.find((e) => e.effect === C.PWR_OPERATE_POWER && e.ticksRemaining > 0);
+      if (eff) {
+        amount += C.POWER_INFO[C.PWR_OPERATE_POWER]?.effect?.[(eff.level ?? 1) - 1] ?? 0;
+      }
+      if (this.power < amount || this.energy < amount * C.POWER_SPAWN_ENERGY_RATIO) {
         return C.ERR_NOT_ENOUGH_RESOURCES;
       }
       emit("process_power", this.id, {});
@@ -1097,25 +1163,37 @@ export function createScreepsRealm(params: {
 
   class StructureFactory extends OwnedStructure {
     cooldown: number;
-    level: number;
+    level: number | undefined;
     store: Store;
     constructor(s: StructureState, room: any) {
       super(s, room);
       this.cooldown = s.cooldown ?? 0;
-      this.level = s.level ?? 0;
+      this.level = s.level;
       this.store = new Store(s.store, C.FACTORY_CAPACITY);
     }
     produce(resourceType: string): number {
       if (!this.my) return C.ERR_NOT_OWNER;
-      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
       if (this.cooldown > 0) return C.ERR_TIRED;
       const recipe = C.COMMODITIES[resourceType];
       if (!recipe) return C.ERR_INVALID_ARGS;
-      if (recipe.level && recipe.level > 0 && this.level !== recipe.level) {
+      if (recipe.level && recipe.level != this.level) {
         return C.ERR_INVALID_TARGET;
+      }
+      if (!this.isActive()) return C.ERR_RCL_NOT_ENOUGH;
+      const raw = getWorld().structures[this.id];
+      if (recipe.level && (this.level ?? 0) > 0) {
+        const hasOp = raw?.effects?.some(
+          (e) => e.effect === C.PWR_OPERATE_FACTORY && e.level === recipe.level && e.ticksRemaining >= 0,
+        );
+        if (!hasOp) return C.ERR_BUSY;
       }
       for (const [comp, amt] of Object.entries(recipe.components)) {
         if ((this.store[comp] ?? 0) < (amt as number)) return C.ERR_NOT_ENOUGH_RESOURCES;
+      }
+      const cap = raw?.storeCapacity ?? 0;
+      const compSum = Object.values(recipe.components).reduce((a: number, b: any) => a + Number(b), 0);
+      if (!cap || sumStore(raw!.store) - compSum + (recipe.amount || 1) > cap) {
+        return C.ERR_FULL;
       }
       emit("factory_produce", this.id, { resourceType });
       return C.OK;
@@ -1126,11 +1204,13 @@ export function createScreepsRealm(params: {
     level: number;
     ticksToDeploy?: number;
     ticksToDecay?: number;
+    spawning: StructureSpawning | null;
     constructor(s: StructureState, room: any) {
       super(s, room);
       this.level = s.level ?? 0;
-      this.ticksToDeploy = undefined;
+      this.ticksToDeploy = s.ticksToDeploy;
       this.ticksToDecay = s.ticksToDecay;
+      this.spawning = s.spawning ? new StructureSpawning(s.spawning, this) : null;
     }
   }
 
@@ -1704,6 +1784,15 @@ export function createScreepsRealm(params: {
   }
 
   // ── PowerCreep ───────────────────────────────────────────────────────────
+  const calcFreePowerLevels = (): number => {
+    const world = getWorld();
+    const f = world.factions[factionId];
+    const gpl = f?.gpl.level ?? 0;
+    const ownPcs = Object.values(world.powerCreeps).filter((p) => p.ownerId === factionId);
+    const used = ownPcs.length + ownPcs.reduce((sum, p) => sum + p.level, 0);
+    return gpl - used;
+  };
+
   class PowerCreep extends RoomObject {
     id: string;
     name: string;
@@ -1716,6 +1805,7 @@ export function createScreepsRealm(params: {
     store: Store;
     ticksToLive?: number;
     spawnCooldownTime?: number;
+    deleteTime?: number;
     powers: Record<number, { level: number; cooldown: number }>;
     saying?: string;
     shard?: string;
@@ -1737,12 +1827,26 @@ export function createScreepsRealm(params: {
       this.hitsMax = pc.hitsMax;
       this.store = new Store(pc.store, pc.storeCapacity);
       this.ticksToLive = pc.pos ? pc.ticksToLive : undefined;
-      this.spawnCooldownTime = pc.spawnCooldownTime;
+      this.shard = pc.pos ? "simlab" : undefined;
+      this.deleteTime = pc.deleteTime || undefined;
+      this.spawnCooldownTime = !pc.pos && pc.spawnCooldownTime > world.time ? pc.spawnCooldownTime : undefined;
       this.powers = {};
       for (const [k, v] of Object.entries(pc.powers)) {
         this.powers[Number(k)] = { ...v };
       }
       this.saying = pc.saying;
+    }
+
+    static create(name: string, className: string): number {
+      if (!name || typeof name !== "string" || name.length > 100) return C.ERR_INVALID_ARGS;
+      if (calcFreePowerLevels() <= 0) return C.ERR_NOT_ENOUGH_RESOURCES;
+      const world = getWorld();
+      if (Object.values(world.powerCreeps).some((p) => p.ownerId === factionId && p.name === name)) {
+        return C.ERR_NAME_EXISTS;
+      }
+      if (!Object.values(C.POWER_CLASS).includes(className)) return C.ERR_INVALID_ARGS;
+      emit("pc_create", factionId, { name, className });
+      return C.OK;
     }
 
     get memory() {
@@ -1758,17 +1862,56 @@ export function createScreepsRealm(params: {
     }
 
     spawn(powerSpawn: any): number {
-      if (!this.my) return C.ERR_NOT_OWNER;
-      if (this.ticksToLive && this.ticksToLive > 0) return C.ERR_BUSY;
-      if (!powerSpawn?.id || powerSpawn.structureType !== "powerSpawn") return C.ERR_INVALID_TARGET;
+      if (this.room) return C.ERR_BUSY;
+      if (!(powerSpawn instanceof StructurePowerSpawn)) return C.ERR_INVALID_TARGET;
+      if (!this.my || !powerSpawn.my) return C.ERR_NOT_OWNER;
+      if (!powerSpawn.isActive()) return C.ERR_RCL_NOT_ENOUGH;
+      if (this.spawnCooldownTime) return C.ERR_TIRED;
       emit("pc_spawn", this.id, { powerSpawnId: powerSpawn.id });
       return C.OK;
     }
 
     renew(target: any): number {
       if (!this.my) return C.ERR_NOT_OWNER;
-      if (!target?.id || !this.pos.isNearTo(target)) return C.ERR_NOT_IN_RANGE;
+      if (!this.room) return C.ERR_BUSY;
+      if (!target?.id || (!(target instanceof StructurePowerBank) && !(target instanceof StructurePowerSpawn))) {
+        return C.ERR_INVALID_TARGET;
+      }
+      if (target instanceof StructurePowerSpawn && !target.isActive()) return C.ERR_RCL_NOT_ENOUGH;
+      if (!this.pos.isNearTo(target)) return C.ERR_NOT_IN_RANGE;
       emit("pc_renew", this.id, { targetId: target.id });
+      return C.OK;
+    }
+
+    upgrade(power: number): number {
+      if (!this.my) return C.ERR_NOT_OWNER;
+      if (calcFreePowerLevels() <= 0) return C.ERR_NOT_ENOUGH_RESOURCES;
+      if (this.level >= C.POWER_CREEP_MAX_LEVEL) return C.ERR_FULL;
+      const powerInfo = C.POWER_INFO[power];
+      if (!powerInfo || powerInfo.className !== this.className) return C.ERR_INVALID_ARGS;
+      const powerLevel = this.powers[power]?.level ?? 0;
+      if (powerLevel === 5) return C.ERR_FULL;
+      if (this.level < powerInfo.level[powerLevel]) return C.ERR_FULL;
+      emit("pc_upgrade", this.id, { power });
+      return C.OK;
+    }
+
+    delete(cancel?: boolean): number {
+      if (this.room) return C.ERR_BUSY;
+      if (!this.my) return C.ERR_NOT_OWNER;
+      emit("pc_delete", this.id, { cancel: Boolean(cancel) });
+      return C.OK;
+    }
+
+    rename(name: string): number {
+      if (this.room) return C.ERR_BUSY;
+      if (!this.my) return C.ERR_NOT_OWNER;
+      if (!name || typeof name !== "string" || name.length > 100) return C.ERR_INVALID_ARGS;
+      const world = getWorld();
+      if (Object.values(world.powerCreeps).some((p) => p.ownerId === factionId && p.name === name)) {
+        return C.ERR_NAME_EXISTS;
+      }
+      emit("pc_rename", this.id, { name });
       return C.OK;
     }
 
@@ -1859,6 +2002,7 @@ export function createScreepsRealm(params: {
     }
 
     suicide(): number {
+      if (!this.room) return C.ERR_BUSY;
       if (!this.my) return C.ERR_NOT_OWNER;
       emit("pc_suicide", this.id, {});
       return C.OK;
@@ -2325,6 +2469,7 @@ export function createScreepsRealm(params: {
     tickLimitExceeded = false;
     wrappedObjects = new Map();
     wrappedRooms = new Map();
+    createdCreepNames = new Set();
     intentCountThisTick = 0;
     intentCpuThisTick = 0;
 
@@ -2444,6 +2589,8 @@ export function createScreepsRealm(params: {
     for (const o of Object.values(world.marketOrders)) {
       if (o.ownerId === factionId) myOrders[o.id] = { ...o };
     }
+    let ordersCreatedThisTick = 0;
+    let dealsQueuedThisTick = 0;
     const market = wrapObj({
       credits: faction.credits,
       orders: myOrders,
@@ -2459,24 +2606,97 @@ export function createScreepsRealm(params: {
         const o = world.marketOrders[id];
         return o ? { ...o } : null;
       },
-      createOrder(params: any) {
-        emit("market_create_order", factionId, params);
+      createOrder(typeOrParams: any, resourceType?: string, price?: number, totalAmount?: number, roomName?: string) {
+        let type = typeOrParams;
+        let rt = resourceType;
+        let pr = price;
+        let ta = totalAmount;
+        let rn = roomName;
+        if (typeOrParams && typeof typeOrParams === "object") {
+          ({ type, resourceType: rt, price: pr, totalAmount: ta, roomName: rn } = typeOrParams);
+        }
+        if (!rt || !C.RESOURCES_ALL.includes(rt)) return C.ERR_INVALID_ARGS;
+        if (type !== C.ORDER_BUY && type !== C.ORDER_SELL) return C.ERR_INVALID_ARGS;
+        const parsedPrice = parseFloat(String(pr));
+        const parsedTotal = parseInt(String(ta), 10);
+        if (!Number.isFinite(parsedPrice) || parsedPrice <= 0 || !Number.isInteger(parsedTotal) || parsedTotal <= 0) {
+          return C.ERR_INVALID_ARGS;
+        }
+        if (parsedPrice * parsedTotal * C.MARKET_FEE > faction.credits) {
+          return C.ERR_NOT_ENOUGH_RESOURCES;
+        }
+        const hasTerm =
+          typeof rn === "string" &&
+          Object.values(world.structures).some(
+            (s) => s.structureType === "terminal" && s.pos.roomName === rn && s.ownerId === factionId,
+          );
+        if (!hasTerm) return C.ERR_NOT_OWNER;
+        if (Object.keys(myOrders).length + ordersCreatedThisTick >= C.MARKET_MAX_ORDERS) {
+          return C.ERR_FULL;
+        }
+        ordersCreatedThisTick++;
+        emit("market_create_order", factionId, {
+          type,
+          resourceType: rt,
+          price: parsedPrice,
+          totalAmount: parsedTotal,
+          roomName: rn,
+        });
         return C.OK;
       },
       cancelOrder(orderId: string) {
+        if (!myOrders[orderId]) return C.ERR_INVALID_ARGS;
         emit("market_cancel_order", factionId, { orderId });
         return C.OK;
       },
       changeOrderPrice(orderId: string, newPrice: number) {
-        emit("market_change_price", factionId, { orderId, newPrice });
+        const order = myOrders[orderId];
+        if (!order) return C.ERR_INVALID_ARGS;
+        const parsed = parseFloat(String(newPrice));
+        if (!Number.isFinite(parsed) || parsed <= 0) return C.ERR_INVALID_ARGS;
+        if (parsed > order.price && (parsed - order.price) * order.remainingAmount * C.MARKET_FEE > faction.credits) {
+          return C.ERR_NOT_ENOUGH_RESOURCES;
+        }
+        emit("market_change_price", factionId, { orderId, newPrice: parsed });
         return C.OK;
       },
       extendOrder(orderId: string, addAmount: number) {
-        emit("market_extend_order", factionId, { orderId, addAmount });
+        const order = myOrders[orderId];
+        if (!order) return C.ERR_INVALID_ARGS;
+        const parsed = parseInt(String(addAmount), 10);
+        if (!Number.isInteger(parsed) || parsed <= 0) return C.ERR_INVALID_ARGS;
+        if (order.price * parsed * C.MARKET_FEE > faction.credits) {
+          return C.ERR_NOT_ENOUGH_RESOURCES;
+        }
+        emit("market_extend_order", factionId, { orderId, addAmount: parsed });
         return C.OK;
       },
       deal(orderId: string, amount: number, yourRoomName?: string) {
-        emit("market_deal", factionId, { orderId, amount, yourRoomName });
+        const order = world.marketOrders[orderId];
+        if (!order || !order.active) return C.ERR_INVALID_ARGS;
+        const parsedAmt = parseInt(String(amount), 10);
+        if (!parsedAmt || parsedAmt <= 0) return C.ERR_INVALID_ARGS;
+        if (!yourRoomName) return C.ERR_INVALID_ARGS;
+        const term = Object.values(world.structures).find(
+          (s) => s.structureType === "terminal" && s.pos.roomName === yourRoomName && s.ownerId === factionId,
+        );
+        if (!term) return C.ERR_NOT_OWNER;
+        const transferCost = order.roomName ? calcTransactionCost(parsedAmt, yourRoomName, order.roomName) : 0;
+        if ((term.store.energy ?? 0) < transferCost) return C.ERR_NOT_ENOUGH_RESOURCES;
+        if ((term.cooldown ?? 0) > 0) return C.ERR_TIRED;
+        if (order.type === C.ORDER_BUY) {
+          if (order.resourceType !== C.RESOURCE_ENERGY) {
+            if ((term.store[order.resourceType] ?? 0) < parsedAmt) return C.ERR_NOT_ENOUGH_RESOURCES;
+          } else if ((term.store.energy ?? 0) < parsedAmt + transferCost) {
+            return C.ERR_NOT_ENOUGH_RESOURCES;
+          }
+        }
+        if (order.type === C.ORDER_SELL && faction.credits < parsedAmt * order.price) {
+          return C.ERR_NOT_ENOUGH_RESOURCES;
+        }
+        if (dealsQueuedThisTick >= 10) return C.ERR_FULL;
+        dealsQueuedThisTick++;
+        emit("market_deal", factionId, { orderId, amount: parsedAmt, yourRoomName });
         return C.OK;
       },
       getHistory() {
