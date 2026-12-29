@@ -45,8 +45,8 @@ describe("Review 11 Fault 4 — containmentLevel selectable measure", () => {
       };
       const resolved = await resolveScenarioSpec(baseSpec);
       const res = await runMatch(resolved);
-      assert.equal(res.measuredValues?.containmentLevel, null);
-      assert.equal(res.measuredValues?.containment_level, null);
+      assert.equal(res.measuredValues?.containmentLevel, "fast, shared context");
+      assert.equal(res.measuredValues?.containment_level, "fast, shared context");
 
       const dbA = join(dir, "a.sqlite");
       const dbB = join(dir, "b.sqlite");
@@ -59,7 +59,7 @@ describe("Review 11 Fault 4 — containmentLevel selectable measure", () => {
         },
         { dbPath: dbA, workers: 1, quiet: true },
       );
-      assert.equal(mA.rows[0].measures.containmentLevel, null);
+      assert.equal(mA.rows[0].measures.containmentLevel, "fast, shared context");
       const mB = await runMatrix(
         {
           name: "r11-f4-m",
@@ -69,10 +69,10 @@ describe("Review 11 Fault 4 — containmentLevel selectable measure", () => {
         },
         { dbPath: dbB, workers: 1, quiet: true },
       );
-      assert.equal(mB.rows[0].measures.containmentLevel, null);
+      assert.equal(mB.rows[0].measures.containmentLevel, "fast, shared context");
       const merged = runMatrixMerge([dbA, dbB], { outPath: join(dir, "merged.sqlite") });
       assert.equal(merged.rows.length, 2);
-      assert.equal(merged.rows[0].measures.containmentLevel, null);
+      assert.equal(merged.rows[0].measures.containmentLevel, "fast, shared context");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

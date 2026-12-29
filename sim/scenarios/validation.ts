@@ -367,6 +367,7 @@ const MATRIX_TOP_KEYS = new Set([
   "suite",
   "baseScenario",
   "axes",
+  "seeds",
   "measures",
   "groupBy",
   "maxTicks",
@@ -853,6 +854,28 @@ export function validateMatrixConfig(raw: unknown, rootPath = "matrix"): void {
             assertKnownKeys(val, MATRIX_AXIS_VALUE_KEYS, `${ap}.values[${j}]`);
           }
         }
+      }
+    }
+  }
+
+  if (raw.seeds !== undefined) {
+    if (!Array.isArray(raw.seeds) || raw.seeds.length === 0) {
+      throw new Error(`Invalid '${p("seeds")}': expected a non-empty array of integers`);
+    }
+    for (let i = 0; i < raw.seeds.length; i++) {
+      const sv = raw.seeds[i];
+      if (typeof sv !== "number" || !Number.isInteger(sv)) {
+        throw new Error(`Invalid '${p(`seeds[${i}]`)}': '${String(sv)}' (expected integer)`);
+      }
+    }
+    if (Array.isArray(raw.axes)) {
+      const conflict = raw.axes.find(
+        (a: any) => isPlainObject(a) && (a.name === "seed" || a.path === "seed"),
+      );
+      if (conflict) {
+        throw new Error(
+          `Conflicting matrix seed configuration: top-level '${p("seeds")}' cannot be combined with explicit seed axis '${String(conflict.name ?? conflict.path)}'`,
+        );
       }
     }
   }

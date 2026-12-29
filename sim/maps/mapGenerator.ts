@@ -522,6 +522,7 @@ export function clearRoomObjects(world: WorldState, roomName: string): void {
     room.eventLog = [];
     room.visuals = {};
     room.harvestedEnergyTotal = 0;
+    room.econBySeat = {};
   }
   invalidateRoomActivity(world);
 }

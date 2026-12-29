@@ -302,10 +302,13 @@ export class SimDatabase {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         run_id INTEGER NOT NULL,
         room_name TEXT NOT NULL,
+        seat_id TEXT NOT NULL DEFAULT '',
         owner_id TEXT NOT NULL,
         period_start INTEGER NOT NULL,
         period_end INTEGER NOT NULL,
         energy_harvested INTEGER NOT NULL,
+        energy_delivered INTEGER NOT NULL DEFAULT 0,
+        energy_picked_up INTEGER NOT NULL DEFAULT 0,
         spawn_energy_spent INTEGER NOT NULL,
         build_energy_spent INTEGER NOT NULL,
         upgrade_energy_spent INTEGER NOT NULL,
@@ -394,6 +397,18 @@ export class SimDatabase {
     );
     if (!rdCols.has("intents_json")) {
       this.db.exec("ALTER TABLE rule_diffs ADD COLUMN intents_json TEXT NOT NULL DEFAULT '[]';");
+    }
+    const reCols = new Set(
+      (this.db.prepare("PRAGMA table_info(room_economy_periods)").all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!reCols.has("seat_id")) {
+      this.db.exec("ALTER TABLE room_economy_periods ADD COLUMN seat_id TEXT NOT NULL DEFAULT '';");
+    }
+    if (!reCols.has("energy_delivered")) {
+      this.db.exec("ALTER TABLE room_economy_periods ADD COLUMN energy_delivered INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!reCols.has("energy_picked_up")) {
+      this.db.exec("ALTER TABLE room_economy_periods ADD COLUMN energy_picked_up INTEGER NOT NULL DEFAULT 0;");
     }
   }
 
@@ -538,10 +553,13 @@ export class SimDatabase {
     runId: number,
     rows: Array<{
       roomName: string;
+      seatId: string;
       ownerId: string;
       periodStart: number;
       periodEnd: number;
       energyHarvested: number;
+      energyDelivered: number;
+      energyPickedUp: number;
       spawnEnergySpent: number;
       buildEnergySpent: number;
       upgradeEnergySpent: number;
@@ -555,11 +573,12 @@ export class SimDatabase {
     if (rows.length === 0) return;
     const stmt = this.db.prepare(
       `INSERT INTO room_economy_periods (
-        run_id, room_name, owner_id, period_start, period_end,
-        energy_harvested, spawn_energy_spent, build_energy_spent,
+        run_id, room_name, seat_id, owner_id, period_start, period_end,
+        energy_harvested, energy_delivered, energy_picked_up,
+        spawn_energy_spent, build_energy_spent,
         upgrade_energy_spent, repair_energy_spent,
         storage_energy, storage_total, storage_contents_json, creep_count
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.db.exec("BEGIN");
     try {
@@ -567,10 +586,13 @@ export class SimDatabase {
         stmt.run(
           runId,
           r.roomName,
+          r.seatId ?? r.ownerId,
           r.ownerId,
           r.periodStart,
           r.periodEnd,
           r.energyHarvested,
+          r.energyDelivered ?? 0,
+          r.energyPickedUp ?? 0,
           r.spawnEnergySpent,
           r.buildEnergySpent,
           r.upgradeEnergySpent,
@@ -590,10 +612,13 @@ export class SimDatabase {
 
   getRoomEconomyPeriods(runId: number): Array<{
     roomName: string;
+    seatId: string;
     ownerId: string;
     periodStart: number;
     periodEnd: number;
     energyHarvested: number;
+    energyDelivered: number;
+    energyPickedUp: number;
     spawnEnergySpent: number;
     buildEnergySpent: number;
     upgradeEnergySpent: number;
@@ -605,13 +630,14 @@ export class SimDatabase {
   }> {
     const rows = this.db
       .prepare(
-        `SELECT room_name, owner_id, period_start, period_end,
-                energy_harvested, spawn_energy_spent, build_energy_spent,
+        `SELECT room_name, seat_id, owner_id, period_start, period_end,
+                energy_harvested, energy_delivered, energy_picked_up,
+                spawn_energy_spent, build_energy_spent,
                 upgrade_energy_spent, repair_energy_spent,
                 storage_energy, storage_total, storage_contents_json, creep_count
          FROM room_economy_periods
          WHERE run_id = ?
-         ORDER BY room_name, period_end`,
+         ORDER BY room_name, seat_id, period_end`,
       )
       .all(runId) as any[];
     return rows.map((r) => {
@@ -623,10 +649,13 @@ export class SimDatabase {
       }
       return {
         roomName: String(r.room_name),
+        seatId: String(r.seat_id || r.owner_id),
         ownerId: String(r.owner_id),
         periodStart: Number(r.period_start),
         periodEnd: Number(r.period_end),
         energyHarvested: Number(r.energy_harvested),
+        energyDelivered: Number(r.energy_delivered ?? 0),
+        energyPickedUp: Number(r.energy_picked_up ?? 0),
         spawnEnergySpent: Number(r.spawn_energy_spent),
         buildEnergySpent: Number(r.build_energy_spent),
         upgradeEnergySpent: Number(r.upgrade_energy_spent),
@@ -811,7 +840,17 @@ export function mergeMultipleDatabases(
   }
   const dst = new SimDatabase(outPath);
   const srcs = inPaths.map((p) => new SimDatabase(p));
-  const seenKeys = dst.getCompletedMatchKeys();
+  const dedupMatchKey = (mk: unknown, seed: unknown): string | null => {
+    if (typeof mk !== "string" || !mk) return null;
+    return /(?:^|\|)seed=/.test(mk) ? mk : `${mk}|seed=${seed ?? ""}`;
+  };
+  const seenKeys = new Set<string>();
+  for (const existing of dst.runRawReadOnlyQuery(
+    "SELECT match_key, seed FROM runs WHERE match_key IS NOT NULL AND match_key != ''",
+  )) {
+    const dk = dedupMatchKey(existing.match_key, existing.seed);
+    if (dk) seenKeys.add(dk);
+  }
   let experimentsCopied = 0;
   let runsCopied = 0;
   let duplicatesSkipped = 0;
@@ -838,7 +877,8 @@ export function mergeMultipleDatabases(
 
     const runs = src.runRawReadOnlyQuery("SELECT * FROM runs ORDER BY id ASC");
     for (const r of runs) {
-      if (r.match_key && seenKeys.has(r.match_key)) {
+      const dk = dedupMatchKey(r.match_key, r.seed);
+      if (dk && seenKeys.has(dk)) {
         duplicatesSkipped++;
         continue;
       }
@@ -854,7 +894,7 @@ export function mergeMultipleDatabases(
         experiment_id: newExpId,
         scenario_json: r.scenario_json ?? null,
       });
-      if (r.match_key) seenKeys.add(r.match_key);
+      if (dk) seenKeys.add(dk);
       runsCopied++;
 
       const ts = src.runRawReadOnlyQuery(`SELECT tick, metrics_json FROM run_timeseries WHERE run_id = ${Number(r.id)} ORDER BY id ASC`);
@@ -896,8 +936,9 @@ export function mergeMultipleDatabases(
         });
       }
       const econRows = src.runRawReadOnlyQuery(
-        `SELECT room_name, owner_id, period_start, period_end,
-                energy_harvested, spawn_energy_spent, build_energy_spent,
+        `SELECT room_name, seat_id, owner_id, period_start, period_end,
+                energy_harvested, energy_delivered, energy_picked_up,
+                spawn_energy_spent, build_energy_spent,
                 upgrade_energy_spent, repair_energy_spent,
                 storage_energy, storage_total, storage_contents_json, creep_count
          FROM room_economy_periods WHERE run_id = ${Number(r.id)} ORDER BY id ASC`,
@@ -910,10 +951,13 @@ export function mergeMultipleDatabases(
             try { storageContents = JSON.parse(er.storage_contents_json || "{}"); } catch { storageContents = {}; }
             return {
               roomName: String(er.room_name),
+              seatId: String(er.seat_id || er.owner_id),
               ownerId: String(er.owner_id),
               periodStart: Number(er.period_start),
               periodEnd: Number(er.period_end),
               energyHarvested: Number(er.energy_harvested),
+              energyDelivered: Number(er.energy_delivered ?? 0),
+              energyPickedUp: Number(er.energy_picked_up ?? 0),
               spawnEnergySpent: Number(er.spawn_energy_spent),
               buildEnergySpent: Number(er.build_energy_spent),
               upgradeEnergySpent: Number(er.upgrade_energy_spent),

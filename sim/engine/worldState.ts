@@ -386,17 +386,23 @@ export interface RoomStatusInfo {
   timestamp: number | null;
 }
 
+export interface RoomSeatEconCounters {
+  energyHarvested: number;
+  spawnEnergySpent: number;
+  buildEnergySpent: number;
+  upgradeEnergySpent: number;
+  repairEnergySpent: number;
+  energyDelivered: number;
+  energyPickedUp: number;
+}
+
 export interface RoomState {
   name: string;
   roomType: "normal" | "highway" | "sk" | "center";
   status?: RoomStatusInfo;
   terrain: Uint8Array; // 2500 bytes, indexed y * 50 + x
   harvestedEnergyTotal: number;
-  econEnergyHarvested: number;
-  econSpawnEnergySpent: number;
-  econBuildEnergySpent: number;
-  econUpgradeEnergySpent: number;
-  econRepairEnergySpent: number;
+  econBySeat: Record<string, RoomSeatEconCounters>;
   eventLog: RoomEventEntry[];
   visuals: Record<string, any[]>;
 }
@@ -620,6 +626,30 @@ export function seedNpcMarketOrders(world: WorldState): void {
   }
 }
 
+export function getRoomSeatEcon(
+  world: WorldState,
+  roomName: string,
+  seatId: string | undefined,
+): RoomSeatEconCounters | undefined {
+  if (!seatId) return undefined;
+  const room = world.rooms[roomName];
+  if (!room) return undefined;
+  let entry = room.econBySeat[seatId];
+  if (!entry) {
+    entry = {
+      energyHarvested: 0,
+      spawnEnergySpent: 0,
+      buildEnergySpent: 0,
+      upgradeEnergySpent: 0,
+      repairEnergySpent: 0,
+      energyDelivered: 0,
+      energyPickedUp: 0,
+    };
+    room.econBySeat[seatId] = entry;
+  }
+  return entry;
+}
+
 export function ensureRoom(world: WorldState, name: string, terrain?: Uint8Array): RoomState {
   const existing = world.rooms[name];
   if (existing) {
@@ -631,11 +661,7 @@ export function ensureRoom(world: WorldState, name: string, terrain?: Uint8Array
     roomType: classifyRoomType(name),
     terrain: terrain ?? new Uint8Array(2500),
     harvestedEnergyTotal: 0,
-    econEnergyHarvested: 0,
-    econSpawnEnergySpent: 0,
-    econBuildEnergySpent: 0,
-    econUpgradeEnergySpent: 0,
-    econRepairEnergySpent: 0,
+    econBySeat: {},
     eventLog: [],
     visuals: {},
   };

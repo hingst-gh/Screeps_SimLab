@@ -996,7 +996,7 @@ async function main(): Promise<void> {
             worstCpuMs: r.worstCpuMs,
             cpuBySeat: r.cpuBySeat,
             ...(r.opponents ? { opponents: r.opponents } : {}),
-            ...(r.containmentLevel ? { containmentLevel: r.containmentLevel } : {}),
+            containmentLevel: r.containmentLevel,
             nonDeterministic: r.nonDeterministic,
             pathfinderFallback: r.pathfinderFallback,
             ruleDiffsCount: r.ruleDiffsCount,

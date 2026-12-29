@@ -13,6 +13,7 @@ import {
   calcCreepCarryCapacity,
   calcPartBoostMultiplier,
   calcTotalReactionsTime,
+  getRoomSeatEcon,
   getStructureMaxHits,
   getStructureStoreCapacity,
   isFriendly,
@@ -43,6 +44,7 @@ import {
 } from "./npcAi.ts";
 
 const OBSTACLE_SET = new Set<string>(C.OBSTACLE_OBJECT_TYPES);
+const ENERGY_DELIVERY_STRUCTURES = new Set(["spawn", "extension", "tower", "storage", "terminal", "link"]);
 const sharedIndex = new SpatialIndex();
 
 // Test-only mutation switch used exclusively by the fuzzer self-test in sim/tests/rules.test.ts.
@@ -2350,8 +2352,8 @@ function resolveCombatIntent(
       world.factions[it.factionId].ledger.towerEnergySpent += C.TOWER_ENERGY_COST;
       world.factions[it.factionId].ledger.towerRepairEnergy += C.TOWER_ENERGY_COST;
       world.factions[it.factionId].ledger.repairEnergySpent += C.TOWER_ENERGY_COST;
-      const trRoom = world.rooms[tower.pos.roomName];
-      if (trRoom) trRoom.econRepairEnergySpent += C.TOWER_ENERGY_COST;
+      const trEcon = getRoomSeatEcon(world, tower.pos.roomName, it.factionId);
+      if (trEcon) trEcon.repairEnergySpent += C.TOWER_ENERGY_COST;
       target.hits = Math.min(target.hitsMax, target.hits + amt);
       world.lastBeams.push({ roomName: tower.pos.roomName, fromId: tower.id, fromOwner: tower.ownerId, toId: target.id, fromX: tower.pos.x, fromY: tower.pos.y, toX: target.pos.x, toY: target.pos.y, kind: "tower_repair", amount: amt });
     }
@@ -2535,10 +2537,9 @@ function resolveWorkIntent(
         else f.ledger.remoteEnergyHarvested += amt;
       }
       const room = world.rooms[c.pos.roomName];
-      if (room) {
-        room.harvestedEnergyTotal += amt;
-        room.econEnergyHarvested += amt;
-      }
+      if (room) room.harvestedEnergyTotal += amt;
+      const hEcon = getRoomSeatEcon(world, c.pos.roomName, c.ownerId);
+      if (hEcon) hEcon.energyHarvested += amt;
       logEvent(world, c.pos.roomName, C.EVENT_HARVEST, c.id, { targetId: src.id, amount: amt });
       return;
     }
@@ -2619,8 +2620,8 @@ function resolveWorkIntent(
     const boostedEffect = Math.min(Math.floor(buildEffect + bonusSum), buildRemaining);
     removeStore(c.store, "energy", buildEffect);
     world.factions[c.ownerId].ledger.buildEnergySpent += buildEffect;
-    const bRoom = world.rooms[c.pos.roomName];
-    if (bRoom) bRoom.econBuildEnergySpent += buildEffect;
+    const bEcon = getRoomSeatEcon(world, c.pos.roomName, c.ownerId);
+    if (bEcon) bEcon.buildEnergySpent += buildEffect;
     site.progress += boostedEffect;
     world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, fromOwner: c.ownerId, toId: site.id, fromX: c.pos.x, fromY: c.pos.y, toX: site.pos.x, toY: site.pos.y, kind: "build", amount: boostedEffect });
     logEvent(world, c.pos.roomName, C.EVENT_BUILD, c.id, { targetId: site.id, amount: boostedEffect, energySpent: buildEffect });
@@ -2695,8 +2696,8 @@ function resolveWorkIntent(
     if (!boostedEffect) return;
     removeStore(c.store, "energy", repairCost);
     world.factions[c.ownerId].ledger.repairEnergySpent += repairCost;
-    const rRoom = world.rooms[c.pos.roomName];
-    if (rRoom) rRoom.econRepairEnergySpent += repairCost;
+    const rEcon = getRoomSeatEcon(world, c.pos.roomName, c.ownerId);
+    if (rEcon) rEcon.repairEnergySpent += repairCost;
     s.hits = Math.min(s.hitsMax, s.hits + boostedEffect);
     world.lastBeams.push({ roomName: c.pos.roomName, fromId: c.id, fromOwner: c.ownerId, toId: s.id, fromX: c.pos.x, fromY: c.pos.y, toX: s.pos.x, toY: s.pos.y, kind: "repair", amount: boostedEffect });
     logEvent(world, c.pos.roomName, C.EVENT_REPAIR, c.id, { targetId: s.id, amount: boostedEffect, energySpent: repairCost });
@@ -2778,8 +2779,8 @@ function resolveWorkIntent(
     }
     const faction = world.factions[c.ownerId];
     faction.ledger.upgradeEnergySpent += energySpend;
-    const uRoom = world.rooms[c.pos.roomName];
-    if (uRoom) uRoom.econUpgradeEnergySpent += energySpend;
+    const uEcon = getRoomSeatEcon(world, c.pos.roomName, c.ownerId);
+    if (uEcon) uEcon.upgradeEnergySpent += energySpend;
     faction.gcl.progress += progressGain;
     while (faction.gcl.progress >= faction.gcl.progressTotal) {
       faction.gcl.level += 1;
@@ -2910,6 +2911,10 @@ function resolveLogisticsIntent(world: WorldState, idx: SpatialIndex, it: Intent
     if (amt <= 0) return;
     removeStore(src.store, res, amt);
     addStore(dst.store, res, amt);
+    if (res === "energy" && ENERGY_DELIVERY_STRUCTURES.has(dst.kind) && dst.ownerId === it.factionId) {
+      const dEcon = getRoomSeatEcon(world, dst.pos.roomName, it.factionId);
+      if (dEcon) dEcon.energyDelivered += amt;
+    }
     logEvent(world, src.pos.roomName, C.EVENT_TRANSFER, it.actorId, { targetId: it.args.targetId, resourceType: res, amount: amt });
   } else if (it.kind === "withdraw" || it.kind === "pc_withdraw") {
     const dst = findStoreTarget(it.actorId);
@@ -2942,6 +2947,10 @@ function resolveLogisticsIntent(world: WorldState, idx: SpatialIndex, it: Intent
     if (amt <= 0) return;
     r.amount -= amt;
     addStore(dst.store, r.resourceType, amt);
+    if (r.resourceType === "energy") {
+      const pEcon = getRoomSeatEcon(world, r.pos.roomName, it.factionId);
+      if (pEcon) pEcon.energyPickedUp += amt;
+    }
     if (r.amount <= 0) {
       idx.removeResource(r);
       delete world.resources[r.id];
@@ -3178,8 +3187,8 @@ function resolveStructureOrPowerIntent(
     sp.spawning = { name: it.args.name, needTime, remainingTime: needTime, directions, body, ownerId: it.factionId, cost };
     const f = world.factions[it.factionId];
     if (f) { f.ledger.bodyEnergyCost += cost; f.ledger.creepsSpawned++; }
-    const spRoom = world.rooms[sp.pos.roomName];
-    if (spRoom) spRoom.econSpawnEnergySpent += cost;
+    const spEcon = getRoomSeatEcon(world, sp.pos.roomName, it.factionId);
+    if (spEcon) spEcon.spawnEnergySpent += cost;
     const newborn = spawnCreepRecord(world, { name: it.args.name, ownerId: it.factionId, pos: { ...sp.pos }, body, spawning: true });
     newlySpawnedBySpawnIds.add(newborn.id);
   } else if (it.kind === "spawn_cancel") {
@@ -3207,8 +3216,8 @@ function resolveStructureOrPowerIntent(
     const cost = Math.ceil((C.SPAWN_RENEW_RATIO * calcBodyCost(c.body.map((p) => p.type))) / C.CREEP_SPAWN_TIME / c.body.length);
     const skipS5 = activeTestMutation === "s5_downgrade_active";
     if (!chargeSpawnEnergy(world, idx, sp, cost, undefined, preStage1OffIds, skipS5)) return;
-    const rnRoom = world.rooms[sp.pos.roomName];
-    if (rnRoom) rnRoom.econSpawnEnergySpent += cost;
+    const rnEcon = getRoomSeatEcon(world, sp.pos.roomName, it.factionId);
+    if (rnEcon) rnEcon.spawnEnergySpent += cost;
     const nextTtl = startTtl + effect;
     startTtlByCreep.set(c.id, nextTtl);
     c.ticksToLive = nextTtl;

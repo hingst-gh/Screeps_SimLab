@@ -57,7 +57,7 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "ticksPerSec", aliases: ["ticks_per_sec"], path: "ticksPerSec", description: "Wall-clock simulation throughput in ticks per second." },
   { name: "botErrorsCount", aliases: ["bot_errors_count"], path: "botErrors.length", description: "Total runtime errors thrown by bots during the match." },
   { name: "ruleDiffsCount", aliases: ["rule_diffs_count"], path: "ruleDiffsCount", description: "Total fast-vs-reference engine differences observed under --shadow." },
-  { name: "containmentLevel", aliases: ["containment_level"], path: "containmentLevel", description: "OS containment level used for isolated opponent seats (null if no isolated seat ran)." },
+  { name: "containmentLevel", aliases: ["containment_level"], path: "containmentLevel", description: "Execution/OS containment level used for the match (always populated: OS isolation string, 'vm context only', 'fast, shared context', or 'scripted only')." },
   { name: "opponents", path: "opponents", description: "Map of opponent seat ids to resolved repository/commit/sha256 metadata." },
   { name: "breachTick", aliases: ["breach_tick"], path: "breachTick", description: "First tick a hostile entered the defender interior or broke a core structure (null if held)." },
   { name: "firstLineRampartLostTick", aliases: ["first_line_rampart_lost_tick"], path: "firstLineRampartLostTick", description: "First tick an initial perimeter rampart in the defender room was destroyed." },
@@ -93,7 +93,7 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "minStorageEnergy", aliases: ["min_storage_energy"], path: "minStorageEnergy", description: "Minimum total storage energy observed across sampled defender rooms (null if none)." },
   { name: "minSpawnEnergy", aliases: ["min_spawn_energy"], path: "minSpawnEnergy", description: "Minimum total spawn energy observed across sampled defender rooms (null if none)." },
   { name: "minTowerEnergy", aliases: ["min_tower_energy"], path: "minTowerEnergy", description: "Minimum total tower energy observed across sampled defender rooms (null if none)." },
-  { name: "roomEconomy", aliases: ["room_economy"], path: "roomEconomy", description: "Per-room periodic economy rows (harvested, spawn, build, upgrade, repair, storage contents, creep count)." },
+  { name: "roomEconomy", aliases: ["room_economy"], path: "roomEconomy", description: "Per-room, per-seat periodic economy rows including active non-owned (remote) rooms (harvested, delivered, pickedUp, spawn, build, upgrade, repair, storage contents, creep count)." },
   { name: "samples", path: "samples", description: "Periodic tile hit, tile loss tick, room energy, and room economy time-series samples (when spec.sample is set)." },
 ];
 

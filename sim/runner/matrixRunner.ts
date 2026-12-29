@@ -35,7 +35,8 @@ export interface MatrixConfig {
   name: string;
   suite?: string;
   baseScenario: string | ScenarioSpecInput;
-  axes: MatrixAxis[];
+  axes?: MatrixAxis[];
+  seeds?: number[];
   measures?: string[];
   groupBy?: string[];
   maxTicks?: number;
@@ -437,7 +438,10 @@ function readMeasuresFromDbRow(row: any, measures: string[]): Record<string, any
     worstCpuMs: stats.worstCpuMs ?? 0,
     cpuBySeat: stats.cpuBySeat ?? {},
     opponents: stats.opponents ?? null,
-    containmentLevel: stats.containmentLevel ?? null,
+    containmentLevel:
+      typeof stats.containmentLevel === "string" && stats.containmentLevel
+        ? stats.containmentLevel
+        : (row.execution_mode === "vm" ? "vm context only" : "fast, shared context"),
     startTick: stats.startTick ?? 1,
     ticksPerSec: row.ticks_per_sec,
     ruleDiffsCount: row.rule_diffs_count,
@@ -713,8 +717,12 @@ export async function runMatrix(
   if (!cfg || typeof cfg.name !== "string" || !cfg.name.trim()) {
     throw new Error("Matrix config requires a non-empty 'name'");
   }
-  if (!Array.isArray(cfg.axes)) {
-    throw new Error("Matrix config requires an 'axes' array");
+  if (cfg.axes !== undefined && !Array.isArray(cfg.axes)) {
+    throw new Error("Matrix config 'axes' must be an array");
+  }
+  const baseAxes = Array.isArray(cfg.axes) ? cfg.axes : [];
+  if (baseAxes.length === 0 && (!Array.isArray(cfg.seeds) || cfg.seeds.length === 0)) {
+    throw new Error("Matrix config requires an 'axes' array or a non-empty 'seeds' array");
   }
 
   let baseScenario: ScenarioSpecInput;
@@ -749,7 +757,11 @@ export async function runMatrix(
 
   validateMeasureNames(measures);
 
-  const axisNames = cfg.axes.map((a) => a.name);
+  const effectiveAxes: MatrixAxis[] = [...baseAxes];
+  if (Array.isArray(cfg.seeds) && cfg.seeds.length > 0) {
+    effectiveAxes.push({ name: "seed", path: "seed", values: cfg.seeds });
+  }
+  const axisNames = effectiveAxes.map((a) => a.name);
   const groupBy = (opts.groupBy && opts.groupBy.length > 0)
     ? opts.groupBy
     : (cfg.groupBy && cfg.groupBy.length > 0)
@@ -758,7 +770,7 @@ export async function runMatrix(
 
   // Compute Cartesian product across all axes.
   let combos: Array<Array<{ axis: MatrixAxis; val: MatrixAxisValue }>> = [[]];
-  for (const axis of cfg.axes) {
+  for (const axis of effectiveAxes) {
     if (!Array.isArray(axis.values) || axis.values.length === 0) {
       throw new Error(`Matrix axis '${axis.name}' must have at least one value`);
     }
@@ -792,6 +804,13 @@ export async function runMatrix(
       if (val.patch) {
         specInput = deepMerge(specInput, val.patch);
       }
+    }
+    const resolvedSeed =
+      typeof specInput.seed === "number" && Number.isFinite(specInput.seed)
+        ? Math.floor(specInput.seed)
+        : 100;
+    if (!("seed" in axisValues)) {
+      keyParts.push(`seed=${resolvedSeed}`);
     }
     const matchKey = `matrix|${cfg.name}|${keyParts.join("|")}`;
     specInput.name = `${cfg.name}_${i + 1}`;

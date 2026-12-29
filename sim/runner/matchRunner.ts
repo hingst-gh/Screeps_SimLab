@@ -148,10 +148,13 @@ export interface RoomEnergySamplePoint {
 
 export interface RoomEconomyPeriodRow {
   roomName: string;
+  seatId: string;
   ownerId: string;
   periodStart: number;
   periodEnd: number;
   energyHarvested: number;
+  energyDelivered: number;
+  energyPickedUp: number;
   spawnEnergySpent: number;
   buildEnergySpent: number;
   upgradeEnergySpent: number;
@@ -164,12 +167,15 @@ export interface RoomEconomyPeriodRow {
 
 export function formatRoomEconomyTable(rows: RoomEconomyPeriodRow[]): string {
   if (!rows || rows.length === 0) return "";
-  const cols = ["room", "owner", "period", "harvest", "spawn", "build", "upgrade", "repair", "storageE", "storageTot", "creeps"];
+  const cols = ["room", "seat", "owner", "period", "harvest", "delivered", "pickedUp", "spawn", "build", "upgrade", "repair", "storageE", "storageTot", "creeps"];
   const body = rows.map((r) => [
     r.roomName,
+    r.seatId,
     r.ownerId,
     `${r.periodStart}-${r.periodEnd}`,
     String(r.energyHarvested),
+    String(r.energyDelivered),
+    String(r.energyPickedUp),
     String(r.spawnEnergySpent),
     String(r.buildEnergySpent),
     String(r.upgradeEnergySpent),
@@ -383,7 +389,7 @@ export interface MatchResult {
   secondaryEntryReason?: string | null;
   controllerDowngradeDelta?: number;
   controllerUpgradeBlocked?: number;
-  containmentLevel?: string;
+  containmentLevel: string;
   savedStatePath?: string;
   measuredValues?: Record<string, any>;
 }
@@ -1324,6 +1330,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     drivers.push(drv);
     driversByFaction.set(f.id, drv);
   }
+  const resolvedContainmentLevel =
+    containmentLevel ??
+    (cjsCount === 0
+      ? "scripted only"
+      : execMode === "vm"
+        ? "vm context only"
+        : "fast, shared context");
 
   const snapshots: SavedSnapshot[] = [];
   const timeseries: Array<{ tick: number; metrics: Record<string, any> }> = [];
@@ -1963,22 +1976,37 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const economyByRoom: Record<string, RoomEconomyPeriodRow[]> = {};
   interface EconCounterSnap {
     harvest: number;
+    delivered: number;
+    pickedUp: number;
     spawn: number;
     build: number;
     upgrade: number;
     repair: number;
   }
-  const prevEconByRoom = new Map<string, EconCounterSnap>();
+  const zeroEconSnap = (): EconCounterSnap => ({
+    harvest: 0,
+    delivered: 0,
+    pickedUp: 0,
+    spawn: 0,
+    build: 0,
+    upgrade: 0,
+    repair: 0,
+  });
+  const prevEconByRoomSeat = new Map<string, EconCounterSnap>();
   if (sampleEnabled) {
     for (const rn in world.rooms) {
       const rm = world.rooms[rn];
-      prevEconByRoom.set(rn, {
-        harvest: rm.econEnergyHarvested,
-        spawn: rm.econSpawnEnergySpent,
-        build: rm.econBuildEnergySpent,
-        upgrade: rm.econUpgradeEnergySpent,
-        repair: rm.econRepairEnergySpent,
-      });
+      for (const [seatId, ec] of Object.entries(rm.econBySeat)) {
+        prevEconByRoomSeat.set(`${rn}\0${seatId}`, {
+          harvest: ec.energyHarvested,
+          delivered: ec.energyDelivered,
+          pickedUp: ec.energyPickedUp,
+          spawn: ec.spawnEnergySpent,
+          build: ec.buildEnergySpent,
+          upgrade: ec.upgradeEnergySpent,
+          repair: ec.repairEnergySpent,
+        });
+      }
     }
   }
   let econPeriodStart = startTime;
@@ -1994,35 +2022,102 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         roomOwners.set(s.pos.roomName, s.ownerId);
       }
     }
-    const targetRooms: string[] = explicitSampleRooms
-      ? explicitSampleRooms.filter((rn) => Boolean(world.rooms[rn]))
-      : Array.from(roomOwners.keys())
-          .filter((rn) => Boolean(world.rooms[rn]))
-          .sort();
-    for (const rn of targetRooms) {
-      const rm = world.rooms[rn];
-      if (!rm) continue;
-      const ownerId = roomOwners.get(rn) ?? "unowned";
-      const prev = prevEconByRoom.get(rn) ?? { harvest: 0, spawn: 0, build: 0, upgrade: 0, repair: 0 };
-      const energyHarvested = rm.econEnergyHarvested - prev.harvest;
-      const spawnEnergySpent = rm.econSpawnEnergySpent - prev.spawn;
-      const buildEnergySpent = rm.econBuildEnergySpent - prev.build;
-      const upgradeEnergySpent = rm.econUpgradeEnergySpent - prev.upgrade;
-      const repairEnergySpent = rm.econRepairEnergySpent - prev.repair;
-      prevEconByRoom.set(rn, {
-        harvest: rm.econEnergyHarvested,
-        spawn: rm.econSpawnEnergySpent,
-        build: rm.econBuildEnergySpent,
-        upgrade: rm.econUpgradeEnergySpent,
-        repair: rm.econRepairEnergySpent,
-      });
 
+    const deltasByRoomSeat = new Map<string, EconCounterSnap>();
+    const activeSeatsByRoom = new Map<string, Set<string>>();
+    for (const rn in world.rooms) {
+      const rm = world.rooms[rn];
+      for (const [seatId, ec] of Object.entries(rm.econBySeat)) {
+        if (world.factions[seatId]?.isNpc) continue;
+        const mapKey = `${rn}\0${seatId}`;
+        const prev = prevEconByRoomSeat.get(mapKey) ?? zeroEconSnap();
+        const delta: EconCounterSnap = {
+          harvest: ec.energyHarvested - prev.harvest,
+          delivered: ec.energyDelivered - prev.delivered,
+          pickedUp: ec.energyPickedUp - prev.pickedUp,
+          spawn: ec.spawnEnergySpent - prev.spawn,
+          build: ec.buildEnergySpent - prev.build,
+          upgrade: ec.upgradeEnergySpent - prev.upgrade,
+          repair: ec.repairEnergySpent - prev.repair,
+        };
+        prevEconByRoomSeat.set(mapKey, {
+          harvest: ec.energyHarvested,
+          delivered: ec.energyDelivered,
+          pickedUp: ec.energyPickedUp,
+          spawn: ec.spawnEnergySpent,
+          build: ec.buildEnergySpent,
+          upgrade: ec.upgradeEnergySpent,
+          repair: ec.repairEnergySpent,
+        });
+        deltasByRoomSeat.set(mapKey, delta);
+        if (
+          delta.harvest > 0 ||
+          delta.delivered > 0 ||
+          delta.pickedUp > 0 ||
+          delta.spawn > 0 ||
+          delta.build > 0 ||
+          delta.upgrade > 0 ||
+          delta.repair > 0
+        ) {
+          let set = activeSeatsByRoom.get(rn);
+          if (!set) {
+            set = new Set<string>();
+            activeSeatsByRoom.set(rn, set);
+          }
+          set.add(seatId);
+        }
+      }
+    }
+
+    const pairsToEmit: Array<{ roomName: string; seatId: string; ownerId: string }> = [];
+    const seenPairs = new Set<string>();
+    const addPair = (rn: string, seatId: string, ownerId: string) => {
+      const key = `${rn}\0${seatId}`;
+      if (seenPairs.has(key)) return;
+      seenPairs.add(key);
+      pairsToEmit.push({ roomName: rn, seatId, ownerId });
+    };
+
+    if (explicitSampleRooms) {
+      for (const rn of explicitSampleRooms) {
+        if (!world.rooms[rn]) continue;
+        const ownerId = roomOwners.get(rn) ?? "unowned";
+        const seats = activeSeatsByRoom.get(rn);
+        if (ownerId !== "unowned") addPair(rn, ownerId, ownerId);
+        if (seats) {
+          for (const sid of seats) addPair(rn, sid, ownerId);
+        }
+        if (ownerId === "unowned" && (!seats || seats.size === 0)) {
+          addPair(rn, "unowned", "unowned");
+        }
+      }
+    } else {
+      for (const [rn, ownerId] of roomOwners.entries()) {
+        if (world.rooms[rn]) addPair(rn, ownerId, ownerId);
+      }
+      for (const [rn, seats] of activeSeatsByRoom.entries()) {
+        if (!world.rooms[rn]) continue;
+        const ownerId = roomOwners.get(rn) ?? "unowned";
+        for (const sid of seats) addPair(rn, sid, ownerId);
+      }
+    }
+
+    pairsToEmit.sort((a, b) => a.roomName.localeCompare(b.roomName) || a.seatId.localeCompare(b.seatId));
+
+    for (const { roomName: rn, seatId, ownerId } of pairsToEmit) {
+      const delta = deltasByRoomSeat.get(`${rn}\0${seatId}`) ?? zeroEconSnap();
       const rawContents: Record<string, number> = {};
       let storageEnergy = 0;
       let storageTotal = 0;
       for (const id in world.structures) {
         const s = world.structures[id];
-        if (s.pos.roomName !== rn || s.structureType !== "storage") continue;
+        if (
+          s.pos.roomName !== rn ||
+          s.structureType !== "storage" ||
+          !(seatId === "unowned" || !s.ownerId || s.ownerId === seatId)
+        ) {
+          continue;
+        }
         for (const [res, amt] of Object.entries(s.store ?? {})) {
           if (typeof amt !== "number" || amt <= 0) continue;
           rawContents[res] = (rawContents[res] ?? 0) + amt;
@@ -2038,21 +2133,27 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       let creepCount = 0;
       for (const id in world.creeps) {
         const c = world.creeps[id];
-        if (c.pos.roomName === rn && (ownerId === "unowned" || c.ownerId === ownerId)) {
+        if (
+          c.pos.roomName === rn &&
+          (seatId === "unowned" ? !world.factions[c.ownerId]?.isNpc : c.ownerId === seatId)
+        ) {
           creepCount++;
         }
       }
 
       const row: RoomEconomyPeriodRow = {
         roomName: rn,
+        seatId,
         ownerId,
         periodStart: econPeriodStart,
         periodEnd,
-        energyHarvested,
-        spawnEnergySpent,
-        buildEnergySpent,
-        upgradeEnergySpent,
-        repairEnergySpent,
+        energyHarvested: delta.harvest,
+        energyDelivered: delta.delivered,
+        energyPickedUp: delta.pickedUp,
+        spawnEnergySpent: delta.spawn,
+        buildEnergySpent: delta.build,
+        upgradeEnergySpent: delta.upgrade,
+        repairEnergySpent: delta.repair,
         storageEnergy,
         storageTotal,
         storageContents,
@@ -3319,7 +3420,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       ...(terrainStitches.length > 0 ? { terrainStitches } : {}),
       ...(recorder ? { recordPath: recorder.filePath } : {}),
       ...(savedStatePath ? { savedStatePath } : {}),
-      ...(containmentLevel ? { containmentLevel } : {}),
+      containmentLevel: resolvedContainmentLevel,
       ...(loadedStamp ? { loadedStamp } : {}),
     }),
     timeseries,
@@ -3378,7 +3479,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     mapId: spec.mapIdLabel ?? loadedStamp?.mapId ?? spec.mapId ?? null,
     shapeTags: spec.shapeTags ?? [],
     isHoldout: Boolean(spec.isHoldout),
-    ...(containmentLevel ? { containmentLevel } : {}),
+    containmentLevel: resolvedContainmentLevel,
     ...(loadedStamp ? { loadedStamp } : {}),
   };
   if (spec.measures && spec.measures.length > 0) {
