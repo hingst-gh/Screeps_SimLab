@@ -56,10 +56,10 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
 
   let nextIdx = 0;
   let completed = 0;
-  const results: Array<MatchResult & { runId?: number }> = [];
+  const resultsByJob: Array<(MatchResult & { runId?: number }) | undefined> = new Array(total);
 
   if (total === 0) {
-    return { results, durationMs: 0, ratePerMin: 0 };
+    return { results: [], durationMs: 0, ratePerMin: 0 };
   }
 
   const persistResult = (r: MatchResult, jobId?: number): MatchResult & { runId?: number } => {
@@ -252,7 +252,7 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
           opts.onCameraFrame?.(msg.frame);
         } else if (msg.type === "done") {
           const saved = persistResult(msg.result as MatchResult, msg.jobId);
-          results.push(saved);
+          resultsByJob[msg.jobId] = saved;
           completed++;
 
           const elapsedMin = Math.max(0.001, (performance.now() - startMs) / 60_000);
@@ -289,6 +289,7 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
     }
   });
 
+  const results = resultsByJob.filter((r): r is MatchResult & { runId?: number } => r !== undefined);
   const durationMs = Number((performance.now() - startMs).toFixed(2));
   const ratePerMin = Math.round(total / Math.max(0.001, durationMs / 60_000));
   return { results, durationMs, ratePerMin };

@@ -8,8 +8,8 @@
 # List every known measure name with one line of meaning
 npm run sim -- measures [--json]
 
-# Run a single scenario JSON (or JSON array of scenarios)
-npm run sim -- run path/to/scenario.json [--ticks N] [--warmup-ticks N] [--seed N] [--mode auto|vm|fast] [--console-out FILE] [--record FILE --record-every N] [--json]
+# Run a single scenario JSON (or JSON array of scenarios); --repeat N fails if stateHash differs across runs
+npm run sim -- run path/to/scenario.json [--ticks N] [--warmup-ticks N] [--seed N] [--repeat N] [--mode auto|vm|fast] [--console-out FILE] [--record FILE --record-every N] [--json]
 
 # Save whole world state at a specific tick (or end of match if --save-state-tick is omitted)
 npm run sim -- run economy --bot path/to/main.js --ticks 2000 --save-state sim/snapshots/t2000.json
@@ -35,6 +35,9 @@ npm run sim -- replay trace path/to/match.jsonl.gz --owner red [--name-match rai
 
 # Inspect structure hits over time and totals by actor/action from a recording
 npm run sim -- replay structure path/to/match.jsonl.gz --room W2N2 --x 25 --y 22 [--from 1] [--to 200] [--json]
+
+# Export a recording into one self-contained HTML viewer page (auto-loads on open, zero external requests)
+npm run sim -- replay export path/to/match.jsonl.gz --out path/to/dir-or-file.html [--title TEXT] [--json]
 ```
 
 ## Schema Overview
@@ -618,7 +621,7 @@ File-swapping matrix example:
 
 Note: `siege-matrix` is a specialized preset on top of `ScenarioSpec` that adds weak-point rank sweeping, calibration rows, overlay geometry diagnostics, and holdout splits.
 
-## Replay Inspection (`replay trace` & `replay structure`)
+## Replay Inspection (`replay trace`, `replay structure`, `replay export`)
 
 - **Trace matching creeps per tick:**
   ```bash
@@ -631,6 +634,12 @@ Note: `siege-matrix` is a specialized preset on top of `ScenarioSpec` that adds 
   npm run sim -- replay structure match.jsonl.gz --room W2N2 --x 25 --y 22 --from 1 --to 200 [--json]
   ```
   Outputs structures seen on `(room, x, y)`, hits over time (`history`), `totalsByAction` (`dismantle`, `ranged`, `melee`, `towerAttack`, `towerRepair`, `builderRepair`), and `totalsByActor` (resolved actor name, owner, damage, and repair totals).
+
+- **Self-contained HTML replay export:**
+  ```bash
+  npm run sim -- replay export match.jsonl.gz --out DIR_OR_FILE.html [--title TEXT] [--json]
+  ```
+  Re-packs the recording as a single-member gzip base64 payload inside a copy of `sim/ui/replay.html` (`<script id="embeddedReplay" type="application/json">`). Opens directly in a browser with auto-load and zero external network requests.
 
 ## Repeating `console` Events
 
@@ -661,13 +670,13 @@ Not carried on import: in-flight `nuke`, `powerBank`, `powerCreep`, active `cool
 
 ## Rules Matrix (`rules`)
 
-List every rule row from the 3.1–3.7 matrix with its current state (`done`, `excluded`, or `missing`):
+List every rule row from the 3.1–3.8 matrix with its current state (`done`, `partial`, `excluded`, or `missing`):
 
 ```bash
-npm run sim -- rules [--state done|excluded|missing] [--json]
+npm run sim -- rules [--state done|partial|excluded|missing] [--json]
 ```
 
-`EXCLUDED_RULES` used by `sim:bench`, `sim:fuzz`, and `--shadow` is derived directly from `sim/referee/rulesCatalog.ts`. All 47 rules in the matrix (including `P2`, `P3`, `P4`, `P6`) are `done` (`total=47`, `done=47`, `excluded=0`, `missing=0`).
+`EXCLUDED_RULES` used by `sim:bench`, `sim:fuzz`, and `--shadow` is derived directly from `sim/referee/rulesCatalog.ts`. Matrix counts are `total=53`, `done=48`, `partial=4`, `excluded=0`, `missing=1`: section `3.8 Scope` records power creep abilities (`X1`, `partial`), factory levels (`X2`, `done`), market orders and deals (`X3`, `partial`), deposits (`X4`, `partial`), strongholds (`X5`, `partial`), and inter-shard portals (`X6`, `missing`).
 
 ## Replay Viewer (`sim/ui/replay.html`)
 
@@ -701,7 +710,7 @@ Any seat can specify `"bot": "opponent:<name>"` (alias for `botPath`; `kind` def
     - **`Memory.creeps`:** when `--with-creeps` is also passed, keeps **only** entries matching exported creeps across the imported grid (including prefix-named creeps such as `HW12N34_1`); otherwise `Memory.creeps` is `{}`.
     - **All other top-level keys:** drops every object key, scalar string value, and array entry referencing a room outside the imported grid (checked before neutral rewriting), rewrites mapped rooms longest-first with boundary safety, and anonymizes own username to `self` and foreign player names (from API `users`, player-list keys such as `allies`/`enemies`/`hostiles`/`diplomacy`/`players`, and owner fields) to `player_1`, `player_2`, ...
   - **`--memory-mode keys --memory-keys a,b,c`:** keeps only the allow-listed top-level keys (still running full room stripping, player anonymization, and the post-sanitization neutrality leak check).
-  - **`memoryIdCheck`:** `import-map --with-memory` checks every distinct 24-character lowercase hex ID found in published memory against the imported world's object IDs and reports `totalInMemory`, `foundInWorld`, `missingFromWorld`, and up to 10 `missingSample` entries. `Memory.spawns` and `Memory.flags` stay synced with imported spawn/flag names.
+  - **`memoryIdCheck`:** `import-map --with-memory` strips memory entries keyed by or referencing object IDs found in cached outside-grid room files under `apiCacheDir/objects/` (excluding any ID present in the imported world so moved creeps/objects are kept), checks every remaining distinct 24-character lowercase hex ID against the imported world's object IDs, and reports `totalInMemory`, `foundInWorld`, `missingFromWorld`, up to 10 `missingSample` IDs, up to 10 `missingPaths` (`{ id, path }`, also printed in CLI text output), and `outsideIdsDropped` (when > 0). `Memory.spawns` and `Memory.flags` stay synced with imported spawn/flag names.
 - **Per-room `gameTime` caching & `startTick`:** `import-map` records `gameTime` inside each cached `apiCacheDir/objects/<realName>.json` when fetching live room objects. Without `--refresh`, creep `ticksToLive`, reservation `ticksToEnd`, tombstone/ruin `ticksToDecay`, and source/mineral `ticksToRegeneration` are computed against that room's cached tick, and `manifest.gameTime` is taken from the cached objects' tick. If live `/api/user/memory` is fetched while cached room objects lack `gameTime` or are older by more than 20 ticks, `import-map` refuses with an error naming `--refresh` (and warns if cached memory tick differs from cached objects tick). A `map`-kind scenario starts `Game.time` at `gameTime` by default when memory is attached (`startTick` on the scenario overrides it). Event ticks, reinforcements, `maxTicks`, `recordFrom`/`recordTo`, `sample.every`, `saveState.tick`, and `globalResetAtTicks` stay relative to the start (as with `warmupTicks`).
 - **`--with-creeps` on `map`-kind rooms:** `import-map --with-creeps` exports own live creeps across all rooms in the imported grid with remaining `ticksToLive` (`ageTime - gameTime`), `store`, `boosts`, and matching sanitized `Memory.creeps` entries, saved in `map.json` (and `rooms/*-base.json` for owned rooms). Loading a `map`-kind scenario places those creeps owned by the seat claiming `"self"` (skipping stripped or explicitly base-stamped rooms).
 - **`seats[].memoryFile`:** alias for `initialMemoryFile`. Loads a JSON object from disk (relative to the scenario file first, then repo root), merges inline `initialMemory` on top (`{ ...fileMem, ...initialMemory }`), and suppresses automatic attachment of imported map `memory.json` on that seat.
@@ -719,13 +728,20 @@ Each seat can configure CPU limits using `"cpu": { "limit": N, "bucket": M }` (a
 - **CLI `--json` & measures:** `topRuns[]` includes `p95CpuMs`, `worstCpuMs`, `cpuBySeat`, `opponents`, and `containmentLevel`. All fields are selectable via `measures` (e.g. `worstCpuMs`, `cpuBySeat.blue.p95`, `seatStats.blue.cpu.worst`, `seatStats.blue.minBucket`, `defenderCpu.p95`).
 - **Sample retention:** CPU sample arrays retain up to 200,000 ticks per seat (`worst` and `minBucket` are tracked exact across every tick even beyond the sample cap).
 
+## Whole-Run Determinism Check (`run --repeat N`)
+
+Pass `--repeat N` (integer `>= 2`) to `npm run sim -- run <file.json> --repeat N` to execute each scenario `N` independent times (with distinct `.repeatK` suffixes if `--save-state` is set) and verify every repetition produces an identical `stateHash` across `fast`, `vm`, and isolated opponent seats:
+
+- On success, prints `Determinism check (repeat=N): PASS (...)` and returns exit code `0`.
+- On any mismatch, prints each mismatched scenario's `mode`, `containmentLevel`, and per-repeat `stateHash`, attaches `repeatCheck` to `--json` output, and exits with code `1`.
+
 ## Per-Room Periodic Economy (`roomEconomy` & `room_economy_periods`)
 
 When `sample` is set on a scenario (for example `"sample": { "every": 50 }`), Sim Lab records periodic economy rows keyed by `(roomName, seatId)` at each `sample.every` boundary relative to the run's start tick, plus any trailing partial period at the end of the match. When `sample.rooms` is omitted, rows include every non-NPC owned room `(room, ownerId)` **plus** every non-owned (remote) room where a non-NPC seat's creeps harvested, delivered energy, picked up dropped energy, spawned/renewed, built, repaired, or upgraded during the period:
 
-- **Fields per row:** `roomName`, `seatId`, `ownerId` (`"unowned"` for remote/unowned rooms), `periodStart`, `periodEnd`, `energyHarvested`, `energyDelivered` (energy transferred into the seat's own `spawn`, `extension`, `tower`, `storage`, `terminal`, or `link`; containers and creeps excluded), `energyPickedUp` (dropped energy picked up), `spawnEnergySpent` (creep spawn + renew energy), `buildEnergySpent`, `upgradeEnergySpent`, `repairEnergySpent` (creep + tower repair), `storageEnergy`, `storageTotal`, `storageContents` (positive resource amounts in storage owned by `seatId` or unowned), and `creepCount` (live creeps owned by `seatId` currently in the room, including spawning creeps).
+- **Fields per row:** `roomName`, `seatId`, `ownerId` (`"unowned"` for remote/unowned rooms), `periodStart`, `periodEnd`, `energyHarvested`, `energyDelivered` (gross energy transferred into the seat's own `spawn`, `extension`, `tower`, `storage`, `terminal`, or `link`; containers and creeps excluded), `deliveredTo` (`{ spawn, extension, tower, storage, terminal, link }` summing to `energyDelivered`, printed as `deliv(sp/ex/tw/st/tm/lk)` in CLI table output), `energyPickedUp` (dropped energy picked up), `spawnEnergySpent` (creep spawn + renew energy), `buildEnergySpent`, `upgradeEnergySpent`, `repairEnergySpent` (creep + tower repair), `storageEnergy`, `storageTotal`, `storageContents` (positive resource amounts in storage owned by `seatId` or unowned), and `creepCount` (live creeps owned by `seatId` currently in the room, including spawning creeps).
 - **Result & measures:** returned on `MatchResult.roomEconomy`, `finalStatsJson.roomEconomy`, `samples.economyPeriods`, `samples.economyByRoom[roomName]`, and CLI `--json` `topRuns[].roomEconomy`. Selectable via `measures` as `roomEconomy` (alias `room_economy`), `samples.economyPeriods`, or `samples.economyByRoom.<roomName>`. Non-JSON `run` output prints the aligned table automatically when rows are present.
-- **SQLite:** persisted to the `room_economy_periods` table (with `seat_id`, `energy_delivered`, and `energy_picked_up`, safely migrated on older DBs via `ALTER TABLE`), ordered by `(room_name, seat_id, period_end)` on read, attached to `SimDatabase.getRunById(runId).roomEconomy`, and preserved when merging databases with `matrix merge`.
+- **SQLite:** persisted to the `room_economy_periods` table (with `seat_id`, `energy_delivered`, `delivered_to_json`, and `energy_picked_up`, safely migrated on older DBs via `ALTER TABLE`), ordered by `(room_name, seat_id, period_end)` on read, attached to `SimDatabase.getRunById(runId).roomEconomy`, and preserved when merging databases with `matrix merge`.
 - **Counters:** tracked via dedicated per-seat monotonic room counters (`room.econBySeat`) in the fast engine (independent of `harvestedEnergyTotal`, which resets when invaders spawn).
 
 ## Matrix Summary Tables, CSV, and `matrix merge`

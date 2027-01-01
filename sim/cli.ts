@@ -26,6 +26,7 @@ import { findNearestName } from "./scenarios/validation.ts";
 import { addToOpponentPool, loadPoolManifest } from "./runner/opponentPool.ts";
 import { loadReplayFile } from "./runner/recorder.ts";
 import { exportReplayStructure, exportReplayTrace, formatReplayStructure, formatReplayTrace } from "./tools/replayInspect.ts";
+import { exportReplayHtml } from "./tools/replayExport.ts";
 import { formatRulesTable, getRulesSummary, type RuleState } from "./referee/rulesCatalog.ts";
 import { runPlanBase } from "./maps/planBase.ts";
 import { assertOpponentContainment } from "./runtime/containment.ts";
@@ -135,7 +136,7 @@ Usage:
                      [--stop-on-core-lost] [--measures a,b,c]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
                      [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
-                     [--workers N] [--ticks N] [--limit N] [--seed N]
+                     [--workers N] [--ticks N] [--limit N] [--seed N] [--repeat N]
                      [--live] [--port 4321] [--snapshot-every N] [--snapshots-dir PATH]
                      [--console-max-lines N] [--console-max-chars N] [--console-out FILE] [--quiet-ticks N]
                      [--record FILE] [--record-rooms A,B] [--record-from N] [--record-to N] [--record-every N] [--record-memory-path PATH]
@@ -180,6 +181,7 @@ Usage:
                      [--memory-mode strip|keys] [--memory-keys a,b,c] [--refresh] [--offline] [--json]
   npm run sim -- replay trace <FILE> --owner <SEAT> [--name-match TEXT] [--room R] [--from N] [--to M] [--every K] [--json]
   npm run sim -- replay structure <FILE> --room <R> --x <X> --y <Y> [--from N] [--to M] [--json]
+  npm run sim -- replay export <FILE> --out <DIR|FILE.html> [--title TEXT] [--json]
   npm run sim -- rules [--state done|partial|excluded|missing] [--json]
 
 Stock presets: ${listStockPresets().join(", ")} (aliases: rcl8, rcl8-t3)
@@ -615,7 +617,7 @@ async function main(): Promise<void> {
         "unsafe-opponents", "stock", "income", "safe-modes", "from-state", "save-state",
         "save-state-tick", "warmup-ticks", "stop-on-core-lost", "measures", "mode", "engine", "shadow",
         "cpu", "watchdog-ms", "fail-on-error", "fail-on-diff", "workers", "ticks", "limit",
-        "seed", "live", "port", "snapshot-every", "snapshots-dir", "console-max-lines",
+        "seed", "repeat", "live", "port", "snapshot-every", "snapshots-dir", "console-max-lines",
         "console-max-chars", "console-out", "quiet-ticks", "record", "record-rooms",
         "record-from", "record-to", "record-every", "record-memory-path", "db", "weights",
         "scripted-baseline", "name", "json", "help",
@@ -638,6 +640,11 @@ async function main(): Promise<void> {
     }
     const limit = numFlag(flags, "limit");
     const seed = numFlag(flags, "seed");
+    const repeatFlag = numFlag(flags, "repeat");
+    if (flags.repeat !== undefined && (repeatFlag === undefined || !Number.isInteger(repeatFlag) || repeatFlag < 1)) {
+      throw new Error(`Invalid --repeat '${String(flags.repeat)}' (expected integer >= 1)`);
+    }
+    const repeatCount = repeatFlag ?? 1;
     const botPath = strFlag(flags, "bot");
     const opponentPaths = multiFlags.opponent ?? [];
     const weightsRaw = strFlag(flags, "weights");
@@ -755,7 +762,7 @@ async function main(): Promise<void> {
       unsafeOpponents,
       onLog: asJson ? () => {} : (m) => process.stdout.write(`${m}\n`),
     });
-    const scenarios: ScenarioSpec[] = loadedScenarios.map((sc, idx) => {
+    const baseScenarios: ScenarioSpec[] = loadedScenarios.map((sc, idx) => {
       const mergedSupply = mergeDefenderSupply(sc.supply, cliSupply);
       let saveStateOpt = sc.saveState;
       if (saveStateFlag) {
@@ -823,13 +830,37 @@ async function main(): Promise<void> {
       return next;
     });
 
+    const scenarios: ScenarioSpec[] =
+      repeatCount <= 1
+        ? baseScenarios
+        : baseScenarios.flatMap((base) =>
+            Array.from({ length: repeatCount }, (_, rIdx) => {
+              const rep = rIdx + 1;
+              let repSaveState = base.saveState;
+              if (repSaveState) {
+                const absSave = resolve(repSaveState.path);
+                const ext = extname(absSave) || ".json";
+                const stem = basename(absSave, extname(absSave));
+                repSaveState = {
+                  ...repSaveState,
+                  path: join(dirname(absSave), `${stem}.repeat${rep}${ext}`),
+                };
+              }
+              return {
+                ...base,
+                variantLabel: `${base.variantLabel} (repeat ${rep}/${repeatCount})`,
+                ...(repSaveState ? { saveState: repSaveState } : {}),
+              };
+            }),
+          );
+
     const db = new SimDatabase(dbPath);
     const experimentId = db.createExperiment({
       name: expName,
       suite: scenarios[0]?.suite ?? target,
       executionMode: mode,
       workers,
-      config: { target, mode, engineMode, cpuMode, shadowEvery, watchdogMs, workers, maxTicks, limit, seed, weights },
+      config: { target, mode, engineMode, cpuMode, shadowEvery, watchdogMs, workers, maxTicks, limit, seed, repeat: repeatCount, weights },
     });
 
     const liveServer = live
@@ -948,6 +979,34 @@ async function main(): Promise<void> {
         (results.reduce((acc, r) => acc + r.ticksPerSec, 0) / Math.max(1, results.length)).toFixed(1),
       );
 
+      const repeatCheck =
+        repeatCount >= 2
+          ? (() => {
+              const scenarioChecks = baseScenarios.map((base, baseIdx) => {
+                const group = results.slice(baseIdx * repeatCount, (baseIdx + 1) * repeatCount);
+                const hashes = group.map((r) => r.stateHash ?? "");
+                const uniqueHashes = Array.from(new Set(hashes));
+                const deterministic =
+                  group.length === repeatCount && uniqueHashes.length === 1 && Boolean(uniqueHashes[0]);
+                return {
+                  name: base.name,
+                  variantLabel: base.variantLabel,
+                  executionMode: group[0]?.executionMode ?? mode,
+                  containmentLevel: group[0]?.containmentLevel ?? "",
+                  deterministic,
+                  hashes,
+                  uniqueHashes,
+                };
+              });
+              return {
+                repeat: repeatCount,
+                passed: scenarioChecks.every((s) => s.deterministic),
+                mismatches: scenarioChecks.filter((s) => !s.deterministic).length,
+                scenarios: scenarioChecks,
+              };
+            })()
+          : undefined;
+
       const summary = {
         experimentId,
         suite: scenarios[0]?.suite ?? target,
@@ -967,6 +1026,7 @@ async function main(): Promise<void> {
         ratePerMin,
         dbPath,
         ...(consoleOutPath ? { consoleOutPath } : {}),
+        ...(repeatCheck ? { repeatCheck } : {}),
         topRuns: results
           .slice()
           .sort((a, b) => b.netEfficiencyScore - a.netEfficiencyScore)
@@ -1038,13 +1098,24 @@ async function main(): Promise<void> {
       const mvLine = mvFirst ? `\nMeasures: ${JSON.stringify(mvFirst)}` : "";
       const econFirst = results.find((r) => r.roomEconomy && r.roomEconomy.length > 0)?.roomEconomy;
       const econLine = econFirst ? `\n${formatRoomEconomyTable(econFirst)}` : "";
+      const repeatLine = repeatCheck
+        ? repeatCheck.passed
+          ? `\nDeterminism check (repeat=${repeatCheck.repeat}): PASS (${repeatCheck.scenarios.map((s) => `${s.name}=${s.uniqueHashes[0]}`).join(", ")})`
+          : `\nDeterminism check (repeat=${repeatCheck.repeat}): FAIL (${repeatCheck.mismatches} mismatch(es))\n${repeatCheck.scenarios
+              .filter((s) => !s.deterministic)
+              .map(
+                (s) =>
+                  `  MISMATCH ${s.name} [mode=${s.executionMode}, containment=${s.containmentLevel}]: ${s.hashes.map((h, i) => `r${i + 1}=${h}`).join(" ")}`,
+              )
+              .join("\n")}`
+        : "";
       outputJsonOrTable(
         asJson,
         summary,
-        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}${econLine}`,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}${econLine}${repeatLine}`,
       );
 
-      if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0)) {
+      if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0) || (repeatCheck && !repeatCheck.passed)) {
         process.exitCode = 1;
       }
     } finally {
@@ -1450,7 +1521,26 @@ async function main(): Promise<void> {
       outputJsonOrTable(asJson, res, formatReplayStructure(res));
       return;
     }
-    throw new Error(`Unknown replay subcommand '${String(sub ?? "")}'. Expected 'trace' or 'structure'.`);
+    if (sub === "export") {
+      validateFlags("replay export", flags, new Set(["out", "title", "json", "help"]));
+      const outFlag = strFlag(flags, "out");
+      if (!file || !outFlag) {
+        throw new Error(
+          "Usage: npm run sim -- replay export <FILE> --out <DIR|FILE.html> [--title TEXT] [--json]",
+        );
+      }
+      const res = exportReplayHtml(file, {
+        outDir: outFlag,
+        title: strFlag(flags, "title"),
+      });
+      outputJsonOrTable(
+        asJson,
+        res,
+        `Exported self-contained replay (${res.ticksRecorded} ticks, ${res.rooms.length} room(s), ${(res.bytesWritten / 1024).toFixed(1)} KB) -> ${res.outPath}`,
+      );
+      return;
+    }
+    throw new Error(`Unknown replay subcommand '${String(sub ?? "")}'. Expected 'trace', 'structure', or 'export'.`);
   }
 
   if (cmd === "rules") {

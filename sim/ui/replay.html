@@ -372,6 +372,7 @@
     </div>
   </aside>
 </div>
+<!-- __SIMLAB_EMBEDDED_REPLAY__ -->
 <script>
 "use strict";
 const KEYFRAME_INTERVAL = 100;
@@ -1505,6 +1506,32 @@ window.addEventListener("drop", (ev) => {
   el("dropOverlay").classList.remove("show");
   if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0]) handleFile(ev.dataTransfer.files[0]);
 });
+
+async function loadEmbeddedReplay() {
+  const node = document.getElementById("embeddedReplay");
+  if (!node || !node.textContent || !node.textContent.trim()) return;
+  clearLoadError();
+  try {
+    const payload = JSON.parse(node.textContent);
+    let text;
+    if (payload && payload.encoding === "gzip-base64" && typeof payload.data === "string") {
+      const bin = atob(payload.data);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      const unpacked = await gunzipBytes(u8);
+      text = new TextDecoder().decode(unpacked);
+    } else if (payload && payload.encoding === "jsonl" && typeof payload.data === "string") {
+      text = payload.data;
+    } else {
+      throw new Error("Unsupported embedded replay payload.");
+    }
+    const parsed = parseReplayText(text);
+    loadReplayObj(parsed, payload.fileName || "embedded-replay.jsonl");
+  } catch (err) {
+    showLoadError("Failed to load embedded replay: " + (err && err.message ? err.message : String(err)));
+  }
+}
+loadEmbeddedReplay();
 </script>
 </body>
 </html>
