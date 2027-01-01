@@ -93,7 +93,7 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "minStorageEnergy", aliases: ["min_storage_energy"], path: "minStorageEnergy", description: "Minimum total storage energy observed across sampled defender rooms (null if none)." },
   { name: "minSpawnEnergy", aliases: ["min_spawn_energy"], path: "minSpawnEnergy", description: "Minimum total spawn energy observed across sampled defender rooms (null if none)." },
   { name: "minTowerEnergy", aliases: ["min_tower_energy"], path: "minTowerEnergy", description: "Minimum total tower energy observed across sampled defender rooms (null if none)." },
-  { name: "roomEconomy", aliases: ["room_economy"], path: "roomEconomy", description: "Per-room, per-seat periodic economy rows including active non-owned (remote) rooms (harvested, delivered, pickedUp, spawn, build, upgrade, repair, storage contents, creep count)." },
+  { name: "roomEconomy", aliases: ["room_economy"], path: "roomEconomy", description: "Per-room, per-seat periodic economy rows including active non-owned (remote) rooms (harvested, delivered, deliveredTo by spawn/extension/tower/storage/terminal/link, pickedUp, spawn, build, upgrade, repair, storage contents, creep count)." },
   { name: "samples", path: "samples", description: "Periodic tile hit, tile loss tick, room energy, and room economy time-series samples (when spec.sample is set)." },
 ];
 

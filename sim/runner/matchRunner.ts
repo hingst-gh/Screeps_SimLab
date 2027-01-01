@@ -6,6 +6,7 @@ import { mkdirSync, existsSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import {
   calcBodyCost,
+  createEmptyDeliveredBreakdown,
   createFactionState,
   createWorldState,
   isFriendly,
@@ -14,6 +15,7 @@ import {
   type CreepDamageHistoryTick,
   type CreepDeathCause,
   type CreepDeathRecord,
+  type EnergyDeliveredBreakdown,
   type WorldState,
 } from "../engine/worldState.ts";
 import { getAdjacentRoomName, getRoomLinearDistance } from "../engine/coords.ts";
@@ -154,6 +156,7 @@ export interface RoomEconomyPeriodRow {
   periodEnd: number;
   energyHarvested: number;
   energyDelivered: number;
+  deliveredTo: EnergyDeliveredBreakdown;
   energyPickedUp: number;
   spawnEnergySpent: number;
   buildEnergySpent: number;
@@ -167,23 +170,27 @@ export interface RoomEconomyPeriodRow {
 
 export function formatRoomEconomyTable(rows: RoomEconomyPeriodRow[]): string {
   if (!rows || rows.length === 0) return "";
-  const cols = ["room", "seat", "owner", "period", "harvest", "delivered", "pickedUp", "spawn", "build", "upgrade", "repair", "storageE", "storageTot", "creeps"];
-  const body = rows.map((r) => [
-    r.roomName,
-    r.seatId,
-    r.ownerId,
-    `${r.periodStart}-${r.periodEnd}`,
-    String(r.energyHarvested),
-    String(r.energyDelivered),
-    String(r.energyPickedUp),
-    String(r.spawnEnergySpent),
-    String(r.buildEnergySpent),
-    String(r.upgradeEnergySpent),
-    String(r.repairEnergySpent),
-    String(r.storageEnergy),
-    String(r.storageTotal),
-    String(r.creepCount),
-  ]);
+  const cols = ["room", "seat", "owner", "period", "harvest", "delivered", "deliv(sp/ex/tw/st/tm/lk)", "pickedUp", "spawn", "build", "upgrade", "repair", "storageE", "storageTot", "creeps"];
+  const body = rows.map((r) => {
+    const d = r.deliveredTo ?? createEmptyDeliveredBreakdown();
+    return [
+      r.roomName,
+      r.seatId,
+      r.ownerId,
+      `${r.periodStart}-${r.periodEnd}`,
+      String(r.energyHarvested),
+      String(r.energyDelivered),
+      `${d.spawn}/${d.extension}/${d.tower}/${d.storage}/${d.terminal}/${d.link}`,
+      String(r.energyPickedUp),
+      String(r.spawnEnergySpent),
+      String(r.buildEnergySpent),
+      String(r.upgradeEnergySpent),
+      String(r.repairEnergySpent),
+      String(r.storageEnergy),
+      String(r.storageTotal),
+      String(r.creepCount),
+    ];
+  });
   const widths = cols.map((c, i) => Math.max(c.length, ...body.map((b) => b[i].length), 4));
   const lines = ["Room economy periods:"];
   lines.push("  " + cols.map((c, i) => c.padEnd(widths[i])).join("  "));
@@ -1977,6 +1984,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   interface EconCounterSnap {
     harvest: number;
     delivered: number;
+    deliveredTo: EnergyDeliveredBreakdown;
     pickedUp: number;
     spawn: number;
     build: number;
@@ -1986,11 +1994,20 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const zeroEconSnap = (): EconCounterSnap => ({
     harvest: 0,
     delivered: 0,
+    deliveredTo: createEmptyDeliveredBreakdown(),
     pickedUp: 0,
     spawn: 0,
     build: 0,
     upgrade: 0,
     repair: 0,
+  });
+  const snapDeliveredTo = (raw?: Partial<EnergyDeliveredBreakdown>): EnergyDeliveredBreakdown => ({
+    spawn: raw?.spawn ?? 0,
+    extension: raw?.extension ?? 0,
+    tower: raw?.tower ?? 0,
+    storage: raw?.storage ?? 0,
+    terminal: raw?.terminal ?? 0,
+    link: raw?.link ?? 0,
   });
   const prevEconByRoomSeat = new Map<string, EconCounterSnap>();
   if (sampleEnabled) {
@@ -2000,6 +2017,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         prevEconByRoomSeat.set(`${rn}\0${seatId}`, {
           harvest: ec.energyHarvested,
           delivered: ec.energyDelivered,
+          deliveredTo: snapDeliveredTo(ec.deliveredTo),
           pickedUp: ec.energyPickedUp,
           spawn: ec.spawnEnergySpent,
           build: ec.buildEnergySpent,
@@ -2031,9 +2049,18 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         if (world.factions[seatId]?.isNpc) continue;
         const mapKey = `${rn}\0${seatId}`;
         const prev = prevEconByRoomSeat.get(mapKey) ?? zeroEconSnap();
+        const curDeliveredTo = snapDeliveredTo(ec.deliveredTo);
         const delta: EconCounterSnap = {
           harvest: ec.energyHarvested - prev.harvest,
           delivered: ec.energyDelivered - prev.delivered,
+          deliveredTo: {
+            spawn: curDeliveredTo.spawn - prev.deliveredTo.spawn,
+            extension: curDeliveredTo.extension - prev.deliveredTo.extension,
+            tower: curDeliveredTo.tower - prev.deliveredTo.tower,
+            storage: curDeliveredTo.storage - prev.deliveredTo.storage,
+            terminal: curDeliveredTo.terminal - prev.deliveredTo.terminal,
+            link: curDeliveredTo.link - prev.deliveredTo.link,
+          },
           pickedUp: ec.energyPickedUp - prev.pickedUp,
           spawn: ec.spawnEnergySpent - prev.spawn,
           build: ec.buildEnergySpent - prev.build,
@@ -2043,6 +2070,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         prevEconByRoomSeat.set(mapKey, {
           harvest: ec.energyHarvested,
           delivered: ec.energyDelivered,
+          deliveredTo: curDeliveredTo,
           pickedUp: ec.energyPickedUp,
           spawn: ec.spawnEnergySpent,
           build: ec.buildEnergySpent,
@@ -2149,6 +2177,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         periodEnd,
         energyHarvested: delta.harvest,
         energyDelivered: delta.delivered,
+        deliveredTo: delta.deliveredTo,
         energyPickedUp: delta.pickedUp,
         spawnEnergySpent: delta.spawn,
         buildEnergySpent: delta.build,

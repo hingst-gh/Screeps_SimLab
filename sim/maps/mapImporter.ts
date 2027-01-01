@@ -2,7 +2,7 @@
 // with permanent terrain caching, dated object caching, rate limiting, resume, offline support,
 // neutral sector coordinate shifting, and partial map loading with closed omitted edges.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { classifyRoomType, formatRoomName, parseRoomName } from "../engine/coords.ts";
 import {
@@ -33,34 +33,117 @@ export interface MemoryIdCheckReport {
   foundInWorld: number;
   missingFromWorld: number;
   missingSample: string[];
+  missingPaths: Array<{ id: string; path: string }>;
+  outsideIdsDropped?: number;
 }
 
 export const HEX_OBJECT_ID_RE = /(?<![0-9a-fA-F])([0-9a-f]{24})(?![0-9a-fA-F])/g;
+const EXACT_HEX_OBJECT_ID_RE = /^[0-9a-f]{24}$/;
+
+/**
+ * Collects distinct 24-character lowercase hexadecimal Screeps object IDs mapped to their
+ * first-seen JSON path from any JSON value.
+ */
+export function findHexIdsWithPathsInObject(data: unknown): Map<string, string> {
+  const idPaths = new Map<string, string>();
+  const scanStr = (s: string, path: string) => {
+    HEX_OBJECT_ID_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = HEX_OBJECT_ID_RE.exec(s)) !== null) {
+      if (!idPaths.has(m[1])) idPaths.set(m[1], path);
+    }
+  };
+  const walk = (val: unknown, path: string) => {
+    if (typeof val === "string") {
+      scanStr(val, path);
+    } else if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) walk(val[i], `${path}[${i}]`);
+    } else if (val && typeof val === "object") {
+      for (const [k, v] of Object.entries(val as Record<string, any>)) {
+        const nextPath = path ? `${path}.${k}` : k;
+        scanStr(k, nextPath);
+        walk(v, nextPath);
+      }
+    }
+  };
+  walk(data, "Memory");
+  return idPaths;
+}
 
 /**
  * Collects distinct 24-character lowercase hexadecimal Screeps object IDs from any JSON value.
  */
 export function findHexIdsInObject(data: unknown): Set<string> {
-  const ids = new Set<string>();
-  const scanStr = (s: string) => {
-    HEX_OBJECT_ID_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = HEX_OBJECT_ID_RE.exec(s)) !== null) ids.add(m[1]);
+  return new Set(findHexIdsWithPathsInObject(data).keys());
+}
+
+/**
+ * Scans cached room object JSON files outside `importedRealRooms` under `apiCacheDir/objects/`
+ * and returns their object IDs, excluding any ID present in `worldIds` so entities that moved
+ * into the imported grid are never stripped.
+ */
+export function collectOutsideGridCachedObjectIds(
+  apiCacheDir: string,
+  importedRealRooms: ReadonlySet<string>,
+  worldIds?: ReadonlySet<string>,
+): Set<string> {
+  const outsideIds = new Set<string>();
+  const objDir = join(apiCacheDir, "objects");
+  if (!existsSync(objDir)) return outsideIds;
+  const files = readdirSync(objDir).filter((f) => f.endsWith(".json")).sort();
+  const maybeAdd = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const id = raw.trim();
+    if (!EXACT_HEX_OBJECT_ID_RE.test(id)) return;
+    if (worldIds && worldIds.has(id)) return;
+    outsideIds.add(id);
   };
-  const walk = (val: unknown) => {
-    if (typeof val === "string") {
-      scanStr(val);
-    } else if (Array.isArray(val)) {
-      for (let i = 0; i < val.length; i++) walk(val[i]);
-    } else if (val && typeof val === "object") {
-      for (const [k, v] of Object.entries(val as Record<string, any>)) {
-        scanStr(k);
-        walk(v);
+  for (const file of files) {
+    let data: any;
+    try {
+      data = JSON.parse(readFileSync(join(objDir, file), "utf8"));
+    } catch {
+      continue;
+    }
+    const roomName =
+      typeof data?.roomName === "string" && EXACT_ROOM_NAME_RE.test(data.roomName)
+        ? data.roomName
+        : file.slice(0, -5);
+    if (!EXACT_ROOM_NAME_RE.test(roomName) || importedRealRooms.has(roomName)) continue;
+    if (Array.isArray(data.objects)) {
+      for (const obj of data.objects) {
+        if (!obj || typeof obj !== "object") continue;
+        maybeAdd(obj._id);
+        maybeAdd(obj.id);
       }
     }
-  };
-  walk(data);
-  return ids;
+    if (Array.isArray(data.flags)) {
+      for (const fl of data.flags) {
+        if (!fl || typeof fl !== "object") continue;
+        maybeAdd(fl._id);
+        maybeAdd(fl.id);
+      }
+    }
+  }
+  return outsideIds;
+}
+
+function hasHexIdInSet(raw: string, idSet: ReadonlySet<string>): boolean {
+  if (!raw || idSet.size === 0) return false;
+  HEX_OBJECT_ID_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = HEX_OBJECT_ID_RE.exec(raw)) !== null) {
+    if (idSet.has(m[1])) return true;
+  }
+  return false;
+}
+
+function objectHasDirectOutsideId(obj: Record<string, any>, idSet: ReadonlySet<string>): boolean {
+  for (const [k, v] of Object.entries(obj)) {
+    if (hasHexIdInSet(k, idSet)) return true;
+    if (typeof v === "string" && hasHexIdInSet(v, idSet)) return true;
+  }
+  return false;
 }
 
 export interface ImportMapOptions {
@@ -452,6 +535,8 @@ export function sanitizeImportedMapMemory(
     memoryKeys?: ReadonlyArray<string>;
     myUsername?: string;
     knownForeignUsernames?: ReadonlyArray<string>;
+    outsideObjectIds?: ReadonlySet<string>;
+    stats?: { outsideIdsDropped: number };
   },
 ): Record<string, any> {
   const mode = opts?.memoryMode ?? (opts?.memoryKeys && opts.memoryKeys.length > 0 ? "keys" : "strip");
@@ -556,7 +641,13 @@ export function sanitizeImportedMapMemory(
     return out;
   };
 
-  // Pass 2: Drop unimported room keys/values/array items, rewrite mapped rooms & player names.
+  const outsideIds = opts?.outsideObjectIds;
+  const stats = opts?.stats;
+  const dropOutsideId = () => {
+    if (stats) stats.outsideIdsDropped++;
+  };
+
+  // Pass 2: Drop unimported room keys/values/array items & outside cached object IDs, rewrite mapped rooms & player names.
   const sanitizeValue = (val: any): any => {
     if (typeof val === "string") {
       return rewriteCleanStr(val);
@@ -570,6 +661,16 @@ export function sanitizeImportedMapMemory(
         if (item && typeof item === "object" && !Array.isArray(item) && objectHasDirectUnimportedRoom(item, realRoomsSet)) {
           continue;
         }
+        if (outsideIds && outsideIds.size > 0) {
+          if (typeof item === "string" && hasHexIdInSet(item, outsideIds)) {
+            dropOutsideId();
+            continue;
+          }
+          if (item && typeof item === "object" && !Array.isArray(item) && objectHasDirectOutsideId(item, outsideIds)) {
+            dropOutsideId();
+            continue;
+          }
+        }
         next.push(sanitizeValue(item));
       }
       return next;
@@ -579,6 +680,12 @@ export function sanitizeImportedMapMemory(
       for (const [k, v] of Object.entries(val)) {
         if (hasRoomTokenOutsideSet(k, realRoomsSet)) continue;
         if (typeof v === "string" && hasRoomTokenOutsideSet(v, realRoomsSet)) continue;
+        if (outsideIds && outsideIds.size > 0) {
+          if (hasHexIdInSet(k, outsideIds) || (typeof v === "string" && hasHexIdInSet(v, outsideIds))) {
+            dropOutsideId();
+            continue;
+          }
+        }
         const cleanKey = playerNameMap.get(k) ?? rewriteCleanStr(k);
         next[cleanKey] = sanitizeValue(v);
       }
@@ -628,6 +735,10 @@ export function sanitizeImportedMapMemory(
           if (mapped) {
             objOut[mapped] = sanitizeValue(ev);
           } else if (!hasRoomTokenOutsideSet(ek, realRoomsSet)) {
+            if (outsideIds && outsideIds.size > 0 && hasHexIdInSet(ek, outsideIds)) {
+              dropOutsideId();
+              continue;
+            }
             const cleanKey = playerNameMap.get(ek) ?? rewriteCleanStr(ek);
             objOut[cleanKey] = sanitizeValue(ev);
           }
@@ -637,6 +748,12 @@ export function sanitizeImportedMapMemory(
     } else {
       if (hasRoomTokenOutsideSet(k, realRoomsSet)) continue;
       if (typeof v === "string" && hasRoomTokenOutsideSet(v, realRoomsSet)) continue;
+      if (outsideIds && outsideIds.size > 0) {
+        if (hasHexIdInSet(k, outsideIds) || (typeof v === "string" && hasHexIdInSet(v, outsideIds))) {
+          dropOutsideId();
+          continue;
+        }
+      }
       const cleanKey = playerNameMap.get(k) ?? rewriteCleanStr(k);
       out[cleanKey] = sanitizeValue(v);
     }
@@ -1451,20 +1568,8 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   let sanitizedMemory: Record<string, any> | undefined;
   let memoryIdCheck: MemoryIdCheckReport | undefined;
   if (importedMemory && memoryPath) {
-    sanitizedMemory = sanitizeImportedMapMemory(importedMemory, realToNeutralMap, {
-      withCreeps: Boolean(opts.withCreeps),
-      importedCreepNames,
-      rawToNeutralCreepName,
-      rawToNeutralSpawnName,
-      rawToNeutralFlagName,
-      memoryMode,
-      memoryKeys,
-      myUsername,
-      knownForeignUsernames: Array.from(knownForeignUsernames),
-    });
-    assertNoUnimportedRoomsInMemory(sanitizedMemory, neutralGridRooms, realNames, "memory.json");
-
-    // Check distinct 24-char lowercase hex object IDs in published memory against the imported world.
+    // Collect all object IDs present inside the imported world before sanitizing memory,
+    // so IDs that moved into the grid are never stripped even if cached outside the grid.
     const worldIds = new Set<string>();
     for (const entry of Object.values(roomsManifest)) {
       if (entry.controller?.id) worldIds.add(entry.controller.id);
@@ -1479,19 +1584,40 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       for (const ru of entry.ruins ?? []) if (ru.id) worldIds.add(ru.id);
       for (const fl of entry.flags ?? []) if (fl.id) worldIds.add(fl.id);
     }
-    const memIds = findHexIdsInObject(sanitizedMemory);
+    const outsideObjectIds = collectOutsideGridCachedObjectIds(apiCacheDir, realNames, worldIds);
+    const sanitizeStats = { outsideIdsDropped: 0 };
+
+    sanitizedMemory = sanitizeImportedMapMemory(importedMemory, realToNeutralMap, {
+      withCreeps: Boolean(opts.withCreeps),
+      importedCreepNames,
+      rawToNeutralCreepName,
+      rawToNeutralSpawnName,
+      rawToNeutralFlagName,
+      memoryMode,
+      memoryKeys,
+      myUsername,
+      knownForeignUsernames: Array.from(knownForeignUsernames),
+      outsideObjectIds,
+      stats: sanitizeStats,
+    });
+    assertNoUnimportedRoomsInMemory(sanitizedMemory, neutralGridRooms, realNames, "memory.json");
+
+    // Check distinct 24-char lowercase hex object IDs in published memory against the imported world.
+    const memIdPaths = findHexIdsWithPathsInObject(sanitizedMemory);
     let foundInWorld = 0;
-    const missing: string[] = [];
-    for (const id of memIds) {
+    const missingEntries: Array<{ id: string; path: string }> = [];
+    for (const [id, path] of memIdPaths.entries()) {
       if (worldIds.has(id)) foundInWorld++;
-      else missing.push(id);
+      else missingEntries.push({ id, path });
     }
-    missing.sort();
+    missingEntries.sort((a, b) => a.id.localeCompare(b.id) || a.path.localeCompare(b.path));
     memoryIdCheck = {
-      totalInMemory: memIds.size,
+      totalInMemory: memIdPaths.size,
       foundInWorld,
-      missingFromWorld: missing.length,
-      missingSample: missing.slice(0, 10),
+      missingFromWorld: missingEntries.length,
+      missingSample: missingEntries.slice(0, 10).map((e) => e.id),
+      missingPaths: missingEntries.slice(0, 10),
+      ...(sanitizeStats.outsideIdsDropped > 0 ? { outsideIdsDropped: sanitizeStats.outsideIdsDropped } : {}),
     };
 
     // Back-fill sanitized creep memory entries onto exported creep records.

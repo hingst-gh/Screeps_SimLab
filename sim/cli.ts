@@ -180,7 +180,7 @@ Usage:
                      [--memory-mode strip|keys] [--memory-keys a,b,c] [--refresh] [--offline] [--json]
   npm run sim -- replay trace <FILE> --owner <SEAT> [--name-match TEXT] [--room R] [--from N] [--to M] [--every K] [--json]
   npm run sim -- replay structure <FILE> --room <R> --x <X> --y <Y> [--from N] [--to M] [--json]
-  npm run sim -- rules [--state done|excluded|missing] [--json]
+  npm run sim -- rules [--state done|partial|excluded|missing] [--json]
 
 Stock presets: ${listStockPresets().join(", ")} (aliases: rcl8, rcl8-t3)
 Suites: ${BUILTIN_SUITES.map((s) => s.name).join(", ")}
@@ -1341,9 +1341,14 @@ async function main(): Promise<void> {
       offline: Boolean(flags.offline),
     });
     const idCheck = res.memoryIdCheck;
+    const droppedText = idCheck?.outsideIdsDropped ? `, ${idCheck.outsideIdsDropped} outside-id entries dropped` : "";
     const idCheckText = idCheck
-      ? ` | memoryIds=${idCheck.foundInWorld}/${idCheck.totalInMemory} (${idCheck.missingFromWorld} missing)`
+      ? ` | memoryIds=${idCheck.foundInWorld}/${idCheck.totalInMemory} (${idCheck.missingFromWorld} missing${droppedText})`
       : "";
+    const missingPathsText =
+      idCheck && idCheck.missingPaths && idCheck.missingPaths.length > 0
+        ? `\nMissing memory IDs (up to 10): ${idCheck.missingPaths.map((m) => `${m.path} (${m.id})`).join(", ")}`
+        : "";
     const warnText =
       res.warnings && res.warnings.length > 0
         ? `\n${res.warnings.map((w) => `WARNING: ${w}`).join("\n")}`
@@ -1371,7 +1376,7 @@ async function main(): Promise<void> {
         apiCacheDir: res.apiCacheDir,
         apiCalls: res.apiCalls,
       },
-      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}${res.manifest.gameTime !== undefined ? `, gameTime=${res.manifest.gameTime}` : ""}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}${idCheckText}${warnText}`,
+      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}${res.manifest.gameTime !== undefined ? `, gameTime=${res.manifest.gameTime}` : ""}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}${idCheckText}${missingPathsText}${warnText}`,
     );
     return;
   }
@@ -1451,11 +1456,11 @@ async function main(): Promise<void> {
   if (cmd === "rules") {
     validateFlags("rules", flags, new Set(["state", "json", "help"]));
     const rawState = strFlag(flags, "state");
-    const validStates = new Set<RuleState>(["done", "excluded", "missing"]);
+    const validStates = new Set<RuleState>(["done", "partial", "excluded", "missing"]);
     if (rawState !== undefined && !validStates.has(rawState as RuleState)) {
       const nearest = findNearestName(rawState, validStates);
       throw new Error(
-        `Invalid --state '${rawState}'.${nearest ? ` Did you mean '${nearest}'?` : " Expected 'done', 'excluded', or 'missing'."}`,
+        `Invalid --state '${rawState}'.${nearest ? ` Did you mean '${nearest}'?` : " Expected 'done', 'partial', 'excluded', or 'missing'."}`,
       );
     }
     const stateFilter = rawState as RuleState | undefined;

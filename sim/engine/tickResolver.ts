@@ -25,6 +25,7 @@ import {
   updateFactionGpl,
   validateConstructionSitePlacement,
   type CreepDeathCause,
+  type EnergyDeliveryTarget,
   type WorldState,
   type IntentRecord,
   type CreepState,
@@ -44,7 +45,7 @@ import {
 } from "./npcAi.ts";
 
 const OBSTACLE_SET = new Set<string>(C.OBSTACLE_OBJECT_TYPES);
-const ENERGY_DELIVERY_STRUCTURES = new Set(["spawn", "extension", "tower", "storage", "terminal", "link"]);
+const ENERGY_DELIVERY_STRUCTURES = new Set<EnergyDeliveryTarget>(["spawn", "extension", "tower", "storage", "terminal", "link"]);
 const sharedIndex = new SpatialIndex();
 
 // Test-only mutation switch used exclusively by the fuzzer self-test in sim/tests/rules.test.ts.
@@ -2911,9 +2912,13 @@ function resolveLogisticsIntent(world: WorldState, idx: SpatialIndex, it: Intent
     if (amt <= 0) return;
     removeStore(src.store, res, amt);
     addStore(dst.store, res, amt);
-    if (res === "energy" && ENERGY_DELIVERY_STRUCTURES.has(dst.kind) && dst.ownerId === it.factionId) {
+    if (res === "energy" && ENERGY_DELIVERY_STRUCTURES.has(dst.kind as EnergyDeliveryTarget) && dst.ownerId === it.factionId) {
       const dEcon = getRoomSeatEcon(world, dst.pos.roomName, it.factionId);
-      if (dEcon) dEcon.energyDelivered += amt;
+      if (dEcon) {
+        dEcon.energyDelivered += amt;
+        const targetKind = dst.kind as EnergyDeliveryTarget;
+        dEcon.deliveredTo[targetKind] = (dEcon.deliveredTo[targetKind] ?? 0) + amt;
+      }
     }
     logEvent(world, src.pos.roomName, C.EVENT_TRANSFER, it.actorId, { targetId: it.args.targetId, resourceType: res, amount: amt });
   } else if (it.kind === "withdraw" || it.kind === "pc_withdraw") {

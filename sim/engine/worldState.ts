@@ -386,6 +386,13 @@ export interface RoomStatusInfo {
   timestamp: number | null;
 }
 
+export type EnergyDeliveryTarget = "spawn" | "extension" | "tower" | "storage" | "terminal" | "link";
+export type EnergyDeliveredBreakdown = Record<EnergyDeliveryTarget, number>;
+
+export function createEmptyDeliveredBreakdown(): EnergyDeliveredBreakdown {
+  return { spawn: 0, extension: 0, tower: 0, storage: 0, terminal: 0, link: 0 };
+}
+
 export interface RoomSeatEconCounters {
   energyHarvested: number;
   spawnEnergySpent: number;
@@ -393,6 +400,7 @@ export interface RoomSeatEconCounters {
   upgradeEnergySpent: number;
   repairEnergySpent: number;
   energyDelivered: number;
+  deliveredTo: EnergyDeliveredBreakdown;
   energyPickedUp: number;
 }
 
@@ -643,9 +651,12 @@ export function getRoomSeatEcon(
       upgradeEnergySpent: 0,
       repairEnergySpent: 0,
       energyDelivered: 0,
+      deliveredTo: createEmptyDeliveredBreakdown(),
       energyPickedUp: 0,
     };
     room.econBySeat[seatId] = entry;
+  } else if (!entry.deliveredTo) {
+    entry.deliveredTo = createEmptyDeliveredBreakdown();
   }
   return entry;
 }

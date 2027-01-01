@@ -1,7 +1,7 @@
-// sim/referee/rulesCatalog.ts — Canonical list of every rule row in the Sim Lab rules matrix (3.1–3.7).
+// sim/referee/rulesCatalog.ts — Canonical list of every rule row in the Sim Lab rules matrix (3.1–3.8).
 // Single source of truth consumed by `npm run sim -- rules` and `sim/referee/exclusions.ts`.
 
-export type RuleState = "done" | "excluded" | "missing";
+export type RuleState = "done" | "partial" | "excluded" | "missing";
 
 export interface RuleCatalogEntry {
   id: string;
@@ -73,12 +73,21 @@ export const RULES_CATALOG: readonly RuleCatalogEntry[] = [
   { id: "U2", section: "3.7 CPU/Mem", state: "done", summary: "Watchdog stops infinite loops, adapts batch size, and blocks orders after tickLimit" },
   { id: "U3", section: "3.7 CPU/Mem", state: "done", summary: "Global survives ticks and resets on forced global reset while Memory persists" },
   { id: "U4", section: "3.7 CPU/Mem", state: "done", summary: "Console output, uncaught errors (tick+stack), and Game.notify are captured" },
+
+  // 3.8 Scope (what is and is not simulated)
+  { id: "X1", section: "3.8 Scope", state: "partial", summary: "Power creep abilities: 19 Operator powers accepted and 17 resolved/fuzzed; PWR_OPERATE_LAB bonus and PWR_DISRUPT_TERMINAL blocking are not applied" },
+  { id: "X2", section: "3.8 Scope", state: "done", summary: "Factory levels: levels 1-5 set by PWR_OPERATE_FACTORY, commodity recipes, store caps, and cooldowns are simulated" },
+  { id: "X3", section: "3.8 Scope", state: "partial", summary: "Market orders and deals: player/NPC orders, deals, fees, credits, and transaction logs work; getHistory(), live price ticks, and inter-shard token orders are not simulated" },
+  { id: "X4", section: "3.8 Scope", state: "partial", summary: "Deposits: harvesting, exhaustion cooldown scaling, and decay reset work for placed/imported deposits; automatic highway deposit spawning is not simulated" },
+  { id: "X5", section: "3.8 Scope", state: "partial", summary: "Strongholds: levels 1-5 templates, deploy/collapse timers, defenders, tower refill, and coreRewards work when placed/spawned; automatic sector spawning is not simulated" },
+  { id: "X6", section: "3.8 Scope", state: "missing", summary: "Inter-shard portals: intra-shard portals work, but inter-shard portals, cross-shard travel, and InterShardMemory.getRemote() are not simulated" },
 ];
 
 export interface RulesSummaryResult {
   counts: {
     total: number;
     done: number;
+    partial: number;
     excluded: number;
     missing: number;
   };
@@ -90,6 +99,7 @@ export function getRulesSummary(stateFilter?: RuleState): RulesSummaryResult {
   const counts = {
     total: RULES_CATALOG.length,
     done: 0,
+    partial: 0,
     excluded: 0,
     missing: 0,
   };
@@ -109,7 +119,7 @@ export function getRulesSummary(stateFilter?: RuleState): RulesSummaryResult {
 export function formatRulesTable(stateFilter?: RuleState): string {
   const res = getRulesSummary(stateFilter);
   const lines: string[] = [
-    `Rules: total=${res.counts.total} done=${res.counts.done} excluded=${res.counts.excluded} missing=${res.counts.missing}` +
+    `Rules: total=${res.counts.total} done=${res.counts.done} partial=${res.counts.partial} excluded=${res.counts.excluded} missing=${res.counts.missing}` +
       (res.filter ? ` (filter: ${res.filter})` : ""),
   ];
   for (const r of res.rules) {

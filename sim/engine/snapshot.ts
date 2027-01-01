@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path";
 import { createPrng, IdGenerator, type PrngFn } from "./prng.ts";
 import { decodeTerrain, encodeTerrain } from "../maps/mapGenerator.ts";
 import { invalidateRoomActivity } from "./roomActivity.ts";
+import { createEmptyDeliveredBreakdown } from "./worldState.ts";
 import type {
   CombatBeam,
   ConstructionSiteState,
@@ -177,9 +178,19 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
   const rooms: Record<string, RoomState> = {};
   for (const [k, r] of Object.entries(snap.rooms)) {
     const { terrainEncoded, ...rest } = r;
+    const rawEcon = rest.econBySeat ? deepClone(rest.econBySeat) : {};
+    for (const sid of Object.keys(rawEcon)) {
+      const ec = rawEcon[sid];
+      if (ec && typeof ec === "object") {
+        ec.deliveredTo = {
+          ...createEmptyDeliveredBreakdown(),
+          ...(ec.deliveredTo && typeof ec.deliveredTo === "object" ? ec.deliveredTo : {}),
+        };
+      }
+    }
     rooms[k] = {
       ...deepClone(rest),
-      econBySeat: rest.econBySeat ? deepClone(rest.econBySeat) : {},
+      econBySeat: rawEcon,
       terrain: decodeTerrain(terrainEncoded),
     };
   }

@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { RuleDiff } from "../referee/converter.ts";
+import { createEmptyDeliveredBreakdown, type EnergyDeliveredBreakdown } from "../engine/worldState.ts";
 
 export const DEFAULT_DB_PATH = resolve("sim/data/simlab.sqlite");
 
@@ -308,6 +309,7 @@ export class SimDatabase {
         period_end INTEGER NOT NULL,
         energy_harvested INTEGER NOT NULL,
         energy_delivered INTEGER NOT NULL DEFAULT 0,
+        delivered_to_json TEXT NOT NULL DEFAULT '{}',
         energy_picked_up INTEGER NOT NULL DEFAULT 0,
         spawn_energy_spent INTEGER NOT NULL,
         build_energy_spent INTEGER NOT NULL,
@@ -406,6 +408,9 @@ export class SimDatabase {
     }
     if (!reCols.has("energy_delivered")) {
       this.db.exec("ALTER TABLE room_economy_periods ADD COLUMN energy_delivered INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!reCols.has("delivered_to_json")) {
+      this.db.exec("ALTER TABLE room_economy_periods ADD COLUMN delivered_to_json TEXT NOT NULL DEFAULT '{}';");
     }
     if (!reCols.has("energy_picked_up")) {
       this.db.exec("ALTER TABLE room_economy_periods ADD COLUMN energy_picked_up INTEGER NOT NULL DEFAULT 0;");
@@ -559,6 +564,7 @@ export class SimDatabase {
       periodEnd: number;
       energyHarvested: number;
       energyDelivered: number;
+      deliveredTo?: EnergyDeliveredBreakdown;
       energyPickedUp: number;
       spawnEnergySpent: number;
       buildEnergySpent: number;
@@ -574,11 +580,11 @@ export class SimDatabase {
     const stmt = this.db.prepare(
       `INSERT INTO room_economy_periods (
         run_id, room_name, seat_id, owner_id, period_start, period_end,
-        energy_harvested, energy_delivered, energy_picked_up,
+        energy_harvested, energy_delivered, delivered_to_json, energy_picked_up,
         spawn_energy_spent, build_energy_spent,
         upgrade_energy_spent, repair_energy_spent,
         storage_energy, storage_total, storage_contents_json, creep_count
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.db.exec("BEGIN");
     try {
@@ -592,6 +598,7 @@ export class SimDatabase {
           r.periodEnd,
           r.energyHarvested,
           r.energyDelivered ?? 0,
+          JSON.stringify({ ...createEmptyDeliveredBreakdown(), ...(r.deliveredTo ?? {}) }),
           r.energyPickedUp ?? 0,
           r.spawnEnergySpent,
           r.buildEnergySpent,
@@ -618,6 +625,7 @@ export class SimDatabase {
     periodEnd: number;
     energyHarvested: number;
     energyDelivered: number;
+    deliveredTo: EnergyDeliveredBreakdown;
     energyPickedUp: number;
     spawnEnergySpent: number;
     buildEnergySpent: number;
@@ -631,7 +639,7 @@ export class SimDatabase {
     const rows = this.db
       .prepare(
         `SELECT room_name, seat_id, owner_id, period_start, period_end,
-                energy_harvested, energy_delivered, energy_picked_up,
+                energy_harvested, energy_delivered, delivered_to_json, energy_picked_up,
                 spawn_energy_spent, build_energy_spent,
                 upgrade_energy_spent, repair_energy_spent,
                 storage_energy, storage_total, storage_contents_json, creep_count
@@ -647,6 +655,13 @@ export class SimDatabase {
       } catch {
         storageContents = {};
       }
+      let parsedDelivered: Partial<EnergyDeliveredBreakdown> = {};
+      try {
+        const raw = JSON.parse(r.delivered_to_json || "{}");
+        if (raw && typeof raw === "object") parsedDelivered = raw;
+      } catch {
+        parsedDelivered = {};
+      }
       return {
         roomName: String(r.room_name),
         seatId: String(r.seat_id || r.owner_id),
@@ -655,6 +670,7 @@ export class SimDatabase {
         periodEnd: Number(r.period_end),
         energyHarvested: Number(r.energy_harvested),
         energyDelivered: Number(r.energy_delivered ?? 0),
+        deliveredTo: { ...createEmptyDeliveredBreakdown(), ...parsedDelivered },
         energyPickedUp: Number(r.energy_picked_up ?? 0),
         spawnEnergySpent: Number(r.spawn_energy_spent),
         buildEnergySpent: Number(r.build_energy_spent),
@@ -937,7 +953,7 @@ export function mergeMultipleDatabases(
       }
       const econRows = src.runRawReadOnlyQuery(
         `SELECT room_name, seat_id, owner_id, period_start, period_end,
-                energy_harvested, energy_delivered, energy_picked_up,
+                energy_harvested, energy_delivered, delivered_to_json, energy_picked_up,
                 spawn_energy_spent, build_energy_spent,
                 upgrade_energy_spent, repair_energy_spent,
                 storage_energy, storage_total, storage_contents_json, creep_count
@@ -949,6 +965,13 @@ export function mergeMultipleDatabases(
           econRows.map((er) => {
             let storageContents: Record<string, number> = {};
             try { storageContents = JSON.parse(er.storage_contents_json || "{}"); } catch { storageContents = {}; }
+            let parsedDelivered: Partial<EnergyDeliveredBreakdown> = {};
+            try {
+              const raw = JSON.parse(er.delivered_to_json || "{}");
+              if (raw && typeof raw === "object") parsedDelivered = raw;
+            } catch {
+              parsedDelivered = {};
+            }
             return {
               roomName: String(er.room_name),
               seatId: String(er.seat_id || er.owner_id),
@@ -957,6 +980,7 @@ export function mergeMultipleDatabases(
               periodEnd: Number(er.period_end),
               energyHarvested: Number(er.energy_harvested),
               energyDelivered: Number(er.energy_delivered ?? 0),
+              deliveredTo: { ...createEmptyDeliveredBreakdown(), ...parsedDelivered },
               energyPickedUp: Number(er.energy_picked_up ?? 0),
               spawnEnergySpent: Number(er.spawn_energy_spent),
               buildEnergySpent: Number(er.build_energy_spent),

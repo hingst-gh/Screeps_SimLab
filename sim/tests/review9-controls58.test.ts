@@ -542,17 +542,18 @@ module.exports.loop = function() {
     }
   });
 
-  it("Control 7: rules CLI lists all 47 matrix rows matching EXCLUDED_RULES and missing PathFinder rows", () => {
+  it("Control 7: rules CLI lists all 53 matrix rows matching EXCLUDED_RULES and scope rows", () => {
     const textRes = runCli(["rules"]);
     assert.equal(textRes.status, 0, textRes.stderr);
-    assert.ok(textRes.stdout.includes("total=47"), textRes.stdout);
+    assert.ok(textRes.stdout.includes("total=53"), textRes.stdout);
+    assert.ok(textRes.stdout.includes("partial=4"), textRes.stdout);
 
     const jsonRes = runCli(["rules", "--json"]);
     assert.equal(jsonRes.status, 0, jsonRes.stderr);
     const all = JSON.parse(jsonRes.stdout);
-    assert.equal(all.counts.total, 47);
-    assert.equal(all.rules.length, 47);
-    assert.equal(all.counts.done + all.counts.excluded + all.counts.missing, 47);
+    assert.equal(all.counts.total, 53);
+    assert.equal(all.rules.length, 53);
+    assert.equal(all.counts.done + all.counts.partial + all.counts.excluded + all.counts.missing, 53);
 
     const exclRes = runCli(["rules", "--state", "excluded", "--json"]);
     assert.equal(exclRes.status, 0, exclRes.stderr);
@@ -563,13 +564,14 @@ module.exports.loop = function() {
     );
     assert.deepEqual(excl.rules.map((r: any) => r.id), []);
     assert.equal(all.counts.excluded, 0);
-    assert.equal(all.counts.done, 47);
-    assert.equal(all.counts.missing, 0);
+    assert.equal(all.counts.done, 48);
+    assert.equal(all.counts.partial, 4);
+    assert.equal(all.counts.missing, 1);
 
     const missRes = runCli(["rules", "--state", "missing", "--json"]);
     assert.equal(missRes.status, 0, missRes.stderr);
     const miss = JSON.parse(missRes.stdout);
-    assert.deepEqual(miss.rules.map((r: any) => r.id), []);
+    assert.deepEqual(miss.rules.map((r: any) => r.id), ["X6"]);
 
     const badFlag = runCli(["rules", "--sttae", "excluded"]);
     assert.notEqual(badFlag.status, 0);
