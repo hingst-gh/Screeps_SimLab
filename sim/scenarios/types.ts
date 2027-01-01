@@ -250,11 +250,33 @@ export interface ScenarioSaveStateSpec {
   tick?: number;
 }
 
+export interface SeatSpawnSpec {
+  x: number;
+  y: number;
+  name?: string;
+  energy?: number;
+  hits?: number;
+}
+
+export interface SeatStructureSpec {
+  type: string;
+  x: number;
+  y: number;
+  name?: string;
+  energy?: number;
+  store?: Record<string, number>;
+  hits?: number;
+  isPublic?: boolean;
+}
+
 export interface SeatRoomSetupSpec {
   roomName: string;
   rcl?: number;
   basePath?: string;
   rampartsPath?: string | string[];
+  skipWallTiles?: boolean;
+  spawn?: SeatSpawnSpec;
+  structures?: SeatStructureSpec[];
   supply?: DefenderSupplySpec;
   stock?: string | string[];
   safeModes?: number;
@@ -305,6 +327,9 @@ export interface FactionControllerSpec {
   rcl?: number;
   basePath?: string;
   rampartsPath?: string | string[];
+  skipWallTiles?: boolean;
+  spawn?: SeatSpawnSpec;
+  structures?: SeatStructureSpec[];
   supply?: DefenderSupplySpec;
   stock?: string | string[];
   gcl?: number | { level: number; progress?: number; progressTotal?: number };

@@ -77,6 +77,13 @@ export interface RampartOverlayFile {
   meta?: Record<string, any>;
 }
 
+export interface SkippedStampStructure {
+  type: string;
+  x: number;
+  y: number;
+  reason: "wall" | "controller_tile" | "source_tile" | "no_mineral" | "out_of_bounds";
+}
+
 export interface AppliedBaseResult {
   mapId: string;
   centerRoom: string;
@@ -88,6 +95,9 @@ export interface AppliedBaseResult {
   safeModes?: number;
   appliedOverlayNames: string[];
   counts: Record<string, number>;
+  skippedStructures: SkippedStampStructure[];
+  skippedCount: number;
+  skippedByType: Record<string, number>;
 }
 
 function parseNonNegInt(val: unknown): number | undefined {
@@ -253,7 +263,7 @@ export function applyBaseStampAndOverlays(
   base: BaseStampFile,
   ownerId: string,
   overlays: RampartOverlayFile[] = [],
-  opts?: { skipBaseWallsAndRamparts?: boolean; centerRoom?: string; existingBlueprint?: RoomBlueprint },
+  opts?: { skipBaseWallsAndRamparts?: boolean; skipWallTiles?: boolean; centerRoom?: string; existingBlueprint?: RoomBlueprint },
 ): AppliedBaseResult {
   const metaSources = Array.isArray(base.meta?.sources)
     ? base.meta!.sources.filter((p: any) => p && Number.isInteger(p.x) && Number.isInteger(p.y)).map((p: any) => ({ x: p.x, y: p.y }))
@@ -305,7 +315,16 @@ export function applyBaseStampAndOverlays(
 
   const counts: Record<string, number> = {};
   const skipWalls = opts?.skipBaseWallsAndRamparts ?? overlays.length > 0;
+  const skipWallTiles = Boolean(opts?.skipWallTiles);
   const placed: BlueprintStructure[] = [];
+  const skippedStructures: SkippedStampStructure[] = [];
+  const rawSkippedByType: Record<string, number> = {};
+  const recordSkip = (type: string, x: number, y: number, reason: SkippedStampStructure["reason"]) => {
+    skippedStructures.push({ type, x, y, reason });
+    rawSkippedByType[type] = (rawSkippedByType[type] ?? 0) + 1;
+  };
+  const existingSourceKeys = new Set(centerBp.sources.map((s) => `${s.x},${s.y}`));
+  const existingMineralKeys = new Set(centerBp.minerals.map((m) => `${m.x},${m.y}`));
 
   const baseCtrlStruct = base.structures.find((s) => s.type === "controller");
   // Preserve or create controller at RCL = base.rcl owned by ownerId
@@ -328,6 +347,7 @@ export function applyBaseStampAndOverlays(
     if (base.safeModes !== undefined) ctrlStruct.safeModeAvailable = base.safeModes;
   }
   const baseCtrlPos = ctrlStruct ? { x: ctrlStruct.x, y: ctrlStruct.y } : undefined;
+  const ctrlKey = baseCtrlPos ? `${baseCtrlPos.x},${baseCtrlPos.y}` : undefined;
   if (ctrlStruct) placed.push(ctrlStruct);
 
   let spawnCounter = 1;
@@ -351,9 +371,36 @@ export function applyBaseStampAndOverlays(
     if (!(s.type in C.CONTROLLER_STRUCTURES) && !C.CONSTRUCTION_COST[s.type]) {
       throw new Error(`Base stamp '${base.room}': unknown structure type '${s.type}'`);
     }
-    const tile = terrain[s.y * 50 + s.x];
-    if ((tile & 1) !== 0 && s.type !== "road" && s.type !== "extractor") {
-      throw new Error(`Base stamp '${base.room}': ${s.type} at (${s.x}, ${s.y}) lands on a natural wall tile`);
+    const posKey = `${s.x},${s.y}`;
+    if (skipWallTiles) {
+      if (s.x < 1 || s.x > 48 || s.y < 1 || s.y > 48) {
+        recordSkip(s.type, s.x, s.y, "out_of_bounds");
+        continue;
+      }
+      const tile = terrain[s.y * 50 + s.x];
+      if ((tile & 1) !== 0 && s.type !== "road" && s.type !== "extractor") {
+        recordSkip(s.type, s.x, s.y, "wall");
+        continue;
+      }
+      if (s.type === "extractor" && !existingMineralKeys.has(posKey)) {
+        recordSkip(s.type, s.x, s.y, "no_mineral");
+        continue;
+      }
+      if (s.type !== "road" && s.type !== "rampart") {
+        if (ctrlKey === posKey) {
+          recordSkip(s.type, s.x, s.y, "controller_tile");
+          continue;
+        }
+        if (existingSourceKeys.has(posKey)) {
+          recordSkip(s.type, s.x, s.y, "source_tile");
+          continue;
+        }
+      }
+    } else {
+      const tile = terrain[s.y * 50 + s.x];
+      if ((tile & 1) !== 0 && s.type !== "road" && s.type !== "extractor") {
+        throw new Error(`Base stamp '${base.room}': ${s.type} at (${s.x}, ${s.y}) lands on a natural wall tile`);
+      }
     }
     counts[s.type] = (counts[s.type] ?? 0) + 1;
     const limit = C.CONTROLLER_STRUCTURES[s.type]?.[base.rcl];
@@ -402,9 +449,24 @@ export function applyBaseStampAndOverlays(
     const maxRampHits = getStructureMaxHits("rampart", base.rcl);
     for (let i = 0; i < overlay.structures.length; i++) {
       const s = overlay.structures[i];
+      const posKey = `${s.x},${s.y}`;
       const tile = terrain[s.y * 50 + s.x];
       if ((tile & 1) !== 0) {
+        if (skipWallTiles) {
+          recordSkip(s.type, s.x, s.y, "wall");
+          continue;
+        }
         throw new Error(`Overlay '${overlay.name}' (${overlay.room}): ${s.type} at (${s.x}, ${s.y}) lands on a natural wall tile`);
+      }
+      if (skipWallTiles && s.type === "constructedWall") {
+        if (ctrlKey === posKey) {
+          recordSkip(s.type, s.x, s.y, "controller_tile");
+          continue;
+        }
+        if (existingSourceKeys.has(posKey)) {
+          recordSkip(s.type, s.x, s.y, "source_tile");
+          continue;
+        }
       }
       counts[s.type] = (counts[s.type] ?? 0) + 1;
       const limit = C.CONTROLLER_STRUCTURES[s.type]?.[base.rcl];
@@ -432,21 +494,28 @@ export function applyBaseStampAndOverlays(
     appliedOverlayNames.push(overlay.name);
   }
 
+  const isNotWallTile = (item: { x: number; y: number }): boolean =>
+    item.x >= 0 && item.x <= 49 && item.y >= 0 && item.y <= 49 && (terrain[item.y * 50 + item.x] & 1) === 0;
+
   centerBp.structures = placed;
   if (base.constructionSites?.length) {
-    centerBp.constructionSites = base.constructionSites.map((cs) => ({
+    const sites = skipWallTiles ? base.constructionSites.filter(isNotWallTile) : base.constructionSites;
+    centerBp.constructionSites = sites.map((cs) => ({
       ...cs,
       ownerId: cs.ownerId ?? ownerId,
     }));
   }
   if (base.resources?.length) {
-    centerBp.resources = base.resources.map((r) => ({ ...r }));
+    const resList = skipWallTiles ? base.resources.filter(isNotWallTile) : base.resources;
+    centerBp.resources = resList.map((r) => ({ ...r }));
   }
   if (base.tombstones?.length) {
-    centerBp.tombstones = base.tombstones.map((t) => ({ ...t, store: { ...t.store } }));
+    const tombs = skipWallTiles ? base.tombstones.filter(isNotWallTile) : base.tombstones;
+    centerBp.tombstones = tombs.map((t) => ({ ...t, store: { ...t.store } }));
   }
   if (base.ruins?.length) {
-    centerBp.ruins = base.ruins.map((ru) => ({ ...ru, store: { ...ru.store } }));
+    const ruins = skipWallTiles ? base.ruins.filter(isNotWallTile) : base.ruins;
+    centerBp.ruins = ruins.map((ru) => ({ ...ru, store: { ...ru.store } }));
   }
   if (base.flags?.length) {
     centerBp.flags = base.flags.map((fl) => ({
@@ -454,6 +523,8 @@ export function applyBaseStampAndOverlays(
       ownerId: fl.ownerId ?? ownerId,
     }));
   }
+  const skippedByType: Record<string, number> = {};
+  for (const k of Object.keys(rawSkippedByType).sort()) skippedByType[k] = rawSkippedByType[k];
   return {
     mapId: base.room,
     centerRoom: resolvedCenterRoom,
@@ -465,5 +536,8 @@ export function applyBaseStampAndOverlays(
     ...(base.safeModes !== undefined ? { safeModes: base.safeModes } : {}),
     appliedOverlayNames,
     counts,
+    skippedStructures,
+    skippedCount: skippedStructures.length,
+    skippedByType,
   };
 }

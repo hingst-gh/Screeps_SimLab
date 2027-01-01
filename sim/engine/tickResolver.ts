@@ -113,7 +113,11 @@ export function getLastSpatialIndex(): SpatialIndex {
   return sharedIndex;
 }
 
-export function computeFactionVision(world: WorldState, factionId: string): Set<string> {
+export function computeFactionVision(
+  world: WorldState,
+  factionId: string,
+  opts?: { preserveObserved?: boolean },
+): Set<string> {
   const visible = new Set<string>();
   const faction = world.factions[factionId];
   if (!faction) return visible;
@@ -133,7 +137,9 @@ export function computeFactionVision(world: WorldState, factionId: string): Set<
   for (const rn of faction.observedRoomsNextTick) {
     if (world.rooms[rn]) visible.add(rn);
   }
-  faction.observedRoomsNextTick.clear();
+  if (!opts?.preserveObserved) {
+    faction.observedRoomsNextTick.clear();
+  }
   return visible;
 }
 

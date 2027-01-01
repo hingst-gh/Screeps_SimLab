@@ -9,13 +9,17 @@ import {
   createEmptyDeliveredBreakdown,
   createFactionState,
   createWorldState,
+  getStructureMaxHits,
+  getStructureStoreCapacity,
   isFriendly,
+  isIndestructibleStructure,
   spawnCreepRecord,
   type CombatBeam,
   type CreepDamageHistoryTick,
   type CreepDeathCause,
   type CreepDeathRecord,
   type EnergyDeliveredBreakdown,
+  type StructureState,
   type WorldState,
 } from "../engine/worldState.ts";
 import { getAdjacentRoomName, getRoomLinearDistance } from "../engine/coords.ts";
@@ -54,7 +58,13 @@ import {
   type TerrainStitchReport,
 } from "../maps/mapGenerator.ts";
 import { DEFAULT_MAP_POOL_PATH, loadMapPool, resolveMapFromPool, type LoadedMapPool } from "../maps/pool.ts";
-import { applyBaseStampAndOverlays, loadBaseStamp, loadRampartOverlay, type BaseStampCreepInput } from "../maps/baseStamp.ts";
+import {
+  applyBaseStampAndOverlays,
+  loadBaseStamp,
+  loadRampartOverlay,
+  type BaseStampCreepInput,
+  type SkippedStampStructure,
+} from "../maps/baseStamp.ts";
 import { computeDefenderInteriorMask, computeOutsideReachableForWorld } from "../maps/reachability.ts";
 import {
   applyDefenderSupply,
@@ -84,7 +94,7 @@ import {
   type CameraFrame,
 } from "../visuals/renderer.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
-import type { EngineMode, OpponentRunMeta, ScenarioSpec } from "../scenarios/types.ts";
+import type { EngineMode, OpponentRunMeta, ScenarioSpec, SeatSpawnSpec, SeatStructureSpec } from "../scenarios/types.ts";
 
 export interface SavedSnapshot {
   tick: number;
@@ -92,6 +102,17 @@ export interface SavedSnapshot {
   label: string;
   pngPath: string;
   svgPath: string;
+}
+
+export interface SeatStampSummary {
+  seatId: string;
+  roomName: string;
+  baseFile?: string;
+  rcl: number;
+  structureCounts: Record<string, number>;
+  skippedCount: number;
+  skippedByType: Record<string, number>;
+  skippedStructures: SkippedStampStructure[];
 }
 
 export interface StampedLoadInfo {
@@ -102,6 +123,9 @@ export interface StampedLoadInfo {
   overlayNames: string[];
   overlayFiles: string[];
   structureCounts: Record<string, number>;
+  skippedCount?: number;
+  skippedByType?: Record<string, number>;
+  skippedStructures?: SkippedStampStructure[];
 }
 
 export interface DefenderCpuSummary {
@@ -347,6 +371,7 @@ export interface MatchResult {
   remoteEnergyDelivered?: number;
   consoleResults?: ConsoleEventResult[];
   loadedStamp?: StampedLoadInfo;
+  stampedSeats?: SeatStampSummary[];
   terrainStitches?: TerrainStitchReport[];
   seatStats: Record<string, SeatSiegeStats>;
   deaths: CreepDeathRecord[];
@@ -607,7 +632,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   }
 
   let effectiveRoomName = spec.roomName || Object.keys(world.rooms)[0] || "W2N2";
+  const inferredCreepRoom = spec.creeps.find((c) => Boolean(c.roomName))?.roomName;
   let loadedStamp: StampedLoadInfo | undefined;
+  const stampedSeats: SeatStampSummary[] = [];
   const needsPool =
     !loadedSnap &&
     Boolean(
@@ -623,7 +650,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const stampedRooms = new Set<string>();
   const strippedRooms = new Set<string>();
   const neighborSeeds = new Map<string, number>();
-  const stampedCreeps: Array<{ ownerId: string; roomName: string; creep: BaseStampCreepInput }> = [];
+  const stampedCreeps: Array<{ ownerId: string; roomName: string; creep: BaseStampCreepInput; nudgeOnWall?: boolean }> = [];
   const record3x3Neighbors = (centerRoom: string, baseSeed: number) => {
     const n = getAdjacentRoomName(centerRoom, 1);
     const e = getAdjacentRoomName(centerRoom, 3);
@@ -732,8 +759,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           ? baseStamp.room
           : undefined;
       const existingBlueprint = existingTarget ? exportRoomBlueprint(world, existingTarget) : undefined;
+      const baseSkipWallTiles = defenderFaction?.skipWallTiles ?? Boolean(existingBlueprint);
       const applied = applyBaseStampAndOverlays(pool, baseStamp, defenderId, overlays, {
-        centerRoom: defenderFaction?.roomName,
+        centerRoom: defenderFaction?.roomName ?? (spec.rooms.length === 0 ? (spec.roomName || inferredCreepRoom) : undefined),
+        skipWallTiles: baseSkipWallTiles,
         ...(existingBlueprint ? { existingBlueprint } : {}),
       });
       loadRoomBlueprint(world, applied.rooms[0], { clearExisting: true });
@@ -758,9 +787,24 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         overlayNames: [...applied.appliedOverlayNames],
         overlayFiles: [...rampartPaths],
         structureCounts: sortedCounts,
+        skippedCount: applied.skippedCount,
+        skippedByType: applied.skippedByType,
+        skippedStructures: applied.skippedStructures,
       };
+      stampedSeats.push({
+        seatId: defenderId,
+        roomName: applied.centerRoom,
+        baseFile: spec.base,
+        rcl: applied.rcl,
+        structureCounts: sortedCounts,
+        skippedCount: applied.skippedCount,
+        skippedByType: applied.skippedByType,
+        skippedStructures: applied.skippedStructures,
+      });
       if (applied.creeps) {
-        for (const cr of applied.creeps) stampedCreeps.push({ ownerId: defenderId, roomName: applied.centerRoom, creep: cr });
+        for (const cr of applied.creeps) {
+          stampedCreeps.push({ ownerId: defenderId, roomName: applied.centerRoom, creep: cr, nudgeOnWall: baseSkipWallTiles });
+        }
       }
       if (applied.memory && !seededMemoryByFaction.has(defenderId)) {
         seededMemoryByFaction.set(defenderId, applied.memory);
@@ -782,7 +826,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       }
     } else if (spec.mapId && pool && spec.rooms.length === 0) {
       const resolved = resolveMapFromPool(pool, spec.mapId, {
-        centerRoom: defenderFaction?.roomName,
+        centerRoom: defenderFaction?.roomName ?? (spec.roomName || inferredCreepRoom),
       });
       loadRoomBlueprint(world, resolved.rooms[0], { clearExisting: true });
       pinnedRooms.add(resolved.centerRoom);
@@ -799,6 +843,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     rampartsPath: string | string[] | undefined,
     seedKey: string,
     allowSetEffective: boolean,
+    explicitSkipWallTiles?: boolean,
   ) => {
     const fBase = loadBaseStamp(basePath);
     const fRampPaths = rampartsPath
@@ -813,8 +858,10 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
         ? fBase.room
         : undefined;
     const existingBlueprint = existingTarget ? exportRoomBlueprint(world, existingTarget) : undefined;
+    const fSkipWallTiles = explicitSkipWallTiles ?? Boolean(existingBlueprint);
     const applied = applyBaseStampAndOverlays(pool, fBase, ownerId, fOverlays, {
       centerRoom: targetRoomName,
+      skipWallTiles: fSkipWallTiles,
       ...(existingBlueprint ? { existingBlueprint } : {}),
     });
     loadRoomBlueprint(world, applied.rooms[0], { clearExisting: true });
@@ -823,8 +870,27 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     if (!existingBlueprint) {
       record3x3Neighbors(applied.centerRoom, hashFactionSeed(spec.seed, seedKey));
     }
+    const rawCounts: Record<string, number> = { ...applied.counts };
+    const hasCtrl = Object.values(world.structures).some(
+      (s) => s.pos.roomName === applied.centerRoom && s.structureType === "controller",
+    );
+    if (hasCtrl && rawCounts.controller === undefined) rawCounts.controller = 1;
+    const sortedCounts: Record<string, number> = {};
+    for (const key of Object.keys(rawCounts).sort()) sortedCounts[key] = rawCounts[key];
+    stampedSeats.push({
+      seatId: ownerId,
+      roomName: applied.centerRoom,
+      baseFile: basePath,
+      rcl: applied.rcl,
+      structureCounts: sortedCounts,
+      skippedCount: applied.skippedCount,
+      skippedByType: applied.skippedByType,
+      skippedStructures: applied.skippedStructures,
+    });
     if (applied.creeps) {
-      for (const cr of applied.creeps) stampedCreeps.push({ ownerId, roomName: applied.centerRoom, creep: cr });
+      for (const cr of applied.creeps) {
+        stampedCreeps.push({ ownerId, roomName: applied.centerRoom, creep: cr, nudgeOnWall: fSkipWallTiles });
+      }
     }
     if (applied.memory && !seededMemoryByFaction.has(ownerId)) {
       seededMemoryByFaction.set(ownerId, applied.memory);
@@ -852,13 +918,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   for (const f of spec.factions) {
     if (loadedSnap) continue;
     if (f.basePath) {
-      stampFactionRoom(f.id, f.roomName, f.basePath, f.rampartsPath, f.id, true);
+      stampFactionRoom(f.id, f.roomName, f.basePath, f.rampartsPath, f.id, true, f.skipWallTiles);
     }
     if (f.rooms && f.rooms.length > 0) {
       for (let ri = 0; ri < f.rooms.length; ri++) {
         const rm = f.rooms[ri];
         if (rm.basePath) {
-          stampFactionRoom(f.id, rm.roomName, rm.basePath, rm.rampartsPath, `${f.id}:${rm.roomName}`, ri === 0);
+          stampFactionRoom(f.id, rm.roomName, rm.basePath, rm.rampartsPath, `${f.id}:${rm.roomName}`, ri === 0, rm.skipWallTiles ?? f.skipWallTiles);
         }
       }
     }
@@ -991,6 +1057,138 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       for (const rm of f.rooms ?? []) {
         if (rm.rcl !== undefined) {
           applyCtrlRcl(rm.roomName, f.id, rm.rcl);
+        }
+      }
+    }
+
+    if (!world.rooms[effectiveRoomName]) {
+      effectiveRoomName = Object.keys(world.rooms)[0] ?? effectiveRoomName;
+    }
+
+    const placeSeatStartingStructures = (
+      ownerId: string,
+      targetRoom: string | undefined,
+      spawnSpec?: SeatSpawnSpec,
+      structSpecs?: SeatStructureSpec[],
+      explicitRcl?: number,
+      skipWallTiles?: boolean,
+    ) => {
+      if (!spawnSpec && (!structSpecs || structSpecs.length === 0)) return;
+      const rn = targetRoom ?? effectiveRoomName;
+      const room = world.rooms[rn];
+      if (!room) {
+        throw new Error(`Seat '${ownerId}' starting spawn/structures target room '${rn}', which is not loaded`);
+      }
+      let ctrl = Object.values(world.structures).find(
+        (s) => s.structureType === "controller" && s.pos.roomName === rn,
+      );
+      if (ctrl && !ctrl.ownerId && explicitRcl !== 0) {
+        const level = Math.max(1, Math.min(8, Math.floor(explicitRcl ?? 1)));
+        ctrl.ownerId = ownerId;
+        ctrl.level = level;
+        ctrl.progress = 0;
+        ctrl.progressTotal = C.CONTROLLER_LEVELS[level] ?? 0;
+        ctrl.ticksToDowngrade = C.CONTROLLER_DOWNGRADE[level] ?? 20000;
+        ctrl.reservation = undefined;
+      }
+      const rcl = ctrl?.level && ctrl.level > 0 ? ctrl.level : Math.max(1, Math.min(8, Math.floor(explicitRcl ?? 1)));
+      const items: Array<SeatStructureSpec & { _isExplicitSpawn?: boolean }> = [];
+      if (spawnSpec) {
+        items.push({
+          type: "spawn",
+          x: spawnSpec.x,
+          y: spawnSpec.y,
+          name: spawnSpec.name,
+          energy: spawnSpec.energy,
+          hits: spawnSpec.hits,
+          _isExplicitSpawn: true,
+        });
+      }
+      if (structSpecs) {
+        for (const st of structSpecs) items.push(st);
+      }
+      const placedCounts: Record<string, number> = {};
+      const skipped: SkippedStampStructure[] = [];
+      const skippedByType: Record<string, number> = {};
+      let spawnIdx = 1;
+      for (const item of items) {
+        if (!(item.type in C.CONTROLLER_STRUCTURES) && !C.CONSTRUCTION_COST[item.type]) {
+          throw new Error(`Seat '${ownerId}': unknown starting structure type '${item.type}'`);
+        }
+        const tile = room.terrain[item.y * 50 + item.x];
+        if ((tile & 1) !== 0 && item.type !== "road" && item.type !== "extractor") {
+          if (!item._isExplicitSpawn && skipWallTiles) {
+            skipped.push({ type: item.type, x: item.x, y: item.y, reason: "wall" });
+            skippedByType[item.type] = (skippedByType[item.type] ?? 0) + 1;
+            continue;
+          }
+          throw new Error(`Seat '${ownerId}' ${item.type} at (${item.x}, ${item.y}) in ${rn} lands on a natural wall tile`);
+        }
+        const indestr = isIndestructibleStructure({ structureType: item.type });
+        const hitsMax = indestr ? 0 : getStructureMaxHits(item.type, rcl);
+        const hits = indestr ? 0 : item.hits !== undefined ? item.hits : hitsMax;
+        const storeCap = getStructureStoreCapacity(item.type, rcl);
+        let store: Record<string, number> | undefined;
+        if (item.store) {
+          store = { ...item.store };
+        } else if (item.type === "spawn") {
+          store = { energy: item.energy ?? C.SPAWN_ENERGY_CAPACITY };
+        } else if (item.type === "extension") {
+          store = { energy: item.energy ?? (C.EXTENSION_ENERGY_CAPACITY[rcl] ?? 50) };
+        } else if (item.type === "tower") {
+          store = { energy: item.energy ?? C.TOWER_CAPACITY };
+        } else if (storeCap > 0) {
+          store = { energy: item.energy ?? 0 };
+        }
+        if (store && item.energy !== undefined) {
+          store.energy = item.energy;
+        }
+        const id = world.ids.nextId();
+        const stOwner =
+          item.type === "road" || item.type === "container" || item.type === "constructedWall"
+            ? undefined
+            : ownerId;
+        const rec: StructureState = {
+          id,
+          structureType: item.type,
+          pos: { x: item.x, y: item.y, roomName: rn },
+          ownerId: stOwner,
+          hits,
+          hitsMax: indestr ? 0 : Math.max(hitsMax, hits),
+          store: store ?? {},
+          storeCapacity: storeCap > 0 ? storeCap : 0,
+          name: item.type === "spawn" ? (item.name ?? `Spawn${spawnIdx++}`) : item.name,
+          isPublic: item.type === "rampart" ? Boolean(item.isPublic) : undefined,
+          notifyWhenAttacked: true,
+          effects: [],
+        };
+        world.structures[id] = rec;
+        placedCounts[item.type] = (placedCounts[item.type] ?? 0) + 1;
+      }
+      if (Object.keys(placedCounts).length > 0 || skipped.length > 0) {
+        const sortedCounts: Record<string, number> = {};
+        for (const k of Object.keys(placedCounts).sort()) sortedCounts[k] = placedCounts[k];
+        const sortedSkipped: Record<string, number> = {};
+        for (const k of Object.keys(skippedByType).sort()) sortedSkipped[k] = skippedByType[k];
+        stampedSeats.push({
+          seatId: ownerId,
+          roomName: rn,
+          rcl,
+          structureCounts: sortedCounts,
+          skippedCount: skipped.length,
+          skippedByType: sortedSkipped,
+          skippedStructures: skipped,
+        });
+      }
+    };
+
+    for (const f of spec.factions) {
+      if (f.spawn || (f.structures && f.structures.length > 0)) {
+        placeSeatStartingStructures(f.id, f.roomName, f.spawn, f.structures, f.rcl, f.skipWallTiles);
+      }
+      for (const rm of f.rooms ?? []) {
+        if (rm.spawn || (rm.structures && rm.structures.length > 0)) {
+          placeSeatStartingStructures(f.id, rm.roomName, rm.spawn, rm.structures, rm.rcl ?? f.rcl, rm.skipWallTiles ?? f.skipWallTiles);
         }
       }
     }
@@ -1196,6 +1394,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     const body = expandBodySpec(cs.body, `creeps[${ci}].body`);
     const remap = !world.rooms[cs.roomName] && cs.roomName === spec.roomName && Boolean(world.rooms[effectiveRoomName]);
     const targetRn = remap ? effectiveRoomName : cs.roomName;
+    if (!world.rooms[targetRn]) {
+      const loaded = Object.keys(world.rooms).sort().join(", ") || "none";
+      throw new Error(
+        `creeps[${ci}] ('${cs.name}') targets room '${targetRn}', which is not loaded in this scenario (loaded rooms: ${loaded})`,
+      );
+    }
     const hostile = !isFriendly(world, defenderId, cs.ownerId);
     const posXY = remap ? findOpenTileNear(targetRn, cs.x, cs.y, cs.ownerId, hostile) : { x: cs.x, y: cs.y };
     const spawned = spawnCreepRecord(world, {
@@ -1227,8 +1431,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   // Spawn creeps attached to base stamps (Control 4).
   const existingCreepNames = new Set(Object.values(world.creeps).map((c) => c.name));
   for (let si = 0; si < stampedCreeps.length; si++) {
-    const { ownerId, roomName, creep } = stampedCreeps[si];
-    if (!world.rooms[roomName]) continue;
+    const { ownerId, roomName, creep, nudgeOnWall } = stampedCreeps[si];
+    const room = world.rooms[roomName];
+    if (!room) continue;
     const body = expandBodySpec(creep.body, `stampedCreeps[${si}].body`);
     let finalName = creep.name;
     let suffix = 2;
@@ -1236,11 +1441,13 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       finalName = `${creep.name}_${suffix++}`;
     }
     existingCreepNames.add(finalName);
+    const onWall = (room.terrain[creep.y * 50 + creep.x] & 1) !== 0;
+    const posXY = nudgeOnWall && onWall ? findOpenTileNear(roomName, creep.x, creep.y, ownerId, false) : { x: creep.x, y: creep.y };
     const spawned = spawnCreepRecord(world, {
       ...(creep.id ? { id: creep.id } : {}),
       name: finalName,
       ownerId,
-      pos: { x: creep.x, y: creep.y, roomName },
+      pos: { x: posXY.x, y: posXY.y, roomName },
       body,
       boosts: creep.boosts,
     });
@@ -3451,6 +3658,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       ...(savedStatePath ? { savedStatePath } : {}),
       containmentLevel: resolvedContainmentLevel,
       ...(loadedStamp ? { loadedStamp } : {}),
+      ...(stampedSeats.length > 0 ? { stampedSeats } : {}),
     }),
     timeseries,
     snapshots,
@@ -3510,6 +3718,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     isHoldout: Boolean(spec.isHoldout),
     containmentLevel: resolvedContainmentLevel,
     ...(loadedStamp ? { loadedStamp } : {}),
+    ...(stampedSeats.length > 0 ? { stampedSeats } : {}),
   };
   if (spec.measures && spec.measures.length > 0) {
     const mv = extractMeasures(result, spec.measures);

@@ -769,7 +769,7 @@ export class FastRealmDriver implements BotDriver {
     }
     const faction = world.factions[this.factionId];
     const g = globalThis as Record<string, any>;
-    const visibleRooms = computeFactionVision(world, this.factionId);
+    const visibleRooms = computeFactionVision(world, this.factionId, { preserveObserved: true });
     const rawMem = faction.rawMemory ?? "";
     if (!this.memoryDirty && this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
       this.cachedMemory = null;
@@ -1152,7 +1152,7 @@ export class VmSandboxDriver implements BotDriver {
     const sandbox = this.sandbox!;
     const sandboxObj = this.sandboxObj!;
     const faction = world.factions[this.factionId];
-    const visibleRooms = computeFactionVision(world, this.factionId);
+    const visibleRooms = computeFactionVision(world, this.factionId, { preserveObserved: true });
     const rawMem = faction.rawMemory ?? "";
     if (!this.memoryDirty && this.cachedMemory !== null && rawMem !== this.cachedMemoryRaw) {
       this.cachedMemory = null;

@@ -10,7 +10,7 @@ import {
   type RoomBlueprint,
   type RoomShapeTag,
 } from "./mapGenerator.ts";
-import { classifyRoomType } from "../engine/coords.ts";
+import { classifyRoomType, parseRoomName } from "../engine/coords.ts";
 import { SCREEPS_CONSTANTS as C } from "../engine/constants.ts";
 
 export const DEFAULT_MAP_POOL_PATH = resolve("sim/maps/pool.json");
@@ -126,7 +126,13 @@ export function validateShapeTags(tags: unknown, mapId: string): RoomShapeTag[] 
 
 export function loadTerrainFile(
   terrainPath: string,
-  opts?: { centerRoom?: string; seed?: number; sources?: Array<{ x: number; y: number }>; controller?: { x: number; y: number } },
+  opts?: {
+    centerRoom?: string;
+    fallbackRoom?: string;
+    seed?: number;
+    sources?: Array<{ x: number; y: number }>;
+    controller?: { x: number; y: number };
+  },
 ): LoadedTerrainMap {
   const abs = resolve(terrainPath);
   if (!existsSync(abs)) {
@@ -139,7 +145,9 @@ export function loadTerrainFile(
   if (typeof raw.terrain !== "string" || raw.terrain.length !== 2500 || !/^[0-3]{2500}$/.test(raw.terrain)) {
     throw new Error(`Terrain file '${abs}' must contain a 2,500-character terrain string of digits 0-3`);
   }
-  const centerRoom = opts?.centerRoom ?? DEFAULT_CENTER_ROOM;
+  const centerRoom =
+    opts?.centerRoom ??
+    (parseRoomName(raw.room) ? raw.room : opts?.fallbackRoom ?? DEFAULT_CENTER_ROOM);
   const sources = (opts?.sources ?? []).map((p) => ({
     x: p.x,
     y: p.y,

@@ -152,6 +152,9 @@ const FACTION_KEYS = new Set([
   "rcl",
   "basePath",
   "rampartsPath",
+  "skipWallTiles",
+  "spawn",
+  "structures",
   "supply",
   "stock",
   "gcl",
@@ -169,11 +172,17 @@ const FACTION_ROOM_KEYS = new Set([
   "rcl",
   "basePath",
   "rampartsPath",
+  "skipWallTiles",
+  "spawn",
+  "structures",
   "supply",
   "stock",
   "safeModes",
   "stripStructures",
 ]);
+
+const SEAT_SPAWN_KEYS = new Set(["x", "y", "name", "energy", "hits"]);
+const SEAT_STRUCTURE_KEYS = new Set(["type", "x", "y", "name", "energy", "store", "hits", "isPublic"]);
 
 const SAMPLE_KEYS = new Set(["every", "tiles", "rooms"]);
 const SAMPLE_TILE_KEYS = new Set(["room", "x", "y", "label", "structureType"]);
@@ -531,6 +540,68 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
       if (f.stripStructures !== undefined && typeof f.stripStructures !== "boolean") {
         throw new Error(`Invalid '${fp}.stripStructures': expected boolean`);
       }
+      if (f.skipWallTiles !== undefined && typeof f.skipWallTiles !== "boolean") {
+        throw new Error(`Invalid '${fp}.skipWallTiles': expected boolean`);
+      }
+      const validateSeatSpawn = (sp: unknown, spPath: string) => {
+        if (!isPlainObject(sp)) throw new Error(`Expected object at '${spPath}'`);
+        assertKnownKeys(sp, SEAT_SPAWN_KEYS, spPath);
+        if (typeof sp.x !== "number" || !Number.isInteger(sp.x) || sp.x < 1 || sp.x > 48) {
+          throw new Error(`Invalid '${spPath}.x': expected integer in [1, 48]`);
+        }
+        if (typeof sp.y !== "number" || !Number.isInteger(sp.y) || sp.y < 1 || sp.y > 48) {
+          throw new Error(`Invalid '${spPath}.y': expected integer in [1, 48]`);
+        }
+        if (sp.name !== undefined && (typeof sp.name !== "string" || !sp.name.trim())) {
+          throw new Error(`Invalid '${spPath}.name': expected non-empty string`);
+        }
+        if (sp.energy !== undefined && (typeof sp.energy !== "number" || !Number.isFinite(sp.energy) || sp.energy < 0)) {
+          throw new Error(`Invalid '${spPath}.energy': expected finite number >= 0`);
+        }
+        if (sp.hits !== undefined && (typeof sp.hits !== "number" || !Number.isFinite(sp.hits) || sp.hits < 0)) {
+          throw new Error(`Invalid '${spPath}.hits': expected finite number >= 0`);
+        }
+      };
+      const validateSeatStructures = (arr: unknown, arrPath: string) => {
+        if (!Array.isArray(arr)) throw new Error(`Expected array at '${arrPath}'`);
+        for (let si = 0; si < arr.length; si++) {
+          const st = arr[si];
+          const spPath = `${arrPath}[${si}]`;
+          if (!isPlainObject(st)) throw new Error(`Expected object at '${spPath}'`);
+          assertKnownKeys(st, SEAT_STRUCTURE_KEYS, spPath);
+          if (typeof st.type !== "string" || !st.type.trim()) {
+            throw new Error(`Invalid '${spPath}.type': expected non-empty structure type string`);
+          }
+          if (typeof st.x !== "number" || !Number.isInteger(st.x) || st.x < 1 || st.x > 48) {
+            throw new Error(`Invalid '${spPath}.x': expected integer in [1, 48]`);
+          }
+          if (typeof st.y !== "number" || !Number.isInteger(st.y) || st.y < 1 || st.y > 48) {
+            throw new Error(`Invalid '${spPath}.y': expected integer in [1, 48]`);
+          }
+          if (st.name !== undefined && (typeof st.name !== "string" || !st.name.trim())) {
+            throw new Error(`Invalid '${spPath}.name': expected non-empty string`);
+          }
+          if (st.energy !== undefined && (typeof st.energy !== "number" || !Number.isFinite(st.energy) || st.energy < 0)) {
+            throw new Error(`Invalid '${spPath}.energy': expected finite number >= 0`);
+          }
+          if (st.hits !== undefined && (typeof st.hits !== "number" || !Number.isFinite(st.hits) || st.hits < 0)) {
+            throw new Error(`Invalid '${spPath}.hits': expected finite number >= 0`);
+          }
+          if (st.isPublic !== undefined && typeof st.isPublic !== "boolean") {
+            throw new Error(`Invalid '${spPath}.isPublic': expected boolean`);
+          }
+          if (st.store !== undefined) {
+            if (!isPlainObject(st.store)) throw new Error(`Expected object at '${spPath}.store'`);
+            for (const [rk, rv] of Object.entries(st.store)) {
+              if (typeof rv !== "number" || !Number.isFinite(rv) || rv < 0) {
+                throw new Error(`Invalid '${spPath}.store.${rk}': expected finite number >= 0`);
+              }
+            }
+          }
+        }
+      };
+      if (f.spawn !== undefined) validateSeatSpawn(f.spawn, `${fp}.spawn`);
+      if (f.structures !== undefined) validateSeatStructures(f.structures, `${fp}.structures`);
       if (f.rooms !== undefined) {
         if (!Array.isArray(f.rooms)) throw new Error(`Expected array at '${fp}.rooms'`);
         for (let j = 0; j < f.rooms.length; j++) {
@@ -545,6 +616,11 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
           if (rm.stripStructures !== undefined && typeof rm.stripStructures !== "boolean") {
             throw new Error(`Invalid '${rp}.stripStructures': expected boolean`);
           }
+          if (rm.skipWallTiles !== undefined && typeof rm.skipWallTiles !== "boolean") {
+            throw new Error(`Invalid '${rp}.skipWallTiles': expected boolean`);
+          }
+          if (rm.spawn !== undefined) validateSeatSpawn(rm.spawn, `${rp}.spawn`);
+          if (rm.structures !== undefined) validateSeatStructures(rm.structures, `${rp}.structures`);
         }
       }
       if (f.initialMemoryFile !== undefined && (typeof f.initialMemoryFile !== "string" || !f.initialMemoryFile.trim())) {

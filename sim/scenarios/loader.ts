@@ -2,6 +2,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { parseRoomName } from "../engine/coords.ts";
 import { loadSnapshotFile, restoreWorldSnapshot } from "../engine/snapshot.ts";
 import { applyBaseStampAndOverlays, loadBaseStamp, loadRampartOverlay } from "../maps/baseStamp.ts";
 import {
@@ -54,6 +55,8 @@ export interface ResolveScenarioOptions {
   opponentCacheDir?: string;
   allowFileUrlForTest?: boolean;
   onLog?: (msg: string) => void;
+  defaultRoomName?: string;
+  fallbackRoomName?: string;
 }
 
 export function resolveScenarioPath(p: string, baseDir?: string): string {
@@ -123,7 +126,8 @@ async function materializeRoomSpec(
   }
   if (rs.kind === "terrain-file") {
     const loaded = loadTerrainFile(resolveScenarioPath(rs.terrainFile, opts.baseDir), {
-      centerRoom: rs.roomName,
+      centerRoom: rs.roomName ?? opts.defaultRoomName,
+      fallbackRoom: opts.fallbackRoomName,
       seed: rs.seed ?? defaultSeed,
       sources: rs.sources,
       controller: rs.controller ? { x: rs.controller.x, y: rs.controller.y } : undefined,
@@ -143,7 +147,9 @@ async function materializeRoomSpec(
       rs.mapPoolPath ? resolveScenarioPath(rs.mapPoolPath, opts.baseDir) : DEFAULT_MAP_POOL_PATH,
       rs.terrainDir ? resolveScenarioPath(rs.terrainDir, opts.baseDir) : undefined,
     );
-    const resolved = resolveMapFromPool(pool, rs.mapId, { centerRoom: rs.roomName });
+    const resolved = resolveMapFromPool(pool, rs.mapId, {
+      centerRoom: rs.roomName ?? opts.defaultRoomName ?? opts.fallbackRoomName,
+    });
     const rooms = rs.autoNeighbors === false ? [resolved.rooms[0]] : resolved.rooms;
     return {
       rooms,
@@ -342,10 +348,18 @@ export async function resolveScenarioSpec(
   const importedMapCreeps: Array<{ roomName: string; ownerId: string; creep: import("../maps/baseStamp.ts").BaseStampCreepInput }> = [];
   const strippedRoomNames = new Set<string>();
 
+  const inferredCreepRoom = (raw.creeps ?? []).find((c) => typeof c.roomName === "string" && Boolean(parseRoomName(c.roomName)))?.roomName;
+  const fallbackRoomName = factions.find((f) => f.roomName)?.roomName ?? inferredCreepRoom;
+
   if (raw.roomSpecs && raw.roomSpecs.length > 0) {
     for (let i = 0; i < raw.roomSpecs.length; i++) {
       if (raw.roomSpecs[i].kind === "map") hasMapRoomSpec = true;
-      const mat = await materializeRoomSpec(raw.roomSpecs[i], seed, { ...opts, offline });
+      const mat = await materializeRoomSpec(raw.roomSpecs[i], seed, {
+        ...opts,
+        offline,
+        defaultRoomName: raw.roomName || undefined,
+        fallbackRoomName,
+      });
       rooms = mergeUniqueRooms(rooms, mat.rooms);
       if (i === 0 && !effectiveRoomName) effectiveRoomName = mat.centerRoom;
       if (i === 0 && !mapIdLabel && mat.mapIdLabel) mapIdLabel = mat.mapIdLabel;
@@ -401,7 +415,7 @@ export async function resolveScenarioSpec(
       const overlayPaths = ramparts ? (Array.isArray(ramparts) ? ramparts : [ramparts]) : [];
       const overlays = overlayPaths.map((p) => loadRampartOverlay(p));
       const applied = applyBaseStampAndOverlays(pool, baseStamp, defenderId, overlays, {
-        centerRoom: effectiveRoomName || factions[0]?.roomName,
+        centerRoom: effectiveRoomName || factions[0]?.roomName || inferredCreepRoom,
       });
       rooms = applied.rooms;
       effectiveRoomName = applied.centerRoom;
@@ -419,7 +433,7 @@ export async function resolveScenarioSpec(
       }
     } else if (raw.mapId) {
       const resolved = resolveMapFromPool(pool, raw.mapId, {
-        centerRoom: effectiveRoomName || factions[0]?.roomName,
+        centerRoom: effectiveRoomName || factions[0]?.roomName || inferredCreepRoom,
       });
       rooms = resolved.rooms;
       effectiveRoomName = resolved.centerRoom;

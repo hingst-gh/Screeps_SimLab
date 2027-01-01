@@ -1075,6 +1075,7 @@ async function main(): Promise<void> {
             snapshots: r.snapshots.map((s) => s.pngPath),
             ...(r.roomEconomy && r.roomEconomy.length > 0 ? { roomEconomy: r.roomEconomy } : {}),
             ...(r.loadedStamp ? { loadedStamp: r.loadedStamp } : {}),
+            ...(r.stampedSeats && r.stampedSeats.length > 0 ? { stampedSeats: r.stampedSeats } : {}),
             ...(r.terrainStitches && r.terrainStitches.length > 0 ? { terrainStitches: r.terrainStitches } : {}),
             ...(r.recordPath ? { recordPath: r.recordPath } : {}),
             ...(r.savedStatePath ? { savedStatePath: r.savedStatePath } : {}),
@@ -1085,8 +1086,16 @@ async function main(): Promise<void> {
 
       const firstStamp = results.find((r) => r.loadedStamp)?.loadedStamp;
       const stampLine = firstStamp
-        ? `\nLoaded base: mapId=${firstStamp.mapId} (${firstStamp.centerRoom}, RCL ${firstStamp.rcl}) | base=${firstStamp.baseFile} | overlays=${firstStamp.overlayNames.join(",") || "none"} | counts=${JSON.stringify(firstStamp.structureCounts)}`
+        ? `\nLoaded base: mapId=${firstStamp.mapId} (${firstStamp.centerRoom}, RCL ${firstStamp.rcl}) | base=${firstStamp.baseFile} | overlays=${firstStamp.overlayNames.join(",") || "none"} | counts=${JSON.stringify(firstStamp.structureCounts)}${firstStamp.skippedCount ? ` | skipped=${firstStamp.skippedCount} (${JSON.stringify(firstStamp.skippedByType)})` : ""}`
         : "";
+      const skippedSeatLines = results
+        .flatMap((r) => r.stampedSeats ?? [])
+        .filter((s) => s.skippedCount > 0)
+        .map(
+          (s) =>
+            `Stamped seat '${s.seatId}' (${s.roomName}): skipped ${s.skippedCount} structure(s) (${JSON.stringify(s.skippedByType)})`,
+        );
+      const skippedLine = skippedSeatLines.length > 0 ? `\n${skippedSeatLines.join("\n")}` : "";
       const stitches = results.flatMap((r) => r.terrainStitches ?? []);
       const stitchLine = stitches.length > 0 ? `\n${stitches.map((s) => `Terrain stitch: ${s.message}`).join("\n")}` : "";
       const recPaths = results.map((r) => r.recordPath).filter(Boolean) as string[];
@@ -1112,7 +1121,7 @@ async function main(): Promise<void> {
       outputJsonOrTable(
         asJson,
         summary,
-        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}${econLine}${repeatLine}`,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${skippedLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}${econLine}${repeatLine}`,
       );
 
       if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0) || (repeatCheck && !repeatCheck.passed)) {

@@ -1792,6 +1792,18 @@ export function loadImportedMap(
       }
       return { ...s };
     });
+    if (entry.controller && !structures.some((s) => s.structureType === "controller")) {
+      structures.push({
+        ...(entry.controller.id ? { id: entry.controller.id } : {}),
+        structureType: "controller",
+        x: entry.controller.x,
+        y: entry.controller.y,
+        level: entry.controller.level ?? 0,
+        ...(entry.controller.progress !== undefined ? { progress: entry.controller.progress } : {}),
+        ...(entry.controller.ownerId ? { ownerId: entry.controller.ownerId } : {}),
+        ...(entry.controller.reservation ? { reservation: { ...entry.controller.reservation } } : {}),
+      });
+    }
     rawBlueprints.push({
       roomName: rn,
       roomType: entry.roomType,
