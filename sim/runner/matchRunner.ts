@@ -2,8 +2,9 @@
 // Supports --engine fast|reference, --shadow N differential checking against
 // @screeps/engine@4.4.4, --cpu model|wall, and ~100-tick batched watchdogs (U2).
 
+import { createHash } from "node:crypto";
 import { mkdirSync, existsSync, writeFileSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { dirname, resolve, join } from "node:path";
 import {
   calcBodyCost,
   createEmptyDeliveredBreakdown,
@@ -28,6 +29,7 @@ import type { CpuMode } from "../engine/apiFactory.ts";
 import { CPU_MODEL_VERSION } from "../engine/cpuModel.ts";
 import { isUsingPathfinderFallback } from "../engine/pathfinder.ts";
 import {
+  buildWorldStateHashPayload,
   captureWorldSnapshot,
   computeWorldStateHash,
   loadSnapshotFile,
@@ -321,6 +323,7 @@ export interface MatchResult {
   terminationReason: string;
   failureDiagnosis: string;
   stateHash: string;
+  stateHashPayload?: Record<string, any>;
   roomsLoaded: number;
   roomsLoadedNames: string[];
   blueBodyCost: number;
@@ -1499,6 +1502,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           initialRngState: initRngState,
           timeoutMs: watchdogMs,
           cpuMode,
+          deterministicClock: spec.deterministicClock,
+          deterministicCpuStep: spec.deterministicCpuStep,
           globalResetAtTicks: shiftedResetTicks,
           consoleMaxLines: spec.consoleMaxLines,
           consoleMaxChars: spec.consoleMaxChars,
@@ -1513,6 +1518,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           initialRngState: initRngState,
           quiet: true,
           cpuMode,
+          deterministicClock: spec.deterministicClock,
+          deterministicCpuStep: spec.deterministicCpuStep,
           globalResetAtTicks: shiftedResetTicks,
           consoleMaxLines: spec.consoleMaxLines,
           consoleMaxChars: spec.consoleMaxChars,
@@ -1528,6 +1535,8 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
           quiet: true,
           timeoutMs: watchdogMs,
           cpuMode,
+          deterministicClock: spec.deterministicClock,
+          deterministicCpuStep: spec.deterministicCpuStep,
           globalResetAtTicks: shiftedResetTicks,
           consoleMaxLines: spec.consoleMaxLines,
           consoleMaxChars: spec.consoleMaxChars,
@@ -1868,13 +1877,37 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       const rs = drv.getRngState?.();
       if (typeof rs === "number") driverRngStates[drv.factionId] = rs;
     }
-    const snap = captureWorldSnapshot(world, {
-      scenarioName: spec.name,
-      roomName: effectiveRoomName,
-      savedAfterTick: world.time - 1,
-      driverRngStates,
-    });
+    const omitLedger = Boolean(spec.saveState.omitLedger);
+    const snap = captureWorldSnapshot(
+      world,
+      {
+        scenarioName: spec.name,
+        roomName: effectiveRoomName,
+        savedAfterTick: world.time - 1,
+        driverRngStates,
+      },
+      { omitLedger },
+    );
     savedStatePath = saveSnapshotFile(spec.saveState.path, snap);
+    if (spec.saveState.ledgerPath) {
+      const absLedger = resolve(spec.saveState.ledgerPath);
+      const dir = dirname(absLedger);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      const ledgers: Record<string, any> = {};
+      for (const k of Object.keys(world.factions).sort()) {
+        ledgers[k] = world.factions[k].ledger;
+      }
+      writeFileSync(
+        absLedger,
+        JSON.stringify({
+          version: 1,
+          time: world.time,
+          scenarioName: spec.name,
+          ledgers,
+        }),
+        "utf8",
+      );
+    }
   };
 
   const effectiveRecord: RecordOptions | undefined = opts.record
@@ -3193,7 +3226,12 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
   }
 
-  const stateHash = computeWorldStateHash(world, finalDriverRngStates);
+  const stateHashPayload = spec.captureStateForDiff
+    ? buildWorldStateHashPayload(world, finalDriverRngStates)
+    : undefined;
+  const stateHash = stateHashPayload
+    ? createHash("sha256").update(JSON.stringify(stateHashPayload)).digest("hex")
+    : computeWorldStateHash(world, finalDriverRngStates);
   const durationMs = Number((performance.now() - startWall).toFixed(2));
   const ticksRun = Math.max(0, world.time - startTime);
   const ticksPerSec = Number((ticksRun / Math.max(0.001, durationMs / 1000)).toFixed(1));
@@ -3540,6 +3578,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     terminationReason,
     failureDiagnosis,
     stateHash,
+    ...(stateHashPayload ? { stateHashPayload } : {}),
     roomsLoaded: Object.keys(world.rooms).length,
     roomsLoadedNames: Object.keys(world.rooms).sort(),
     blueBodyCost,

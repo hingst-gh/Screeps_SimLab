@@ -43,6 +43,8 @@ export interface ScreepsRealm {
     tickStartMs: number;
     getNowMs: () => number;
     cpuMode?: CpuMode;
+    deterministicClock?: boolean;
+    deterministicCpuStep?: number;
   }) => {
     Game: any;
     getMemory: () => Record<string, any>;
@@ -2458,6 +2460,8 @@ export function createScreepsRealm(params: {
     tickStartMs: number;
     getNowMs: () => number;
     cpuMode?: CpuMode;
+    deterministicClock?: boolean;
+    deterministicCpuStep?: number;
   }) {
     const world = getWorld();
     const faction = world.factions[factionId];
@@ -2470,6 +2474,11 @@ export function createScreepsRealm(params: {
     currentTickStartMs = opts.tickStartMs;
     currentGetNowMs = opts.getNowMs;
     currentCpuMode = opts.cpuMode ?? "model";
+    const useDetClock = Boolean(opts.deterministicClock);
+    const detCpuStep = typeof opts.deterministicCpuStep === "number" && Number.isFinite(opts.deterministicCpuStep) && opts.deterministicCpuStep >= 0
+      ? opts.deterministicCpuStep
+      : undefined;
+    let getUsedCallsThisTick = 0;
     currentTickLimit = Math.min(500, faction.cpuLimit + faction.cpuBucket);
     modelCpuThisTick = 0;
     tickLimitExceeded = false;
@@ -2882,15 +2891,43 @@ export function createScreepsRealm(params: {
       tickLimit: currentTickLimit,
       bucket: faction.cpuBucket,
       shardLimits: { simlab: faction.cpuLimit },
-      getUsed: () =>
-        currentCpuMode === "model"
+      getUsed: () => {
+        if (useDetClock) {
+          getUsedCallsThisTick++;
+          if (currentCpuMode === "model") {
+            return Number((modelCpuThisTick + (detCpuStep !== undefined ? getUsedCallsThisTick * detCpuStep : 0)).toFixed(6));
+          }
+          const step = detCpuStep ?? 0.01;
+          return Number((intentCpuThisTick + getUsedCallsThisTick * step).toFixed(6));
+        }
+        return currentCpuMode === "model"
           ? modelCpuThisTick
-          : Math.max(0, currentGetNowMs() - currentTickStartMs) + intentCpuThisTick,
-      getHeapStatistics: () => ({
-        total_heap_size: process.memoryUsage().heapTotal,
-        used_heap_size: process.memoryUsage().heapUsed,
-        heap_size_limit: 512 * 1024 * 1024,
-      }),
+          : Math.max(0, currentGetNowMs() - currentTickStartMs) + intentCpuThisTick;
+      },
+      getHeapStatistics: () => {
+        if (useDetClock) {
+          const heapLimit = 512 * 1024 * 1024;
+          const usedHeap = 16 * 1024 * 1024 + currentRawMemoryBytes * 4 + (world.time % 1000) * 1024;
+          const totalHeap = Math.min(heapLimit, usedHeap + 16 * 1024 * 1024);
+          return {
+            total_heap_size: totalHeap,
+            total_heap_size_executable: 4 * 1024 * 1024,
+            total_physical_size: totalHeap,
+            total_available_size: Math.max(0, heapLimit - usedHeap),
+            used_heap_size: usedHeap,
+            heap_size_limit: heapLimit,
+            malloced_memory: 256 * 1024,
+            peak_malloced_memory: 512 * 1024,
+            does_zap_garbage: 0,
+            externally_allocated_size: currentRawMemoryBytes,
+          };
+        }
+        return {
+          total_heap_size: process.memoryUsage().heapTotal,
+          used_heap_size: process.memoryUsage().heapUsed,
+          heap_size_limit: 512 * 1024 * 1024,
+        };
+      },
       generatePixel: () => (faction.cpuBucket >= 10000 ? ((faction.cpuBucket -= 10000), C.OK) : C.ERR_NOT_ENOUGH_RESOURCES),
       halt: () => {},
     }, "Game.cpu");

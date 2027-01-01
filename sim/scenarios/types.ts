@@ -248,6 +248,8 @@ export interface ScenarioEndConditions {
 export interface ScenarioSaveStateSpec {
   path: string;
   tick?: number;
+  omitLedger?: boolean;
+  ledgerPath?: string;
 }
 
 export interface SeatSpawnSpec {
@@ -365,6 +367,9 @@ export interface ScenarioSpec {
   executionMode: ExecutionMode;
   engineMode?: EngineMode;
   cpuMode?: CpuMode;
+  deterministicClock?: boolean;
+  deterministicCpuStep?: number;
+  captureStateForDiff?: boolean;
   watchdogMs?: number;
   shadowEvery?: number;
   enableInvaders?: boolean;

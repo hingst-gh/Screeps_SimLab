@@ -16,8 +16,30 @@ import { createPrng, type PrngFn } from "../engine/prng.ts";
 import {
   DEFAULT_CONSOLE_CHAR_LIMIT,
   DEFAULT_CONSOLE_LINE_LIMIT,
+  simTickToEpochMs,
   type WorldState,
 } from "../engine/worldState.ts";
+
+export function createDeterministicDateConstructor(
+  getNowMs: () => number,
+  BaseDate: DateConstructor = Date,
+): DateConstructor {
+  const DetDate = function (this: any, ...args: any[]) {
+    if (!new.target) {
+      return new BaseDate(getNowMs()).toUTCString();
+    }
+    if (args.length === 0) {
+      return Reflect.construct(BaseDate, [getNowMs()], new.target);
+    }
+    return Reflect.construct(BaseDate, args, new.target);
+  } as unknown as DateConstructor;
+  Object.setPrototypeOf(DetDate, BaseDate);
+  Object.defineProperty(DetDate, "prototype", { value: BaseDate.prototype, writable: false, enumerable: false, configurable: false });
+  DetDate.now = () => getNowMs();
+  DetDate.parse = (s: string) => BaseDate.parse(s);
+  DetDate.UTC = BaseDate.UTC.bind(BaseDate);
+  return DetDate;
+}
 
 const require = createRequire(import.meta.url);
 const realLodash = require("lodash");
@@ -262,8 +284,9 @@ function recordCpu(
   modelCpu: number,
   cpuMode: CpuMode,
   tickLimitExceeded = false,
+  deterministicWallCpu?: number,
 ): number {
-  const wallTotal = jsCpuMs + intentCpu;
+  const wallTotal = deterministicWallCpu !== undefined ? deterministicWallCpu : jsCpuMs + intentCpu;
   const activeCpu = cpuMode === "model" ? modelCpu : wallTotal;
   const f = world.factions[factionId];
   if (!f) return activeCpu;
@@ -476,6 +499,9 @@ export class FastRealmDriver implements BotDriver {
   private lastResetTick = -1;
   private consoleMaxLines: number;
   private consoleMaxChars: number;
+  private deterministicClock: boolean;
+  private deterministicCpuStep?: number;
+  private deterministicDate?: DateConstructor;
   private capturedConsole: ReturnType<typeof makeCapturedConsole>;
 
   constructor(opts: {
@@ -487,6 +513,8 @@ export class FastRealmDriver implements BotDriver {
     initialRngState?: number;
     quiet?: boolean;
     cpuMode?: CpuMode;
+    deterministicClock?: boolean;
+    deterministicCpuStep?: number;
     globalResetAtTicks?: number[];
     consoleMaxLines?: number;
     consoleMaxChars?: number;
@@ -500,6 +528,14 @@ export class FastRealmDriver implements BotDriver {
     this.weights = opts.weights;
     this.quiet = opts.quiet ?? true;
     this.cpuMode = opts.cpuMode ?? "model";
+    this.deterministicClock = Boolean(opts.deterministicClock);
+    this.deterministicCpuStep =
+      typeof opts.deterministicCpuStep === "number" && Number.isFinite(opts.deterministicCpuStep) && opts.deterministicCpuStep >= 0
+        ? opts.deterministicCpuStep
+        : undefined;
+    this.deterministicDate = this.deterministicClock
+      ? createDeterministicDateConstructor(() => simTickToEpochMs(this.worldRef.time))
+      : undefined;
     this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
     this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
     this.origMathRandom = Math.random;
@@ -686,6 +722,8 @@ export class FastRealmDriver implements BotDriver {
       tickStartMs: start,
       getNowMs: () => performance.now(),
       cpuMode: this.cpuMode,
+      deterministicClock: this.deterministicClock,
+      deterministicCpuStep: this.deterministicCpuStep,
     });
 
     let overrideMem: Record<string, any> | undefined;
@@ -710,8 +748,10 @@ export class FastRealmDriver implements BotDriver {
 
     const prevRandom = Math.random;
     const prevConsole = g.console;
+    const prevDate = g.Date;
     Math.random = this.seededRandom;
     g.console = this.capturedConsole;
+    if (this.deterministicDate) g.Date = this.deterministicDate;
     let error: string | undefined;
     let timedOut = false;
     try {
@@ -731,6 +771,7 @@ export class FastRealmDriver implements BotDriver {
     } finally {
       Math.random = prevRandom;
       g.console = prevConsole;
+      if (this.deterministicDate) g.Date = prevDate;
     }
     const jsCpuMs = Math.max(0, performance.now() - start);
     const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
@@ -750,7 +791,21 @@ export class FastRealmDriver implements BotDriver {
       }
     }
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
-    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode, tickLimitExceeded);
+    const detWallCpu =
+      this.deterministicClock && this.cpuMode === "wall"
+        ? intentCpu + (this.deterministicCpuStep ?? 0.01)
+        : undefined;
+    const cpuMs = recordCpu(
+      world,
+      this.factionId,
+      jsCpuMs,
+      intentCount,
+      intentCpu,
+      modelCpu,
+      this.cpuMode,
+      tickLimitExceeded,
+      detWallCpu,
+    );
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
   }
 
@@ -782,6 +837,8 @@ export class FastRealmDriver implements BotDriver {
       tickStartMs: performance.now(),
       getNowMs: () => performance.now(),
       cpuMode: this.cpuMode,
+      deterministicClock: this.deterministicClock,
+      deterministicCpuStep: this.deterministicCpuStep,
     });
     let overrideMem: Record<string, any> | undefined;
     g.Game = ctx.Game;
@@ -803,8 +860,10 @@ export class FastRealmDriver implements BotDriver {
     });
     const prevRandom = Math.random;
     const prevConsole = g.console;
+    const prevDate = g.Date;
     Math.random = this.seededRandom;
     g.console = this.capturedConsole;
+    if (this.deterministicDate) g.Date = this.deterministicDate;
     let res: { ok: boolean; value?: any; error?: string };
     try {
       if (shouldEval) {
@@ -819,6 +878,7 @@ export class FastRealmDriver implements BotDriver {
     } finally {
       Math.random = prevRandom;
       g.console = prevConsole;
+      if (this.deterministicDate) g.Date = prevDate;
     }
     const memAccessed = overrideMem !== undefined || ctx.isMemoryAccessed();
     if (faction.rawMemorySetThisTick) {
@@ -880,6 +940,8 @@ export class VmSandboxDriver implements BotDriver {
   private lastResetTick = -1;
   private consoleMaxLines: number;
   private consoleMaxChars: number;
+  private deterministicClock: boolean;
+  private deterministicCpuStep?: number;
 
   constructor(opts: {
     factionId: string;
@@ -891,6 +953,8 @@ export class VmSandboxDriver implements BotDriver {
     quiet?: boolean;
     timeoutMs?: number;
     cpuMode?: CpuMode;
+    deterministicClock?: boolean;
+    deterministicCpuStep?: number;
     globalResetAtTicks?: number[];
     consoleMaxLines?: number;
     consoleMaxChars?: number;
@@ -905,6 +969,11 @@ export class VmSandboxDriver implements BotDriver {
     this.quiet = opts.quiet ?? true;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_WATCHDOG_MS;
     this.cpuMode = opts.cpuMode ?? "model";
+    this.deterministicClock = Boolean(opts.deterministicClock);
+    this.deterministicCpuStep =
+      typeof opts.deterministicCpuStep === "number" && Number.isFinite(opts.deterministicCpuStep) && opts.deterministicCpuStep >= 0
+        ? opts.deterministicCpuStep
+        : undefined;
     this.consoleMaxLines = opts.consoleMaxLines ?? DEFAULT_CONSOLE_LINE_LIMIT;
     this.consoleMaxChars = opts.consoleMaxChars ?? DEFAULT_CONSOLE_CHAR_LIMIT;
     this.seededRandom = createPrng((opts.world.seed ^ hashString(opts.factionId)) >>> 0, opts.initialRngState);
@@ -963,6 +1032,33 @@ export class VmSandboxDriver implements BotDriver {
     Object.defineProperty(sandboxObj, "__sim_rng", { configurable: true, writable: true, enumerable: false, value: this.seededRandom });
     vm.runInContext("Math.random = __sim_rng;", this.sandbox, { timeout: this.timeoutMs });
     delete sandboxObj.__sim_rng;
+    if (this.deterministicClock) {
+      Object.defineProperty(sandboxObj, "__sim_now", {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: () => simTickToEpochMs(this.worldRef.time),
+      });
+      vm.runInContext(
+        `(function(getNow) {
+          const BaseDate = Date;
+          const DetDate = function Date(...args) {
+            if (!new.target) return new BaseDate(getNow()).toUTCString();
+            if (args.length === 0) return Reflect.construct(BaseDate, [getNow()], new.target);
+            return Reflect.construct(BaseDate, args, new.target);
+          };
+          Object.setPrototypeOf(DetDate, BaseDate);
+          Object.defineProperty(DetDate, "prototype", { value: BaseDate.prototype, writable: false, enumerable: false, configurable: false });
+          DetDate.now = () => getNow();
+          DetDate.parse = (s) => BaseDate.parse(s);
+          DetDate.UTC = BaseDate.UTC.bind(BaseDate);
+          globalThis.Date = DetDate;
+        })(__sim_now);`,
+        this.sandbox,
+        { timeout: this.timeoutMs },
+      );
+      delete sandboxObj.__sim_now;
+    }
   }
 
   private evaluateBundle(): void {
@@ -1078,6 +1174,8 @@ export class VmSandboxDriver implements BotDriver {
       tickStartMs: start,
       getNowMs: () => performance.now(),
       cpuMode: this.cpuMode,
+      deterministicClock: this.deterministicClock,
+      deterministicCpuStep: this.deterministicCpuStep,
     });
 
     let overrideMem: Record<string, any> | undefined;
@@ -1132,7 +1230,21 @@ export class VmSandboxDriver implements BotDriver {
       }
     }
     const { intentCount, intentCpu, modelCpu, tickLimitExceeded } = ctx.getTickIntentStats();
-    const cpuMs = recordCpu(world, this.factionId, jsCpuMs, intentCount, intentCpu, modelCpu, this.cpuMode, tickLimitExceeded);
+    const detWallCpu =
+      this.deterministicClock && this.cpuMode === "wall"
+        ? intentCpu + (this.deterministicCpuStep ?? 0.01)
+        : undefined;
+    const cpuMs = recordCpu(
+      world,
+      this.factionId,
+      jsCpuMs,
+      intentCount,
+      intentCpu,
+      modelCpu,
+      this.cpuMode,
+      tickLimitExceeded,
+      detWallCpu,
+    );
     return { cpuMs, modelCpu, jsCpuMs, intentCpu, intentCount, tickLimitExceeded, timedOut, error };
   }
 
@@ -1165,6 +1277,8 @@ export class VmSandboxDriver implements BotDriver {
       tickStartMs: performance.now(),
       getNowMs: () => performance.now(),
       cpuMode: this.cpuMode,
+      deterministicClock: this.deterministicClock,
+      deterministicCpuStep: this.deterministicCpuStep,
     });
     let overrideMem: Record<string, any> | undefined;
     sandboxObj.Game = ctx.Game;

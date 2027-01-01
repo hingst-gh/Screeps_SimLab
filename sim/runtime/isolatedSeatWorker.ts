@@ -170,6 +170,8 @@ function handleMessage(msg: any): void {
         globalResetAtTicks: msg.globalResetAtTicks,
         consoleMaxLines: msg.consoleMaxLines,
         consoleMaxChars: msg.consoleMaxChars,
+        deterministicClock: Boolean(msg.deterministicClock),
+        ...(typeof msg.deterministicCpuStep === "number" ? { deterministicCpuStep: msg.deterministicCpuStep } : {}),
       });
       lastConsoleLen = 0;
       lastConsoleDropped = 0;

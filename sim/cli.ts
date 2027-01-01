@@ -13,6 +13,7 @@ import { importRoomFromScreeps } from "./maps/roomImporter.ts";
 import { importMapFromScreeps } from "./maps/mapImporter.ts";
 import { exportRoomBlueprint, generateStandardRoom, loadRoomBlueprint } from "./maps/mapGenerator.ts";
 import { createFactionState, createWorldState } from "./engine/worldState.ts";
+import { diffCanonicalPayloads } from "./engine/snapshot.ts";
 import { FastRealmDriver } from "./runtime/botDrivers.ts";
 import { resolveTick } from "./engine/tickResolver.ts";
 import { formatExclusionsNotice } from "./referee/exclusions.ts";
@@ -132,10 +133,10 @@ Usage:
                      [--seat name=path ...] [--base FILE] [--ramparts A,B,...]
                      [--maps POOL_JSON] [--terrain-dir DIR] [--offline] [--unsafe-opponents]
                      [--stock SPEC|PRESET] [--income closed|"remote: N every M ticks"] [--safe-modes N]
-                     [--from-state FILE] [--save-state FILE] [--save-state-tick N] [--warmup-ticks N]
+                     [--from-state FILE] [--save-state FILE] [--save-state-tick N] [--save-state-clean] [--warmup-ticks N]
                      [--stop-on-core-lost] [--measures a,b,c]
                      [--mode auto|vm|fast] [--engine fast|reference] [--shadow N]
-                     [--cpu model|wall] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
+                     [--cpu model|wall] [--deterministic-clock] [--deterministic-cpu-step N] [--watchdog-ms N] [--fail-on-error] [--fail-on-diff]
                      [--workers N] [--ticks N] [--limit N] [--seed N] [--repeat N]
                      [--live] [--port 4321] [--snapshot-every N] [--snapshots-dir PATH]
                      [--console-max-lines N] [--console-max-chars N] [--console-out FILE] [--quiet-ticks N]
@@ -615,8 +616,8 @@ async function main(): Promise<void> {
       new Set([
         "bot", "opponent", "seat", "base", "ramparts", "maps", "terrain-dir", "offline",
         "unsafe-opponents", "stock", "income", "safe-modes", "from-state", "save-state",
-        "save-state-tick", "warmup-ticks", "stop-on-core-lost", "measures", "mode", "engine", "shadow",
-        "cpu", "watchdog-ms", "fail-on-error", "fail-on-diff", "workers", "ticks", "limit",
+        "save-state-tick", "save-state-clean", "warmup-ticks", "stop-on-core-lost", "measures", "mode", "engine", "shadow",
+        "cpu", "deterministic-clock", "deterministic-cpu-step", "watchdog-ms", "fail-on-error", "fail-on-diff", "workers", "ticks", "limit",
         "seed", "repeat", "live", "port", "snapshot-every", "snapshots-dir", "console-max-lines",
         "console-max-chars", "console-out", "quiet-ticks", "record", "record-rooms",
         "record-from", "record-to", "record-every", "record-memory-path", "db", "weights",
@@ -628,6 +629,11 @@ async function main(): Promise<void> {
     const mode = (strFlag(flags, "mode") ?? "auto") as ExecutionMode;
     const engineMode = (strFlag(flags, "engine") ?? "fast") as EngineMode;
     const cpuMode = (strFlag(flags, "cpu") ?? "model") as CpuMode;
+    const deterministicClockFlag = Boolean(flags["deterministic-clock"]);
+    const deterministicCpuStepFlag = numFlag(flags, "deterministic-cpu-step");
+    if (flags["deterministic-cpu-step"] !== undefined && (deterministicCpuStepFlag === undefined || deterministicCpuStepFlag < 0)) {
+      throw new Error(`Invalid --deterministic-cpu-step '${String(flags["deterministic-cpu-step"])}' (expected number >= 0)`);
+    }
     const watchdogMs = numFlag(flags, "watchdog-ms");
     const shadowEvery = numFlag(flags, "shadow");
     const failOnError = Boolean(flags["fail-on-error"]);
@@ -684,6 +690,7 @@ async function main(): Promise<void> {
     const fromStateFlag = strFlag(flags, "from-state");
     const saveStateFlag = strFlag(flags, "save-state");
     const saveStateTickFlag = numFlag(flags, "save-state-tick");
+    const saveStateCleanFlag = Boolean(flags["save-state-clean"]);
     const stopOnCoreLostFlag = Boolean(flags["stop-on-core-lost"]);
     const measuresFlag = (multiFlags.measures ?? [])
       .flatMap((v) => v.split(","))
@@ -776,11 +783,16 @@ async function main(): Promise<void> {
         saveStateOpt = {
           path: targetPath,
           ...(saveStateTickFlag !== undefined ? { tick: saveStateTickFlag } : {}),
+          ...(saveStateCleanFlag ? { omitLedger: true } : {}),
         };
+      } else if (saveStateCleanFlag && saveStateOpt) {
+        saveStateOpt = { ...saveStateOpt, omitLedger: true };
       }
       const next: ScenarioSpec = {
         ...sc,
         ...(warmupTicksFlag !== undefined ? { warmupTicks: warmupTicksFlag } : {}),
+        ...(deterministicClockFlag ? { deterministicClock: true } : {}),
+        ...(deterministicCpuStepFlag !== undefined ? { deterministicCpuStep: deterministicCpuStepFlag } : {}),
         ...(baseFlag ? { base: baseFlag } : {}),
         ...(rampartsFlag.length > 0 ? { ramparts: rampartsFlag } : {}),
         ...(mapsFlag ? { mapPoolPath: mapsFlag } : {}),
@@ -848,6 +860,7 @@ async function main(): Promise<void> {
               }
               return {
                 ...base,
+                captureStateForDiff: true,
                 variantLabel: `${base.variantLabel} (repeat ${rep}/${repeatCount})`,
                 ...(repSaveState ? { saveState: repSaveState } : {}),
               };
@@ -988,6 +1001,19 @@ async function main(): Promise<void> {
                 const uniqueHashes = Array.from(new Set(hashes));
                 const deterministic =
                   group.length === repeatCount && uniqueHashes.length === 1 && Boolean(uniqueHashes[0]);
+                let comparedRepeats: [number, number] | undefined;
+                let diffPaths: Array<{ path: string; a: unknown; b: unknown }> | undefined;
+                if (!deterministic && group.length >= 2) {
+                  const mismatchIdx = hashes.findIndex((h, i) => i > 0 && h !== hashes[0]);
+                  if (mismatchIdx > 0) {
+                    comparedRepeats = [1, mismatchIdx + 1];
+                    const pA = group[0]?.stateHashPayload;
+                    const pB = group[mismatchIdx]?.stateHashPayload;
+                    if (pA && pB) {
+                      diffPaths = diffCanonicalPayloads(pA, pB, 10);
+                    }
+                  }
+                }
                 return {
                   name: base.name,
                   variantLabel: base.variantLabel,
@@ -996,6 +1022,8 @@ async function main(): Promise<void> {
                   deterministic,
                   hashes,
                   uniqueHashes,
+                  ...(comparedRepeats ? { comparedRepeats } : {}),
+                  ...(diffPaths ? { diffPaths } : {}),
                 };
               });
               return {
@@ -1112,10 +1140,15 @@ async function main(): Promise<void> {
           ? `\nDeterminism check (repeat=${repeatCheck.repeat}): PASS (${repeatCheck.scenarios.map((s) => `${s.name}=${s.uniqueHashes[0]}`).join(", ")})`
           : `\nDeterminism check (repeat=${repeatCheck.repeat}): FAIL (${repeatCheck.mismatches} mismatch(es))\n${repeatCheck.scenarios
               .filter((s) => !s.deterministic)
-              .map(
-                (s) =>
-                  `  MISMATCH ${s.name} [mode=${s.executionMode}, containment=${s.containmentLevel}]: ${s.hashes.map((h, i) => `r${i + 1}=${h}`).join(" ")}`,
-              )
+              .map((s) => {
+                const header = `  MISMATCH ${s.name} [mode=${s.executionMode}, containment=${s.containmentLevel}]: ${s.hashes.map((h, i) => `r${i + 1}=${h}`).join(" ")}`;
+                if (!s.diffPaths || s.diffPaths.length === 0) return header;
+                const pair = s.comparedRepeats ? `r${s.comparedRepeats[0]} vs r${s.comparedRepeats[1]}` : "r1 vs r2";
+                const diffsText = s.diffPaths
+                  .map((d) => `    ${d.path}: ${JSON.stringify(d.a)} !== ${JSON.stringify(d.b)}`)
+                  .join("\n");
+                return `${header}\n  First ${s.diffPaths.length} differing state path(s) (${pair}):\n${diffsText}`;
+              })
               .join("\n")}`
         : "";
       outputJsonOrTable(

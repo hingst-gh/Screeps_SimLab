@@ -73,6 +73,8 @@ const SCENARIO_TOP_KEYS = new Set([
   "executionMode",
   "engineMode",
   "cpuMode",
+  "deterministicClock",
+  "deterministicCpuStep",
   "watchdogMs",
   "shadowEvery",
   "enableInvaders",
@@ -315,7 +317,7 @@ const WAVES_OBJ_KEYS: Record<string, ReadonlySet<string>> = {
   continuous: new Set(["kind"]),
 };
 
-const SAVE_STATE_KEYS = new Set(["path", "tick"]);
+const SAVE_STATE_KEYS = new Set(["path", "tick", "omitLedger", "ledgerPath"]);
 const END_CONDITIONS_KEYS = new Set([
   "maxTicks",
   "stopOnCoreLost",
@@ -841,6 +843,22 @@ export function validateScenarioSpecInput(raw: unknown, rootPath = "scenario"): 
   if (raw.saveState !== undefined) {
     if (!isPlainObject(raw.saveState)) throw new Error(`Expected object at '${p("saveState")}'`);
     assertKnownKeys(raw.saveState, SAVE_STATE_KEYS, p("saveState"));
+    if (raw.saveState.omitLedger !== undefined && typeof raw.saveState.omitLedger !== "boolean") {
+      throw new Error(`Invalid '${p("saveState.omitLedger")}': expected boolean`);
+    }
+    if (raw.saveState.ledgerPath !== undefined && (typeof raw.saveState.ledgerPath !== "string" || !raw.saveState.ledgerPath.trim())) {
+      throw new Error(`Invalid '${p("saveState.ledgerPath")}': expected non-empty path string`);
+    }
+  }
+
+  if (raw.deterministicClock !== undefined && typeof raw.deterministicClock !== "boolean") {
+    throw new Error(`Invalid '${p("deterministicClock")}': expected boolean`);
+  }
+  if (
+    raw.deterministicCpuStep !== undefined &&
+    (typeof raw.deterministicCpuStep !== "number" || !Number.isFinite(raw.deterministicCpuStep) || raw.deterministicCpuStep < 0)
+  ) {
+    throw new Error(`Invalid '${p("deterministicCpuStep")}': expected finite number >= 0`);
   }
 
   if (raw.endConditions !== undefined) {

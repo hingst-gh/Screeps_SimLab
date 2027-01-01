@@ -262,6 +262,8 @@ export class IsolatedSeatDriver implements BotDriver {
     globalResetAtTicks?: number[];
     consoleMaxLines?: number;
     consoleMaxChars?: number;
+    deterministicClock?: boolean;
+    deterministicCpuStep?: number;
   }) {
     this.factionId = opts.factionId;
     this.worldRef = opts.world;
@@ -391,6 +393,8 @@ export class IsolatedSeatDriver implements BotDriver {
       globalResetAtTicks: opts.globalResetAtTicks,
       consoleMaxLines: this.consoleMaxLines,
       consoleMaxChars: this.consoleMaxChars,
+      deterministicClock: Boolean(opts.deterministicClock),
+      ...(typeof opts.deterministicCpuStep === "number" ? { deterministicCpuStep: opts.deterministicCpuStep } : {}),
     }).then(() => {});
   }
 

@@ -20,6 +20,7 @@ import {
   isIndestructibleStructure,
   isStructureActive,
   removeStore,
+  simTickToDate,
   spawnCreepRecord,
   sumStore,
   updateFactionGpl,
@@ -2884,7 +2885,7 @@ function resolveWorkIntent(
       username: world.factions[c.ownerId].username,
       text: it.args.text,
       time: world.time,
-      datetime: new Date(),
+      datetime: simTickToDate(world.time),
     };
   }
 }

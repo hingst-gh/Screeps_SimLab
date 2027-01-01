@@ -4,6 +4,17 @@ import { SCREEPS_CONSTANTS as C } from "./constants.ts";
 import { createPrng, IdGenerator, type PrngFn } from "./prng.ts";
 import { classifyRoomType } from "./coords.ts";
 
+export const SIM_CLOCK_EPOCH_MS = Date.UTC(2025, 0, 1, 0, 0, 0);
+export const SIM_CLOCK_TICK_MS = 3000;
+
+export function simTickToEpochMs(tick: number): number {
+  return SIM_CLOCK_EPOCH_MS + Math.max(0, Math.floor(tick)) * SIM_CLOCK_TICK_MS;
+}
+
+export function simTickToDate(tick: number): Date {
+  return new Date(simTickToEpochMs(tick));
+}
+
 export interface PosData {
   x: number;
   y: number;

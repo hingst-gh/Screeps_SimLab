@@ -6,12 +6,13 @@ import { dirname, resolve } from "node:path";
 import { createPrng, IdGenerator, type PrngFn } from "./prng.ts";
 import { decodeTerrain, encodeTerrain } from "../maps/mapGenerator.ts";
 import { invalidateRoomActivity } from "./roomActivity.ts";
-import { createEmptyDeliveredBreakdown } from "./worldState.ts";
+import { createEmptyDeliveredBreakdown, createEmptyLedger } from "./worldState.ts";
 import type {
   CombatBeam,
   ConstructionSiteState,
   CreepState,
   DepositState,
+  FactionLedger,
   FactionState,
   FlagState,
   IntentRecord,
@@ -30,7 +31,8 @@ import type {
   WorldState,
 } from "./worldState.ts";
 
-interface SerializedFactionState extends Omit<FactionState, "observedRoomsNextTick"> {
+interface SerializedFactionState extends Omit<FactionState, "observedRoomsNextTick" | "ledger"> {
+  ledger?: FactionLedger;
   observedRoomsNextTick: string[];
 }
 
@@ -76,7 +78,11 @@ function deepClone<T>(val: T): T {
   return JSON.parse(JSON.stringify(val));
 }
 
-export function captureWorldSnapshot(world: WorldState, meta?: Record<string, any>): WorldSnapshot {
+export function captureWorldSnapshot(
+  world: WorldState,
+  meta?: Record<string, any>,
+  opts?: { omitLedger?: boolean },
+): WorldSnapshot {
   const rngFn = world.rng as Partial<PrngFn>;
   if (typeof rngFn?.getState !== "function") {
     throw new Error("WorldState.rng does not expose getState(); cannot capture resumable snapshot");
@@ -84,9 +90,10 @@ export function captureWorldSnapshot(world: WorldState, meta?: Record<string, an
 
   const factions: Record<string, SerializedFactionState> = {};
   for (const [k, f] of Object.entries(world.factions)) {
-    const { observedRoomsNextTick, ...rest } = f;
+    const { observedRoomsNextTick, ledger, ...rest } = f;
     factions[k] = {
       ...deepClone(rest),
+      ...(opts?.omitLedger ? {} : { ledger: deepClone(ledger) }),
       observedRoomsNextTick: Array.from(observedRoomsNextTick),
     };
   }
@@ -154,15 +161,17 @@ export function restoreWorldSnapshot(snap: WorldSnapshot): WorldState {
 
   const factions: Record<string, FactionState> = {};
   for (const [k, f] of Object.entries(snap.factions)) {
-    const { observedRoomsNextTick, ...rest } = f;
+    const { observedRoomsNextTick, ledger, ...rest } = f;
+    const baseLedger = createEmptyLedger();
     const restoredLedger = {
-      ...deepClone(rest.ledger),
-      towerAttackEnergy: rest.ledger?.towerAttackEnergy ?? 0,
-      towerHealEnergy: rest.ledger?.towerHealEnergy ?? 0,
-      towerRepairEnergy: rest.ledger?.towerRepairEnergy ?? 0,
-      creepsKilled: rest.ledger?.creepsKilled ?? 0,
-      creepsExpired: rest.ledger?.creepsExpired ?? 0,
-      creepsRecycled: rest.ledger?.creepsRecycled ?? 0,
+      ...baseLedger,
+      ...(ledger ? deepClone(ledger) : {}),
+      towerAttackEnergy: ledger?.towerAttackEnergy ?? 0,
+      towerHealEnergy: ledger?.towerHealEnergy ?? 0,
+      towerRepairEnergy: ledger?.towerRepairEnergy ?? 0,
+      creepsKilled: ledger?.creepsKilled ?? 0,
+      creepsExpired: ledger?.creepsExpired ?? 0,
+      creepsRecycled: ledger?.creepsRecycled ?? 0,
     };
     factions[k] = {
       ...deepClone(rest),
@@ -258,10 +267,16 @@ function canonicalizeForHash(val: any): any {
   return val;
 }
 
-export function computeWorldStateHash(
+export interface StatePathDiff {
+  path: string;
+  a: unknown;
+  b: unknown;
+}
+
+export function buildWorldStateHashPayload(
   world: WorldState,
   driverRngStates?: Record<string, number>,
-): string {
+): Record<string, any> {
   const rngFn = world.rng as Partial<PrngFn>;
   const rngState = typeof rngFn?.getState === "function" ? rngFn.getState() : null;
 
@@ -345,8 +360,65 @@ export function computeWorldStateHash(
     transactions: world.transactions,
   };
 
-  const json = JSON.stringify(canonicalizeForHash(payload));
+  return canonicalizeForHash(payload);
+}
+
+export function computeWorldStateHash(
+  world: WorldState,
+  driverRngStates?: Record<string, number>,
+): string {
+  const json = JSON.stringify(buildWorldStateHashPayload(world, driverRngStates));
   return createHash("sha256").update(json).digest("hex");
+}
+
+function escapeJsonPointer(seg: string): string {
+  return seg.replace(/~/g, "~0").replace(/\//g, "~1");
+}
+
+function isPlainJsonObject(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+export function diffCanonicalPayloads(
+  a: unknown,
+  b: unknown,
+  maxDiffs = 10,
+): StatePathDiff[] {
+  const diffs: StatePathDiff[] = [];
+  const walk = (va: unknown, vb: unknown, path: string): void => {
+    if (diffs.length >= maxDiffs) return;
+    if (Object.is(va, vb)) return;
+    if (path.endsWith("/rawMemory") && typeof va === "string" && typeof vb === "string") {
+      try {
+        const pa = JSON.parse(va);
+        const pb = JSON.parse(vb);
+        if (isPlainJsonObject(pa) && isPlainJsonObject(pb)) {
+          walk(pa, pb, path);
+          return;
+        }
+      } catch {
+        // Fall through to reporting raw string diff.
+      }
+    }
+    if (Array.isArray(va) && Array.isArray(vb)) {
+      const len = Math.max(va.length, vb.length);
+      for (let i = 0; i < len && diffs.length < maxDiffs; i++) {
+        walk(va[i], vb[i], `${path}/${i}`);
+      }
+      return;
+    }
+    if (isPlainJsonObject(va) && isPlainJsonObject(vb)) {
+      const keys = new Set([...Object.keys(va), ...Object.keys(vb)]);
+      for (const k of Array.from(keys).sort()) {
+        if (diffs.length >= maxDiffs) break;
+        walk(va[k], vb[k], `${path}/${escapeJsonPointer(k)}`);
+      }
+      return;
+    }
+    diffs.push({ path: path || "/", a: va, b: vb });
+  };
+  walk(a, b, "");
+  return diffs;
 }
 
 export function saveSnapshotFile(filePath: string, snap: WorldSnapshot): string {

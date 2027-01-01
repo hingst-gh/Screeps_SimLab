@@ -333,6 +333,7 @@ export async function resolveScenarioSpec(
     ? {
         ...raw.saveState,
         path: resolveOutputPath(raw.saveState.path, baseDir),
+        ...(raw.saveState.ledgerPath ? { ledgerPath: resolveOutputPath(raw.saveState.ledgerPath, baseDir) } : {}),
       }
     : undefined;
 
