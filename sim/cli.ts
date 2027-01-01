@@ -7,10 +7,10 @@ import { pathToFileURL } from "node:url";
 import { SimDatabase, DEFAULT_DB_PATH } from "./db/database.ts";
 import { BUILTIN_SUITES, buildSuite } from "./scenarios/suites.ts";
 import { runBatchWithPool, defaultWorkerCount } from "./runner/pool.ts";
-import { formatRoomEconomyTable, runMatch } from "./runner/matchRunner.ts";
+import { formatRoomEconomyTable, formatSeatCpuPeriodsTable, runMatch } from "./runner/matchRunner.ts";
 import { startLiveCameraServer } from "./ui/liveServer.ts";
 import { importRoomFromScreeps } from "./maps/roomImporter.ts";
-import { importMapFromScreeps } from "./maps/mapImporter.ts";
+import { formatImportCallPlan, importMapFromScreeps, type ObjectsForMode } from "./maps/mapImporter.ts";
 import { exportRoomBlueprint, generateStandardRoom, loadRoomBlueprint } from "./maps/mapGenerator.ts";
 import { createFactionState, createWorldState } from "./engine/worldState.ts";
 import { diffCanonicalPayloads } from "./engine/snapshot.ts";
@@ -177,12 +177,14 @@ Usage:
                      [--with-creeps] [--with-memory] [--offline] [--json]
                      (Auth token is read strictly from SCREEPS_TOKEN env var; never pass --token.)
   npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--server https://screeps.com]
-                     [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N]
+                     [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--terrain-cache-dir DIR]
+                     [--objects-for owned|all|none] [--dry-run] [--rate-ms N]
                      [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory]
                      [--memory-mode strip|keys] [--memory-keys a,b,c] [--refresh] [--offline] [--json]
   npm run sim -- replay trace <FILE> --owner <SEAT> [--name-match TEXT] [--room R] [--from N] [--to M] [--every K] [--json]
   npm run sim -- replay structure <FILE> --room <R> --x <X> --y <Y> [--from N] [--to M] [--json]
   npm run sim -- replay export <FILE> --out <DIR|FILE.html> [--title TEXT] [--json]
+                     (Warning: recordings, exported HTML replays, saved states, and .sim-cache hold real terrain and must stay out of the repository.)
   npm run sim -- rules [--state done|partial|excluded|missing] [--json]
 
 Stock presets: ${listStockPresets().join(", ")} (aliases: rcl8, rcl8-t3)
@@ -1102,6 +1104,7 @@ async function main(): Promise<void> {
             failureDiagnosis: r.failureDiagnosis,
             snapshots: r.snapshots.map((s) => s.pngPath),
             ...(r.roomEconomy && r.roomEconomy.length > 0 ? { roomEconomy: r.roomEconomy } : {}),
+            ...(r.cpuPeriods && r.cpuPeriods.length > 0 ? { cpuPeriods: r.cpuPeriods } : {}),
             ...(r.loadedStamp ? { loadedStamp: r.loadedStamp } : {}),
             ...(r.stampedSeats && r.stampedSeats.length > 0 ? { stampedSeats: r.stampedSeats } : {}),
             ...(r.terrainStitches && r.terrainStitches.length > 0 ? { terrainStitches: r.terrainStitches } : {}),
@@ -1135,6 +1138,8 @@ async function main(): Promise<void> {
       const mvLine = mvFirst ? `\nMeasures: ${JSON.stringify(mvFirst)}` : "";
       const econFirst = results.find((r) => r.roomEconomy && r.roomEconomy.length > 0)?.roomEconomy;
       const econLine = econFirst ? `\n${formatRoomEconomyTable(econFirst)}` : "";
+      const cpuPeriodsFirst = results.find((r) => r.cpuPeriods && r.cpuPeriods.length > 0)?.cpuPeriods;
+      const cpuPeriodsLine = cpuPeriodsFirst ? `\n${formatSeatCpuPeriodsTable(cpuPeriodsFirst)}` : "";
       const repeatLine = repeatCheck
         ? repeatCheck.passed
           ? `\nDeterminism check (repeat=${repeatCheck.repeat}): PASS (${repeatCheck.scenarios.map((s) => `${s.name}=${s.uniqueHashes[0]}`).join(", ")})`
@@ -1154,7 +1159,7 @@ async function main(): Promise<void> {
       outputJsonOrTable(
         asJson,
         summary,
-        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${skippedLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}${econLine}${repeatLine}`,
+        `\nExperiment #${experimentId} done: ${results.length} runs (${wins} blue wins) in ${(durationMs / 1000).toFixed(2)}s | ${avgTicksPerSec} t/s | bot ${totalBotMs}ms / engine ${totalEngineMs}ms | errors=${totalErrors} | rule_diffs=${totalRuleDiffs}${stampLine}${skippedLine}${stitchLine}${recLine}${savedLine}${consoleLine}${mvLine}${econLine}${cpuPeriodsLine}${repeatLine}`,
       );
 
       if ((failOnError && totalErrors > 0) || (failOnDiff && totalRuleDiffs > 0) || (repeatCheck && !repeatCheck.passed)) {
@@ -1416,16 +1421,20 @@ async function main(): Promise<void> {
       "import-map",
       flags,
       new Set([
-        "size", "shard", "server", "neutral-id", "out-dir", "api-cache-dir",
-        "rate-ms", "split-ramparts", "with-foreign", "with-creeps", "with-memory",
+        "size", "shard", "server", "neutral-id", "out-dir", "api-cache-dir", "terrain-cache-dir",
+        "objects-for", "dry-run", "rate-ms", "split-ramparts", "with-foreign", "with-creeps", "with-memory",
         "memory-mode", "memory-keys", "refresh", "offline", "json", "help",
       ]),
     );
     const center = positional[1];
     if (!center) {
       throw new Error(
-        "Usage: npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--rate-ms N] [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--memory-mode strip|keys] [--memory-keys a,b,c] [--refresh] [--offline] [--json]",
+        "Usage: npm run sim -- import-map <CENTER> [--size 1|3|5|7|9] [--shard shard3] [--neutral-id ID] [--out-dir DIR] [--api-cache-dir DIR] [--terrain-cache-dir DIR] [--objects-for owned|all|none] [--dry-run] [--rate-ms N] [--split-ramparts] [--with-foreign] [--with-creeps] [--with-memory] [--memory-mode strip|keys] [--memory-keys a,b,c] [--refresh] [--offline] [--json]",
       );
+    }
+    const rawObjectsFor = strFlag(flags, "objects-for");
+    if (rawObjectsFor !== undefined && rawObjectsFor !== "owned" && rawObjectsFor !== "all" && rawObjectsFor !== "none") {
+      throw new Error(`Invalid --objects-for '${rawObjectsFor}': expected 'owned', 'all', or 'none'`);
     }
     const rawMemMode = strFlag(flags, "memory-mode");
     if (rawMemMode !== undefined && rawMemMode !== "strip" && rawMemMode !== "keys") {
@@ -1435,6 +1444,7 @@ async function main(): Promise<void> {
       .flatMap((v) => v.split(","))
       .map((s) => s.trim())
       .filter(Boolean);
+    const dryRun = Boolean(flags["dry-run"]);
     const res = await importMapFromScreeps({
       center,
       size: numFlag(flags, "size"),
@@ -1443,6 +1453,10 @@ async function main(): Promise<void> {
       neutralId: strFlag(flags, "neutral-id"),
       outDir: strFlag(flags, "out-dir"),
       apiCacheDir: strFlag(flags, "api-cache-dir"),
+      terrainCacheDir: strFlag(flags, "terrain-cache-dir"),
+      ...(rawObjectsFor ? { objectsFor: rawObjectsFor as ObjectsForMode } : {}),
+      dryRun,
+      onPlan: !asJson && !dryRun ? (p) => process.stdout.write(`${formatImportCallPlan(p)}\n`) : undefined,
       rateMs: numFlag(flags, "rate-ms"),
       splitRamparts: flags["split-ramparts"] === false ? false : true,
       withForeign: Boolean(flags["with-foreign"]),
@@ -1453,6 +1467,30 @@ async function main(): Promise<void> {
       refresh: Boolean(flags.refresh),
       offline: Boolean(flags.offline),
     });
+    if (res.dryRun) {
+      outputJsonOrTable(
+        asJson,
+        {
+          dryRun: true,
+          mapId: res.manifest.mapId,
+          shard: res.manifest.shard,
+          center: res.manifest.center,
+          size: res.manifest.size,
+          objectsFor: res.manifest.objectsFor ?? "all",
+          plan: res.plan ?? null,
+          outDir: res.outDir,
+          manifestPath: res.manifestPath,
+          apiCacheDir: res.apiCacheDir,
+          apiCalls: 0,
+          roomsImported: 0,
+          terrainCached: res.terrainCached ?? 0,
+          terrainReusedFromShared: res.terrainReusedFromShared ?? 0,
+          objectsSkipped: 0,
+        },
+        res.plan ? `${formatImportCallPlan(res.plan)}\n(dry-run: 0 API calls made, nothing written)` : "Dry run complete (0 API calls made, nothing written)",
+      );
+      return;
+    }
     const idCheck = res.memoryIdCheck;
     const droppedText = idCheck?.outsideIdsDropped ? `, ${idCheck.outsideIdsDropped} outside-id entries dropped` : "";
     const idCheckText = idCheck
@@ -1466,6 +1504,7 @@ async function main(): Promise<void> {
       res.warnings && res.warnings.length > 0
         ? `\n${res.warnings.map((w) => `WARNING: ${w}`).join("\n")}`
         : "";
+    const cacheText = ` | terrainCached=${res.terrainCached ?? 0} (shared=${res.terrainReusedFromShared ?? 0}) | objectsSkipped=${res.objectsSkipped ?? 0}`;
     outputJsonOrTable(
       asJson,
       {
@@ -1473,6 +1512,7 @@ async function main(): Promise<void> {
         shard: res.manifest.shard,
         center: res.manifest.center,
         size: res.manifest.size,
+        objectsFor: res.manifest.objectsFor ?? "all",
         gameTime: res.manifest.gameTime ?? null,
         roomsImported: res.roomsImported,
         selfRooms: res.manifest.selfRooms,
@@ -1488,8 +1528,12 @@ async function main(): Promise<void> {
         manifestPath: res.manifestPath,
         apiCacheDir: res.apiCacheDir,
         apiCalls: res.apiCalls,
+        plan: res.plan ?? null,
+        terrainCached: res.terrainCached ?? 0,
+        terrainReusedFromShared: res.terrainReusedFromShared ?? 0,
+        objectsSkipped: res.objectsSkipped ?? 0,
       },
-      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}${res.manifest.gameTime !== undefined ? `, gameTime=${res.manifest.gameTime}` : ""}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}${idCheckText}${missingPathsText}${warnText}`,
+      `Imported map '${res.manifest.mapId}' (${res.manifest.size}x${res.manifest.size}, ${res.roomsImported} rooms, center=${res.manifest.center}, objectsFor=${res.manifest.objectsFor ?? "all"}${res.manifest.gameTime !== undefined ? `, gameTime=${res.manifest.gameTime}` : ""}) -> ${res.manifestPath} | apiCalls=${res.apiCalls}${cacheText}${idCheckText}${missingPathsText}${warnText}`,
     );
     return;
   }
@@ -1568,7 +1612,7 @@ async function main(): Promise<void> {
       const outFlag = strFlag(flags, "out");
       if (!file || !outFlag) {
         throw new Error(
-          "Usage: npm run sim -- replay export <FILE> --out <DIR|FILE.html> [--title TEXT] [--json]",
+          "Usage: npm run sim -- replay export <FILE> --out <DIR|FILE.html> [--title TEXT] [--json]\n(Warning: recordings, exported HTML replays, saved states, and .sim-cache hold real terrain and must stay out of the repository.)",
         );
       }
       const res = exportReplayHtml(file, {

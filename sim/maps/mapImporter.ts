@@ -3,6 +3,7 @@
 // neutral sector coordinate shifting, and partial map loading with closed omitted edges.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { classifyRoomType, formatRoomName, parseRoomName } from "../engine/coords.ts";
 import {
@@ -146,6 +147,46 @@ function objectHasDirectOutsideId(obj: Record<string, any>, idSet: ReadonlySet<s
   return false;
 }
 
+export type ObjectsForMode = "owned" | "all" | "none";
+
+export interface ImportMapCallPlan {
+  size: number;
+  totalRooms: number;
+  objectsFor: ObjectsForMode;
+  offline: boolean;
+  refresh: boolean;
+  terrainCachedLocal: number;
+  terrainCachedShared: number;
+  terrainToFetch: number;
+  authMeCall: number;
+  userRoomsCall: number;
+  ownedRoomsKnown: number | null;
+  ownedRoomsInGrid: number | null;
+  objectsCached: number;
+  objectsToFetchMin: number;
+  objectsToFetchMax: number;
+  timeCallMin: number;
+  timeCallMax: number;
+  memoryCall: number;
+  totalCallsMin: number;
+  totalCallsMax: number;
+}
+
+function fmtRange(min: number, max: number): string {
+  return min === max ? String(min) : `${min}..${max}`;
+}
+
+export function formatImportCallPlan(plan: ImportMapCallPlan): string {
+  const parts = [
+    `Import plan (${plan.size}x${plan.size}, ${plan.totalRooms} rooms, objectsFor=${plan.objectsFor}${plan.offline ? ", offline" : ""}${plan.refresh ? ", refresh" : ""}):`,
+    `  terrain: fetch=${plan.terrainToFetch}, localCache=${plan.terrainCachedLocal}, sharedCache=${plan.terrainCachedShared}`,
+    `  objects: fetch=${fmtRange(plan.objectsToFetchMin, plan.objectsToFetchMax)}, cached=${plan.objectsCached}${plan.ownedRoomsInGrid !== null ? ` (ownedInGrid=${plan.ownedRoomsInGrid}${plan.ownedRoomsKnown !== null ? `/${plan.ownedRoomsKnown}` : ""})` : ""}`,
+    `  other: auth/me=${plan.authMeCall}, user/rooms=${plan.userRoomsCall}, time=${fmtRange(plan.timeCallMin, plan.timeCallMax)}, memory=${plan.memoryCall}`,
+    `  total API calls: ${fmtRange(plan.totalCallsMin, plan.totalCallsMax)}`,
+  ];
+  return parts.join("\n");
+}
+
 export interface ImportMapOptions {
   center: string;
   size?: number;
@@ -154,6 +195,11 @@ export interface ImportMapOptions {
   neutralId?: string;
   outDir?: string;
   apiCacheDir?: string;
+  terrainCacheDir?: string;
+  sharedTerrainCacheDir?: string | null;
+  objectsFor?: ObjectsForMode;
+  dryRun?: boolean;
+  onPlan?: (plan: ImportMapCallPlan) => void;
   rateMs?: number;
   splitRamparts?: boolean;
   withForeign?: boolean;
@@ -204,6 +250,7 @@ export interface ImportedMapManifest {
   center: string;
   size: number;
   withForeign: boolean;
+  objectsFor?: ObjectsForMode;
   gameTime?: number;
   selfRooms: string[];
   foreignOwners: string[];
@@ -223,6 +270,11 @@ export interface ImportMapResult {
   warnings?: string[];
   apiCalls: number;
   roomsImported: number;
+  plan?: ImportMapCallPlan;
+  dryRun?: boolean;
+  terrainCached?: number;
+  terrainReusedFromShared?: number;
+  objectsSkipped?: number;
 }
 
 export interface LoadImportedMapOptions {
@@ -843,6 +895,11 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   const withForeign = Boolean(opts.withForeign);
   const refresh = Boolean(opts.refresh);
   const offline = Boolean(opts.offline);
+  const dryRun = Boolean(opts.dryRun);
+  const objectsFor: ObjectsForMode = opts.objectsFor ?? "all";
+  if (objectsFor !== "owned" && objectsFor !== "all" && objectsFor !== "none") {
+    throw new Error(`Invalid objectsFor '${String(objectsFor)}': expected 'owned', 'all', or 'none'`);
+  }
   const fetchFn = opts.fetchImpl ?? fetch;
 
   const memoryKeys = opts.memoryKeys?.map((k) => k.trim()).filter(Boolean);
@@ -875,14 +932,278 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   const apiCacheDir = resolve(opts.apiCacheDir ?? join(".sim-cache", "screeps-api", shard));
   assertIgnoredCachePath(outDir, "imported map");
   assertIgnoredCachePath(apiCacheDir, "API cache");
-  const terrainCacheDir = join(apiCacheDir, "terrain");
+  const localTerrainCacheDir = join(apiCacheDir, "terrain");
   const objectsCacheDir = join(apiCacheDir, "objects");
-  if (!existsSync(terrainCacheDir)) mkdirSync(terrainCacheDir, { recursive: true });
-  if (!existsSync(objectsCacheDir)) mkdirSync(objectsCacheDir, { recursive: true });
+  const explicitTerrainCacheDir = opts.terrainCacheDir ? resolve(opts.terrainCacheDir) : undefined;
+  if (explicitTerrainCacheDir) {
+    assertIgnoredCachePath(explicitTerrainCacheDir, "terrain cache");
+  }
+  const resolvedTmp = resolve(tmpdir());
+  const isTmpApiCache =
+    apiCacheDir === resolvedTmp ||
+    apiCacheDir.startsWith(`${resolvedTmp}/`) ||
+    apiCacheDir.startsWith(`${resolvedTmp}\\`);
+  const sharedTerrainCacheDir =
+    opts.sharedTerrainCacheDir === undefined
+      ? !isTmpApiCache
+        ? resolve(join(".sim-cache", "screeps-api", shard, "terrain"))
+        : undefined
+      : opts.sharedTerrainCacheDir
+        ? resolve(opts.sharedTerrainCacheDir)
+        : undefined;
+  if (opts.sharedTerrainCacheDir) {
+    assertIgnoredCachePath(sharedTerrainCacheDir!, "shared terrain cache");
+  }
+  const legacyRoomCacheDir =
+    opts.sharedTerrainCacheDir === undefined && !isTmpApiCache ? resolve("sim/maps/cache") : undefined;
+
+  const readTerrainIfValid = (filePath: string): string | null => {
+    if (!existsSync(filePath)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+      if (parsed?.shard !== undefined && parsed.shard !== shard) return null;
+      if (typeof parsed?.terrainEncoded === "string" && parsed.terrainEncoded.length >= 2500) {
+        return parsed.terrainEncoded;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const findCachedTerrain = (
+    realName: string,
+  ): { path: string; source: "local" | "shared"; terrainEncoded: string } | null => {
+    const localPath = join(localTerrainCacheDir, `${realName}.json`);
+    const localHit = readTerrainIfValid(localPath);
+    if (localHit) return { path: localPath, source: "local", terrainEncoded: localHit };
+
+    if (explicitTerrainCacheDir && explicitTerrainCacheDir !== localTerrainCacheDir) {
+      const p = join(explicitTerrainCacheDir, `${realName}.json`);
+      const hit = readTerrainIfValid(p);
+      if (hit) return { path: p, source: "shared", terrainEncoded: hit };
+    }
+    if (
+      sharedTerrainCacheDir &&
+      sharedTerrainCacheDir !== localTerrainCacheDir &&
+      sharedTerrainCacheDir !== explicitTerrainCacheDir
+    ) {
+      const p = join(sharedTerrainCacheDir, `${realName}.json`);
+      const hit = readTerrainIfValid(p);
+      if (hit) return { path: p, source: "shared", terrainEncoded: hit };
+    }
+    if (legacyRoomCacheDir) {
+      const p = join(legacyRoomCacheDir, `${shard}_${realName}.json`);
+      const hit = readTerrainIfValid(p);
+      if (hit) return { path: p, source: "shared", terrainEncoded: hit };
+    }
+    return null;
+  };
+
+  const parseOwnedRoomsForShard = (data: any): Set<string> => {
+    const set = new Set<string>();
+    if (Array.isArray(data?.shards?.[shard])) {
+      for (const r of data.shards[shard]) {
+        if (typeof r === "string" && r) set.add(r);
+      }
+    } else if (Array.isArray(data?.rooms)) {
+      for (const r of data.rooms) {
+        if (typeof r === "string" && r) set.add(r);
+      }
+    }
+    return set;
+  };
+
+  const scanCachedOwnedRooms = (userId: string): Set<string> => {
+    const found = new Set<string>();
+    if (!existsSync(objectsCacheDir)) return found;
+    for (const cell of grid) {
+      const oPath = join(objectsCacheDir, `${cell.realName}.json`);
+      if (!existsSync(oPath)) continue;
+      try {
+        const cachedO = JSON.parse(readFileSync(oPath, "utf8"));
+        const objs = Array.isArray(cachedO?.objects) ? cachedO.objects : [];
+        const ctrl = objs.find((o: any) => o && o.type === "controller");
+        if (ctrl && ctrl.user === userId) found.add(cell.realName);
+      } catch {
+        // ignore unreadable cache file
+      }
+    }
+    return found;
+  };
+
+  const computeCallPlan = (planOpts: {
+    ownedRoomsSet?: Set<string>;
+    authMeCall: number;
+    userRoomsCall: number;
+    memoryCall: number;
+  }): ImportMapCallPlan => {
+    let terrainCachedLocal = 0;
+    let terrainCachedShared = 0;
+    let terrainToFetch = 0;
+    for (const cell of grid) {
+      const hit = findCachedTerrain(cell.realName);
+      if (hit?.source === "local") terrainCachedLocal++;
+      else if (hit?.source === "shared") terrainCachedShared++;
+      else terrainToFetch++;
+    }
+
+    let ownedRoomsKnown: number | null = null;
+    let ownedRoomsInGrid: number | null = null;
+    let objectsCached = 0;
+    let objectsToFetchMin = 0;
+    let objectsToFetchMax = 0;
+
+    if (objectsFor === "all") {
+      let uncached = 0;
+      for (const cell of grid) {
+        const oPath = join(objectsCacheDir, `${cell.realName}.json`);
+        if (existsSync(oPath) && (!refresh || offline)) objectsCached++;
+        else uncached++;
+      }
+      objectsToFetchMin = offline ? 0 : uncached;
+      objectsToFetchMax = offline ? 0 : uncached;
+    } else if (objectsFor === "owned") {
+      if (planOpts.ownedRoomsSet) {
+        ownedRoomsKnown = planOpts.ownedRoomsSet.size;
+        let inGrid = 0;
+        let uncachedOwned = 0;
+        for (const cell of grid) {
+          if (!planOpts.ownedRoomsSet.has(cell.realName)) continue;
+          inGrid++;
+          const oPath = join(objectsCacheDir, `${cell.realName}.json`);
+          if (existsSync(oPath) && (!refresh || offline)) objectsCached++;
+          else uncachedOwned++;
+        }
+        ownedRoomsInGrid = inGrid;
+        objectsToFetchMin = offline ? 0 : uncachedOwned;
+        objectsToFetchMax = offline ? 0 : uncachedOwned;
+      } else {
+        let uncached = 0;
+        for (const cell of grid) {
+          const oPath = join(objectsCacheDir, `${cell.realName}.json`);
+          if (existsSync(oPath) && (!refresh || offline)) objectsCached++;
+          else uncached++;
+        }
+        objectsToFetchMin = 0;
+        objectsToFetchMax = offline ? 0 : uncached;
+      }
+    }
+
+    const timeCallMin = !offline && (objectsToFetchMin > 0 || planOpts.memoryCall > 0) ? 1 : 0;
+    const timeCallMax = !offline && (objectsToFetchMax > 0 || planOpts.memoryCall > 0) ? 1 : 0;
+    const netTerrain = offline ? 0 : terrainToFetch;
+    const totalCallsMin =
+      planOpts.authMeCall + planOpts.userRoomsCall + netTerrain + objectsToFetchMin + timeCallMin + planOpts.memoryCall;
+    const totalCallsMax =
+      planOpts.authMeCall + planOpts.userRoomsCall + netTerrain + objectsToFetchMax + timeCallMax + planOpts.memoryCall;
+
+    return {
+      size,
+      totalRooms: grid.length,
+      objectsFor,
+      offline,
+      refresh,
+      terrainCachedLocal,
+      terrainCachedShared,
+      terrainToFetch,
+      authMeCall: planOpts.authMeCall,
+      userRoomsCall: planOpts.userRoomsCall,
+      ownedRoomsKnown,
+      ownedRoomsInGrid,
+      objectsCached,
+      objectsToFetchMin,
+      objectsToFetchMax,
+      timeCallMin,
+      timeCallMax,
+      memoryCall: planOpts.memoryCall,
+      totalCallsMin,
+      totalCallsMax,
+    };
+  };
 
   // Token read strictly from process.env.SCREEPS_TOKEN; never logged or persisted.
   const token = process.env.SCREEPS_TOKEN?.trim();
   const headers: Record<string, string> = token ? { "X-Token": token } : {};
+
+  const meCachePath = join(apiCacheDir, "me.json");
+  const userRoomsCachePath = join(apiCacheDir, "user-rooms.json");
+  const memoryCachePath = join(apiCacheDir, "memory.json");
+  const needAuth = objectsFor !== "none" || Boolean(opts.withMemory);
+
+  if (dryRun) {
+    let hasCachedMe = false;
+    let cachedUserId: string | undefined;
+    if (needAuth && existsSync(meCachePath) && (!refresh || offline || !token)) {
+      try {
+        const me = JSON.parse(readFileSync(meCachePath, "utf8"));
+        if (typeof me?._id === "string" && me._id) {
+          hasCachedMe = true;
+          cachedUserId = me._id;
+        }
+      } catch {
+        // ignore invalid cache file
+      }
+    }
+    let dryOwnedRooms: Set<string> | undefined;
+    let hasCachedUserRooms = false;
+    if (objectsFor === "owned" && existsSync(userRoomsCachePath) && (!refresh || offline || !token)) {
+      try {
+        const raw = JSON.parse(readFileSync(userRoomsCachePath, "utf8"));
+        if (raw?.shard === undefined || raw.shard === shard) {
+          dryOwnedRooms = parseOwnedRoomsForShard(raw);
+          hasCachedUserRooms = true;
+        }
+      } catch {
+        // ignore invalid cache file
+      }
+    } else if (objectsFor === "owned" && offline && cachedUserId) {
+      dryOwnedRooms = scanCachedOwnedRooms(cachedUserId);
+      hasCachedUserRooms = true;
+    }
+    const hasCachedMemory = Boolean(opts.withMemory) && existsSync(memoryCachePath) && (!refresh || offline);
+    const willCallAuthMe = !offline && needAuth && Boolean(token) && (!hasCachedMe || refresh);
+    const willCallUserRooms =
+      !offline && objectsFor === "owned" && (!hasCachedUserRooms || refresh) && (hasCachedMe || Boolean(token));
+    const willCallMemory = !offline && Boolean(opts.withMemory) && !hasCachedMemory;
+    const plan = computeCallPlan({
+      ownedRoomsSet: dryOwnedRooms,
+      authMeCall: willCallAuthMe ? 1 : 0,
+      userRoomsCall: willCallUserRooms ? 1 : 0,
+      memoryCall: willCallMemory ? 1 : 0,
+    });
+    const manifestStub: ImportedMapManifest = {
+      schemaVersion: 1,
+      mapId: neutralId,
+      shard,
+      center: neutralCenter,
+      size,
+      withForeign,
+      objectsFor,
+      selfRooms: [],
+      foreignOwners: [],
+      rooms: {},
+    };
+    return {
+      manifest: manifestStub,
+      outDir,
+      manifestPath: join(outDir, "map.json"),
+      apiCacheDir,
+      apiCalls: 0,
+      roomsImported: 0,
+      dryRun: true,
+      plan,
+      terrainCached: plan.terrainCachedLocal + plan.terrainCachedShared,
+      terrainReusedFromShared: plan.terrainCachedShared,
+      objectsSkipped: 0,
+    };
+  }
+
+  if (!existsSync(localTerrainCacheDir)) mkdirSync(localTerrainCacheDir, { recursive: true });
+  if (!existsSync(objectsCacheDir)) mkdirSync(objectsCacheDir, { recursive: true });
+  if (explicitTerrainCacheDir && !existsSync(explicitTerrainCacheDir)) {
+    mkdirSync(explicitTerrainCacheDir, { recursive: true });
+  }
 
   let apiCalls = 0;
   let lastCallMs = 0;
@@ -900,34 +1221,98 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     return res.json();
   };
 
-  // Fetch or load /api/auth/me cache to distinguish self rooms from foreign rooms.
-  const meCachePath = join(apiCacheDir, "me.json");
+  // Fetch or load /api/auth/me cache to distinguish self rooms from foreign rooms (skipped for terrain-only imports).
   let myUserId: string | undefined;
   let myUsername: string | undefined;
-  if (existsSync(meCachePath) && (!refresh || offline || !token)) {
-    try {
-      const me = JSON.parse(readFileSync(meCachePath, "utf8"));
-      if (typeof me?._id === "string" && me._id) myUserId = me._id;
-      if (typeof me?.username === "string" && me.username.trim()) myUsername = me.username.trim();
-    } catch {
-      // ignore invalid cache file
-    }
-  } else if (!offline && token) {
-    try {
-      const me = await throttledFetchJson(`${serverUrl}/api/auth/me`);
-      if (typeof me?._id === "string" && me._id) {
-        myUserId = me._id;
-        if (typeof me.username === "string" && me.username.trim()) myUsername = me.username.trim();
-        writeJson(meCachePath, { _id: me._id, username: me.username ?? "" });
-      }
-    } catch {
-      if (existsSync(meCachePath)) {
+  let authMeCallsMade = 0;
+  if (needAuth) {
+    if (existsSync(meCachePath) && (!refresh || offline || !token)) {
+      try {
         const me = JSON.parse(readFileSync(meCachePath, "utf8"));
         if (typeof me?._id === "string" && me._id) myUserId = me._id;
         if (typeof me?.username === "string" && me.username.trim()) myUsername = me.username.trim();
+      } catch {
+        // ignore invalid cache file
+      }
+    } else if (!offline && token) {
+      try {
+        authMeCallsMade++;
+        const me = await throttledFetchJson(`${serverUrl}/api/auth/me`);
+        if (typeof me?._id === "string" && me._id) {
+          myUserId = me._id;
+          if (typeof me.username === "string" && me.username.trim()) myUsername = me.username.trim();
+          writeJson(meCachePath, { _id: me._id, username: me.username ?? "" });
+        }
+      } catch {
+        if (existsSync(meCachePath)) {
+          const me = JSON.parse(readFileSync(meCachePath, "utf8"));
+          if (typeof me?._id === "string" && me._id) myUserId = me._id;
+          if (typeof me?.username === "string" && me.username.trim()) myUsername = me.username.trim();
+        }
       }
     }
   }
+
+  const MAX_MEMORY_OBJECT_TICK_SKEW = 20;
+  const warnings: string[] = [];
+
+  // Discover owned rooms when objectsFor === "owned".
+  let ownedRoomsSet: Set<string> | undefined;
+  let userRoomsCallsMade = 0;
+  if (objectsFor === "owned") {
+    if (existsSync(userRoomsCachePath) && (!refresh || offline || !token)) {
+      try {
+        const raw = JSON.parse(readFileSync(userRoomsCachePath, "utf8"));
+        if (raw?.shard === undefined || raw.shard === shard) {
+          ownedRoomsSet = parseOwnedRoomsForShard(raw);
+        }
+      } catch {
+        // ignore invalid cache file
+      }
+    }
+    if (!ownedRoomsSet && !offline && myUserId) {
+      try {
+        userRoomsCallsMade++;
+        const urData = await throttledFetchJson(`${serverUrl}/api/user/rooms?id=${encodeURIComponent(myUserId)}`);
+        ownedRoomsSet = parseOwnedRoomsForShard(urData);
+        writeJson(userRoomsCachePath, {
+          fetchedAt: new Date().toISOString(),
+          shard,
+          userId: myUserId,
+          rooms: Array.from(ownedRoomsSet).sort(),
+        });
+      } catch {
+        if (existsSync(userRoomsCachePath)) {
+          try {
+            const raw = JSON.parse(readFileSync(userRoomsCachePath, "utf8"));
+            if (raw?.shard === undefined || raw.shard === shard) {
+              ownedRoomsSet = parseOwnedRoomsForShard(raw);
+            }
+          } catch {
+            // ignore unreadable cache
+          }
+        }
+      }
+    }
+    if (!ownedRoomsSet && myUserId) {
+      ownedRoomsSet = scanCachedOwnedRooms(myUserId);
+    }
+    if (!ownedRoomsSet) {
+      warnings.push(
+        "Could not determine owned rooms for --objects-for owned (missing SCREEPS_TOKEN or user-rooms cache); skipping room object fetches.",
+      );
+      ownedRoomsSet = new Set<string>();
+    }
+  }
+
+  const hasCachedMemoryLive = Boolean(opts.withMemory) && existsSync(memoryCachePath) && (!refresh || offline);
+  const preflightPlan = computeCallPlan({
+    ownedRoomsSet,
+    authMeCall: authMeCallsMade,
+    userRoomsCall: userRoomsCallsMade,
+    memoryCall: !offline && Boolean(opts.withMemory) && !hasCachedMemoryLive ? 1 : 0,
+  });
+  opts.onPlan?.(preflightPlan);
 
   // Read legacy cached time.json (read-only fallback for pre-review-12 cached object files that lack gameTime).
   const timeCachePath = join(apiCacheDir, "time.json");
@@ -959,9 +1344,6 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     }
     return liveGameTime;
   };
-
-  const MAX_MEMORY_OBJECT_TICK_SKEW = 20;
-  const warnings: string[] = [];
 
   const foreignOwnerMap = new Map<string, string>();
   const knownForeignUsernames = new Set<string>();
@@ -1012,20 +1394,22 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
   const cachedRoomsMeta: Array<{ neutralName: string; gameTime?: number; fetchedAt?: string }> = [];
   const allRoomGameTimes: number[] = [];
   let centerRoomGameTime: number | undefined;
+  let terrainCached = 0;
+  let terrainReusedFromShared = 0;
+  let objectsSkipped = 0;
 
   for (const cell of grid) {
     const neutralName = realToNeutralMap.get(cell.realName)!;
-    const tPath = join(terrainCacheDir, `${cell.realName}.json`);
+    const tPath = join(localTerrainCacheDir, `${cell.realName}.json`);
     const oPath = join(objectsCacheDir, `${cell.realName}.json`);
 
-    // 1. Terrain is cached forever (never re-fetched even on --refresh).
+    // 1. Terrain is cached forever (reused across local, explicit, shared, and legacy caches).
     let terrainEncoded: string;
-    if (existsSync(tPath)) {
-      const cachedT = JSON.parse(readFileSync(tPath, "utf8"));
-      terrainEncoded = cachedT.terrainEncoded;
-      if (!terrainEncoded || terrainEncoded.length < 2500) {
-        throw new Error(`Invalid cached terrain for ${neutralName}`);
-      }
+    const terrainHit = findCachedTerrain(cell.realName);
+    if (terrainHit) {
+      terrainEncoded = terrainHit.terrainEncoded;
+      terrainCached++;
+      if (terrainHit.source === "shared") terrainReusedFromShared++;
     } else if (offline) {
       throw new Error(`Offline mode: missing cached terrain for room ${cell.realName}`);
     } else {
@@ -1035,7 +1419,19 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
       if (!terrainEncoded || terrainEncoded.length < 2500) {
         throw new Error(`Invalid terrain payload for room ${cell.realName}`);
       }
-      writeJson(tPath, { roomName: cell.realName, shard, terrainEncoded });
+      const terrainPayload = { roomName: cell.realName, shard, terrainEncoded };
+      writeJson(tPath, terrainPayload);
+      if (explicitTerrainCacheDir && explicitTerrainCacheDir !== localTerrainCacheDir) {
+        writeJson(join(explicitTerrainCacheDir, `${cell.realName}.json`), terrainPayload);
+      }
+      if (
+        sharedTerrainCacheDir &&
+        sharedTerrainCacheDir !== localTerrainCacheDir &&
+        sharedTerrainCacheDir !== explicitTerrainCacheDir
+      ) {
+        if (!existsSync(sharedTerrainCacheDir)) mkdirSync(sharedTerrainCacheDir, { recursive: true });
+        writeJson(join(sharedTerrainCacheDir, `${cell.realName}.json`), terrainPayload);
+      }
     }
 
     // 2. Objects are cached with fetchedAt ISO timestamp + per-room gameTime and refreshed only on --refresh.
@@ -1044,7 +1440,11 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     let usersMap: Record<string, any> | undefined;
     let objectsFetchedAt: string | undefined;
     let roomGameTime: number | undefined;
-    if (existsSync(oPath) && (!refresh || offline)) {
+    const shouldLoadObjects =
+      objectsFor === "all" || (objectsFor === "owned" && Boolean(ownedRoomsSet?.has(cell.realName)));
+    if (!shouldLoadObjects) {
+      objectsSkipped++;
+    } else if (existsSync(oPath) && (!refresh || offline)) {
       const cachedO = JSON.parse(readFileSync(oPath, "utf8"));
       objects = Array.isArray(cachedO.objects) ? cachedO.objects : [];
       if (cachedO.flags !== undefined) rawFlags = cachedO.flags;
@@ -1666,6 +2066,7 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     center: neutralCenter,
     size,
     withForeign,
+    objectsFor,
     ...(manifestGameTime !== undefined ? { gameTime: manifestGameTime } : {}),
     selfRooms: selfRooms.sort(),
     foreignOwners: Array.from(foreignOwnerMap.values()).sort(),
@@ -1687,6 +2088,10 @@ export async function importMapFromScreeps(opts: ImportMapOptions): Promise<Impo
     ...(warnings.length > 0 ? { warnings } : {}),
     apiCalls,
     roomsImported: grid.length,
+    plan: preflightPlan,
+    terrainCached,
+    terrainReusedFromShared,
+    objectsSkipped,
   };
 }
 

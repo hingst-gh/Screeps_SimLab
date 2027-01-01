@@ -481,6 +481,7 @@ function readMeasuresFromDbRow(row: any, measures: string[]): Record<string, any
     minTowerEnergy: stats.minTowerEnergy ?? null,
     samples: stats.samples ?? null,
     roomEconomy: stats.roomEconomy ?? null,
+    cpuPeriods: stats.cpuPeriods ?? null,
   };
   let botErrs: any[] = [];
   try { botErrs = JSON.parse(row.bot_errors_json || "[]"); } catch { botErrs = []; }

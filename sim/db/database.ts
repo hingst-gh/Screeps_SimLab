@@ -323,6 +323,30 @@ export class SimDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_room_economy_run ON room_economy_periods(run_id, room_name, period_end);
+
+      CREATE TABLE IF NOT EXISTS seat_cpu_periods (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        seat_id TEXT NOT NULL,
+        period_start INTEGER NOT NULL,
+        period_end INTEGER NOT NULL,
+        ticks INTEGER NOT NULL,
+        mode TEXT NOT NULL,
+        mean REAL NOT NULL,
+        p95 REAL NOT NULL,
+        worst REAL NOT NULL,
+        mean_model REAL NOT NULL,
+        p95_model REAL NOT NULL,
+        worst_model REAL NOT NULL,
+        mean_wall REAL NOT NULL,
+        p95_wall REAL NOT NULL,
+        worst_wall REAL NOT NULL,
+        min_bucket INTEGER NOT NULL,
+        tick_limit_exceeded_ticks INTEGER NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES runs(id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_seat_cpu_periods_run ON seat_cpu_periods(run_id, seat_id, period_end);
     `);
 
     // Add columns safely if opening an older DB
@@ -700,13 +724,125 @@ export class SimDatabase {
     return Number(res.lastInsertRowid);
   }
 
+  insertSeatCpuPeriodsBatch(
+    runId: number,
+    rows: Array<{
+      seatId: string;
+      periodStart: number;
+      periodEnd: number;
+      ticks: number;
+      mode: string;
+      mean: number;
+      p95: number;
+      worst: number;
+      meanModel: number;
+      p95Model: number;
+      worstModel: number;
+      meanWall: number;
+      p95Wall: number;
+      worstWall: number;
+      minBucket: number;
+      tickLimitExceededTicks: number;
+    }>,
+  ): void {
+    if (rows.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO seat_cpu_periods (
+        run_id, seat_id, period_start, period_end, ticks, mode,
+        mean, p95, worst,
+        mean_model, p95_model, worst_model,
+        mean_wall, p95_wall, worst_wall,
+        min_bucket, tick_limit_exceeded_ticks
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const r of rows) {
+        stmt.run(
+          runId,
+          r.seatId,
+          r.periodStart,
+          r.periodEnd,
+          r.ticks,
+          r.mode,
+          r.mean,
+          r.p95,
+          r.worst,
+          r.meanModel,
+          r.p95Model,
+          r.worstModel,
+          r.meanWall,
+          r.p95Wall,
+          r.worstWall,
+          r.minBucket,
+          r.tickLimitExceededTicks,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  getSeatCpuPeriods(runId: number): Array<{
+    seatId: string;
+    periodStart: number;
+    periodEnd: number;
+    ticks: number;
+    mode: "model" | "wall";
+    mean: number;
+    p95: number;
+    worst: number;
+    meanModel: number;
+    p95Model: number;
+    worstModel: number;
+    meanWall: number;
+    p95Wall: number;
+    worstWall: number;
+    minBucket: number;
+    tickLimitExceededTicks: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT seat_id, period_start, period_end, ticks, mode,
+                mean, p95, worst,
+                mean_model, p95_model, worst_model,
+                mean_wall, p95_wall, worst_wall,
+                min_bucket, tick_limit_exceeded_ticks
+         FROM seat_cpu_periods
+         WHERE run_id = ?
+         ORDER BY seat_id, period_end`,
+      )
+      .all(runId) as any[];
+    return rows.map((r) => ({
+      seatId: String(r.seat_id),
+      periodStart: Number(r.period_start),
+      periodEnd: Number(r.period_end),
+      ticks: Number(r.ticks),
+      mode: r.mode === "wall" ? "wall" : "model",
+      mean: Number(r.mean),
+      p95: Number(r.p95),
+      worst: Number(r.worst),
+      meanModel: Number(r.mean_model),
+      p95Model: Number(r.p95_model),
+      worstModel: Number(r.worst_model),
+      meanWall: Number(r.mean_wall),
+      p95Wall: Number(r.p95_wall),
+      worstWall: Number(r.worst_wall),
+      minBucket: Number(r.min_bucket),
+      tickLimitExceededTicks: Number(r.tick_limit_exceeded_ticks),
+    }));
+  }
+
   getRunById(runId: number): any {
     const run = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
     if (!run) return null;
     const snapshots = this.db.prepare("SELECT * FROM snapshots WHERE run_id = ? ORDER BY tick").all(runId);
     const ruleDiffs = this.db.prepare("SELECT * FROM rule_diffs WHERE run_id = ? ORDER BY tick").all(runId);
     const roomEconomy = this.getRoomEconomyPeriods(runId);
-    return { ...run, snapshots, ruleDiffs, roomEconomy };
+    const cpuPeriods = this.getSeatCpuPeriods(runId);
+    return { ...run, snapshots, ruleDiffs, roomEconomy, cpuPeriods };
   }
 
   queryRuns(opts: {
@@ -993,6 +1129,42 @@ export function mergeMultipleDatabases(
             };
           }),
         );
+      }
+      const hasCpuTable = src.runRawReadOnlyQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='seat_cpu_periods'",
+      );
+      if (hasCpuTable.length > 0) {
+        const cpuRows = src.runRawReadOnlyQuery(
+          `SELECT seat_id, period_start, period_end, ticks, mode,
+                  mean, p95, worst,
+                  mean_model, p95_model, worst_model,
+                  mean_wall, p95_wall, worst_wall,
+                  min_bucket, tick_limit_exceeded_ticks
+           FROM seat_cpu_periods WHERE run_id = ${Number(r.id)} ORDER BY id ASC`,
+        );
+        if (cpuRows.length > 0) {
+          dst.insertSeatCpuPeriodsBatch(
+            newRunId,
+            cpuRows.map((cr) => ({
+              seatId: String(cr.seat_id),
+              periodStart: Number(cr.period_start),
+              periodEnd: Number(cr.period_end),
+              ticks: Number(cr.ticks),
+              mode: cr.mode === "wall" ? "wall" : "model",
+              mean: Number(cr.mean),
+              p95: Number(cr.p95),
+              worst: Number(cr.worst),
+              meanModel: Number(cr.mean_model),
+              p95Model: Number(cr.p95_model),
+              worstModel: Number(cr.worst_model),
+              meanWall: Number(cr.mean_wall),
+              p95Wall: Number(cr.p95_wall),
+              worstWall: Number(cr.worst_wall),
+              minBucket: Number(cr.min_bucket),
+              tickLimitExceededTicks: Number(cr.tick_limit_exceeded_ticks),
+            })),
+          );
+        }
       }
     }
   };

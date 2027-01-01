@@ -226,6 +226,50 @@ export function formatRoomEconomyTable(rows: RoomEconomyPeriodRow[]): string {
   return lines.join("\n");
 }
 
+export interface SeatCpuPeriodRow {
+  seatId: string;
+  periodStart: number;
+  periodEnd: number;
+  ticks: number;
+  mode: CpuMode;
+  mean: number;
+  p95: number;
+  worst: number;
+  meanModel: number;
+  p95Model: number;
+  worstModel: number;
+  meanWall: number;
+  p95Wall: number;
+  worstWall: number;
+  minBucket: number;
+  tickLimitExceededTicks: number;
+}
+
+export function formatSeatCpuPeriodsTable(rows: SeatCpuPeriodRow[]): string {
+  if (!rows || rows.length === 0) return "";
+  const cols = ["seat", "period", "ticks", "mode", "mean", "p95", "worst", "model(m/p95/w)", "wallMs(m/p95/w)", "minBucket", "overLim"];
+  const body = rows.map((r) => [
+    r.seatId,
+    `${r.periodStart}-${r.periodEnd}`,
+    String(r.ticks),
+    r.mode,
+    r.mean.toFixed(4),
+    r.p95.toFixed(4),
+    r.worst.toFixed(4),
+    `${r.meanModel.toFixed(2)}/${r.p95Model.toFixed(2)}/${r.worstModel.toFixed(2)}`,
+    `${r.meanWall.toFixed(2)}/${r.p95Wall.toFixed(2)}/${r.worstWall.toFixed(2)}`,
+    String(r.minBucket),
+    String(r.tickLimitExceededTicks),
+  ]);
+  const widths = cols.map((c, i) => Math.max(c.length, ...body.map((b) => b[i].length), 4));
+  const lines = ["Seat CPU periods:"];
+  lines.push("  " + cols.map((c, i) => c.padEnd(widths[i])).join("  "));
+  for (const b of body) {
+    lines.push("  " + b.map((v, i) => v.padEnd(widths[i])).join("  "));
+  }
+  return lines.join("\n");
+}
+
 export interface MatchSamples {
   every: number;
   firstTileLostTick: Record<string, number | null>;
@@ -233,6 +277,8 @@ export interface MatchSamples {
   energyOverTime: Record<string, RoomEnergySamplePoint[]>;
   economyPeriods: RoomEconomyPeriodRow[];
   economyByRoom: Record<string, RoomEconomyPeriodRow[]>;
+  cpuPeriods: SeatCpuPeriodRow[];
+  cpuPeriodsBySeat: Record<string, SeatCpuPeriodRow[]>;
 }
 
 export interface SeatSiegeStats {
@@ -397,6 +443,7 @@ export interface MatchResult {
   minTowerEnergy?: number | null;
   samples?: MatchSamples;
   roomEconomy?: RoomEconomyPeriodRow[];
+  cpuPeriods?: SeatCpuPeriodRow[];
   warmupTicks?: number;
   lowestRampartHits?: number | null;
   lowestLineRampartHits?: number | null;
@@ -1987,10 +2034,99 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     }
   };
 
+  const cpuPeriods: SeatCpuPeriodRow[] = [];
+  const cpuPeriodsBySeat: Record<string, SeatCpuPeriodRow[]> = {};
+  interface SeatCpuPeriodBuf {
+    activeSamples: number[];
+    modelSamples: number[];
+    wallSamples: number[];
+    sumActive: number;
+    sumModel: number;
+    sumWall: number;
+    maxActive: number;
+    maxModel: number;
+    maxWall: number;
+    minBucket: number;
+    tickLimitExceededTicks: number;
+  }
+  const makeCpuPeriodBuf = (seatId: string): SeatCpuPeriodBuf => {
+    const curBucket = world.factions[seatId]?.cpuBucket ?? 10000;
+    return {
+      activeSamples: [],
+      modelSamples: [],
+      wallSamples: [],
+      sumActive: 0,
+      sumModel: 0,
+      sumWall: 0,
+      maxActive: 0,
+      maxModel: 0,
+      maxWall: 0,
+      minBucket: curBucket,
+      tickLimitExceededTicks: 0,
+    };
+  };
+  const cpuPeriodBufs = new Map<string, SeatCpuPeriodBuf>();
+  const sampleEnabledEarly = Boolean(spec.sample);
+  if (sampleEnabledEarly) {
+    for (const f of spec.factions) cpuPeriodBufs.set(f.id, makeCpuPeriodBuf(f.id));
+  }
+  let cpuPeriodStart = startTime;
+  let lastCpuPeriodEnd = startTime - 1;
+  const captureSeatCpuPeriod = (periodEnd: number): void => {
+    if (!sampleEnabledEarly || periodEnd < cpuPeriodStart) return;
+    const seatIds = spec.factions.map((f) => f.id).sort();
+    for (const seatId of seatIds) {
+      const buf = cpuPeriodBufs.get(seatId) ?? makeCpuPeriodBuf(seatId);
+      const ticks = buf.activeSamples.length;
+      const row: SeatCpuPeriodRow = {
+        seatId,
+        periodStart: cpuPeriodStart,
+        periodEnd,
+        ticks,
+        mode: cpuMode,
+        mean: Number((ticks > 0 ? buf.sumActive / ticks : 0).toFixed(4)),
+        p95: Number(p95(cpuMode === "model" ? buf.modelSamples : buf.activeSamples).toFixed(4)),
+        worst: Number(buf.maxActive.toFixed(4)),
+        meanModel: Number((ticks > 0 ? buf.sumModel / ticks : 0).toFixed(4)),
+        p95Model: Number(p95(buf.modelSamples).toFixed(4)),
+        worstModel: Number(buf.maxModel.toFixed(4)),
+        meanWall: Number((ticks > 0 ? buf.sumWall / ticks : 0).toFixed(4)),
+        p95Wall: Number(p95(buf.wallSamples).toFixed(4)),
+        worstWall: Number(buf.maxWall.toFixed(4)),
+        minBucket: buf.minBucket,
+        tickLimitExceededTicks: buf.tickLimitExceededTicks,
+      };
+      cpuPeriods.push(row);
+      (cpuPeriodsBySeat[seatId] ??= []).push(row);
+      cpuPeriodBufs.set(seatId, makeCpuPeriodBuf(seatId));
+    }
+    lastCpuPeriodEnd = periodEnd;
+    cpuPeriodStart = periodEnd + 1;
+  };
+
   const trackDefenderCpuSample = (factionId: string, res: TickRunResult) => {
-    if (factionId !== defenderId) return;
-    if (res.modelCpu > maxDefenderModelCpu) maxDefenderModelCpu = res.modelCpu;
-    if (res.jsCpuMs > maxDefenderWallMs) maxDefenderWallMs = res.jsCpuMs;
+    if (factionId === defenderId) {
+      if (res.modelCpu > maxDefenderModelCpu) maxDefenderModelCpu = res.modelCpu;
+      if (res.jsCpuMs > maxDefenderWallMs) maxDefenderWallMs = res.jsCpuMs;
+    }
+    if (!sampleEnabledEarly) return;
+    let buf = cpuPeriodBufs.get(factionId);
+    if (!buf) {
+      buf = makeCpuPeriodBuf(factionId);
+      cpuPeriodBufs.set(factionId, buf);
+    }
+    buf.activeSamples.push(res.cpuMs);
+    buf.modelSamples.push(res.modelCpu);
+    buf.wallSamples.push(res.jsCpuMs);
+    buf.sumActive += res.cpuMs;
+    buf.sumModel += res.modelCpu;
+    buf.sumWall += res.jsCpuMs;
+    if (res.cpuMs > buf.maxActive) buf.maxActive = res.cpuMs;
+    if (res.modelCpu > buf.maxModel) buf.maxModel = res.modelCpu;
+    if (res.jsCpuMs > buf.maxWall) buf.maxWall = res.jsCpuMs;
+    const fac = world.factions[factionId];
+    if (fac && fac.cpuBucket < buf.minBucket) buf.minBucket = fac.cpuBucket;
+    if (res.tickLimitExceeded) buf.tickLimitExceededTicks++;
   };
 
   const checkHostileEntryInDefRoom = () => {
@@ -2690,6 +2826,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     updateEnergyScalarsAndSample(world.time, false);
     if (sampleEnabled && (t + 1) % sampleEvery === 0) {
       captureRoomEconomyPeriod(world.time - 1);
+      captureSeatCpuPeriod(world.time - 1);
     }
 
     const blueSpawns = defTracker?.spawnsRemaining ?? 0;
@@ -3202,6 +3339,9 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     if (sampleEnabled && world.time - 1 > lastEconPeriodEnd) {
       captureRoomEconomyPeriod(world.time - 1);
     }
+    if (sampleEnabled && world.time - 1 > lastCpuPeriodEnd) {
+      captureSeatCpuPeriod(world.time - 1);
+    }
 
     if (opts.snapshotsDir) {
       if (spec.goal === "defense") {
@@ -3392,7 +3532,16 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
   const structuresLostByType: Record<string, number> = seatStats[defenderId]?.structuresLostByType ?? {};
   const firstLostTickByType: Record<string, number> = seatStats[defenderId]?.firstLostTickByType ?? {};
   const matchSamples: MatchSamples | undefined = sampleEnabled
-    ? { every: sampleEvery, firstTileLostTick, tileHits: tileHitsMap, energyOverTime, economyPeriods, economyByRoom }
+    ? {
+        every: sampleEvery,
+        firstTileLostTick,
+        tileHits: tileHitsMap,
+        energyOverTime,
+        economyPeriods,
+        economyByRoom,
+        cpuPeriods,
+        cpuPeriodsBySeat,
+      }
     : undefined;
   const attackerLosses = Object.values(world.factions)
     .filter((f) => !f.isNpc && !isFriendly(world, defenderId, f.id))
@@ -3671,6 +3820,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
       minTowerEnergy,
       ...(matchSamples ? { samples: matchSamples } : {}),
       ...(economyPeriods.length > 0 ? { roomEconomy: economyPeriods } : {}),
+      ...(cpuPeriods.length > 0 ? { cpuPeriods } : {}),
       ...(warmupTicks > 0 ? { warmupTicks } : {}),
       lowestRampartHits: lastLowestRampartHits,
       lowestLineRampartHits: lastLowestLineRampartHits,
@@ -3730,6 +3880,7 @@ export async function runMatch(spec: ScenarioSpec, opts: RunMatchOptions = {}): 
     minTowerEnergy,
     ...(matchSamples ? { samples: matchSamples } : {}),
     ...(economyPeriods.length > 0 ? { roomEconomy: economyPeriods } : {}),
+    ...(cpuPeriods.length > 0 ? { cpuPeriods } : {}),
     ...(warmupTicks > 0 ? { warmupTicks } : {}),
     lowestRampartHits: lastLowestRampartHits,
     lowestLineRampartHits: lastLowestLineRampartHits,

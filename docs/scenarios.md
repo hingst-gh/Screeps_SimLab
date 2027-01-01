@@ -639,7 +639,7 @@ Note: `siege-matrix` is a specialized preset on top of `ScenarioSpec` that adds 
   ```bash
   npm run sim -- replay export match.jsonl.gz --out DIR_OR_FILE.html [--title TEXT] [--json]
   ```
-  Re-packs the recording as a single-member gzip base64 payload inside a copy of `sim/ui/replay.html` (`<script id="embeddedReplay" type="application/json">`). Opens directly in a browser with auto-load and zero external network requests.
+  Re-packs the recording as a single-member gzip base64 payload inside a copy of `sim/ui/replay.html` (`<script id="embeddedReplay" type="application/json">`). Opens directly in a browser with auto-load and zero external network requests. Recordings, exported replay HTML files, saved states, and everything under `.sim-cache/` hold real terrain and must stay out of the repository.
 
 ## Repeating `console` Events
 
@@ -757,6 +757,37 @@ After `matrix` and `matrix merge`, Sim Lab builds one summary table per requeste
   - `<stem>.summary.csv` — combined RFC 4180 CSV with header `measure,<...groupBy>,runs,count,mean,min,max,values`.
   - `<stem>.<measure>.csv` — one RFC 4180 CSV file per measure matching its summary table.
 - **CLI `--csv`:** passing `--csv` (without `--json`) to `matrix` or `matrix merge` writes the combined summary CSV directly to stdout.
-- **`matrix merge A.sqlite B.sqlite --out merged.sqlite`:** deduplicates runs by seed-normalized `match_key`, preserves `scenario_json` and `room_economy_periods` rows from all input databases, recomputes the per-measure `mean`/`min`/`max` summaries across the merged seeds, and writes the updated `.summary.txt`, `.summary.csv`, and `.<measure>.csv` files.
+- **`matrix merge A.sqlite B.sqlite --out merged.sqlite`:** deduplicates runs by seed-normalized `match_key`, preserves `scenario_json`, `room_economy_periods`, and `seat_cpu_periods` rows from all input databases (safely skipping missing tables on older DBs), recomputes the per-measure `mean`/`min`/`max` summaries across the merged seeds, and writes the updated `.summary.txt`, `.summary.csv`, and `.<measure>.csv` files.
+
+## Seat Starting Sets on Imported Maps (`skipWallTiles`, `spawn`, `structures`)
+
+Seats placed on any room of an imported map (or `rooms[]` entry) can define a starting set on real terrain:
+
+- **`skipWallTiles`:** defaults to `false` on standalone stamps and `true` when stamping onto an existing blueprint/imported map. Skips structures, sites, resources, tombstones, and ruins landing on natural walls, out-of-bounds tiles, sources/controllers, or missing minerals, reporting `skippedCount`, `skippedByType`, and `skippedStructures` in `MatchResult.stampedSeats` and CLI output.
+- **`spawn` and `structures`:** place a spawn (`{ x, y, name?, energy? }`) or arbitrary structures (`{ structureType, x, y, ownerId?, hits?, hitsMax?, store?, level?, ... }`) directly on a seat's room (validated against walls when `skipWallTiles` is `false`).
+- **Roomless seat visibility:** every room containing a seat's creep or structure is visible to that seat from tick 1, whether or not any seat owns the room's controller.
+
+## Deterministic Clock, Clean Snapshots, and `--repeat` Diff Paths
+
+- **`sign.datetime`:** controller signatures derive `datetime` from the simulated tick (`SIM_CLOCK_EPOCH_MS + tick * SIM_CLOCK_TICK_MS`) instead of the host wall clock.
+- **`deterministicClock` / `deterministicCpuStep`:** scenario fields (and CLI flags `--deterministic-clock`, `--deterministic-cpu-step N`) replace `Date.now()`, `new Date()`, `Date()`, `Game.cpu.getHeapStatistics()`, and optionally `Game.cpu.getUsed()` (in both `model` and `wall` modes, across `fast`, `vm`, and `IsolatedSeatDriver`) with tick-derived values so bots sensitive to clock/heap/CPU remain repeatable.
+- **`--repeat` diff paths:** on mismatch, `run --repeat N` prints and returns (`repeatCheck.scenarios[].diffPaths` and `comparedRepeats`) the first 10 differing canonical state paths (descending into `/rawMemory` JSON strings).
+- **`saveState.omitLedger` / `saveState.ledgerPath` / `--save-state-clean`:** omits the wall-clock CPU ledger from the main snapshot file (optionally writing it to `ledgerPath`) so saved snapshots of repeated runs compare byte-equal.
+
+## Per-Seat CPU by Period (`cpuPeriods` & `seat_cpu_periods`)
+
+When `sample` is set (e.g. `"sample": { "every": 50 }`), Sim Lab records per-seat `mean`, `p95`, `worst` (plus model/wall breakdowns, `minBucket`, and `tickLimitExceededTicks`) for each `sample.every` period and any trailing partial period:
+
+- Returned on `MatchResult.cpuPeriods`, `finalStatsJson.cpuPeriods`, `samples.cpuPeriods`, `samples.cpuPeriodsBySeat[seatId]`, and CLI `--json` `topRuns[].cpuPeriods`, and printed as a formatted table after `roomEconomy` on non-JSON runs.
+- Selectable via `measures` as `cpuPeriods` (alias `cpu_periods`), `samples.cpuPeriods`, or `samples.cpuPeriodsBySeat.<seatId>`.
+- Persisted to the `seat_cpu_periods` SQLite table, returned on `SimDatabase.getRunById(runId).cpuPeriods`, and preserved by `matrix merge`.
+
+## `import-map` Cost Controls (`--dry-run`, `--objects-for`, `--terrain-cache-dir`)
+
+- **`--dry-run`:** prints the planned API call breakdown (exact counts, or a `min..max` range when owned rooms are not yet cached) and exits with zero API calls and zero files or directories created.
+- **`--objects-for owned|all|none`:** defaults to `all`. `none` fetches terrain only (skipping `/api/auth/me`, `/api/user/rooms`, `/api/game/room-objects`, and `/api/game/time` when `--with-memory` is not set). `owned` calls `/api/user/rooms?id=<userId>` once (cached at `apiCacheDir/user-rooms.json`) and fetches objects only for owned rooms in the grid.
+- **Shared terrain cache reuse:** cached terrain is checked in order across `apiCacheDir/terrain/<room>.json`, `--terrain-cache-dir <DIR>/<room>.json`, `.sim-cache/screeps-api/<shard>/terrain/<room>.json`, and legacy `sim/maps/cache/<shard>_<room>.json` (shard-verified), allowing larger grids (7x7, 9x9) to reuse tiles already imported under another map ID.
+- **Confidentiality:** recordings, exported replay HTML files, saved states, and everything under `.sim-cache/` hold real terrain and must stay out of the repository.
+
 
 

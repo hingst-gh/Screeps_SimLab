@@ -156,6 +156,9 @@ export async function runBatchWithPool(opts: PoolRunOptions): Promise<{
     if (r.roomEconomy && r.roomEconomy.length > 0) {
       opts.db.insertRoomEconomyPeriodsBatch(runId, r.roomEconomy);
     }
+    if (r.cpuPeriods && r.cpuPeriods.length > 0) {
+      opts.db.insertSeatCpuPeriodsBatch(runId, r.cpuPeriods);
+    }
     if (r.ruleDiffs.length > 0) {
       opts.db.insertRuleDiffsBatch(runId, r.ruleDiffs);
     }

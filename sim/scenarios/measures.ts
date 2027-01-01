@@ -94,7 +94,8 @@ export const MEASURE_DEFINITIONS: ReadonlyArray<MeasureDefinition> = [
   { name: "minSpawnEnergy", aliases: ["min_spawn_energy"], path: "minSpawnEnergy", description: "Minimum total spawn energy observed across sampled defender rooms (null if none)." },
   { name: "minTowerEnergy", aliases: ["min_tower_energy"], path: "minTowerEnergy", description: "Minimum total tower energy observed across sampled defender rooms (null if none)." },
   { name: "roomEconomy", aliases: ["room_economy"], path: "roomEconomy", description: "Per-room, per-seat periodic economy rows including active non-owned (remote) rooms (harvested, delivered, deliveredTo by spawn/extension/tower/storage/terminal/link, pickedUp, spawn, build, upgrade, repair, storage contents, creep count)." },
-  { name: "samples", path: "samples", description: "Periodic tile hit, tile loss tick, room energy, and room economy time-series samples (when spec.sample is set)." },
+  { name: "cpuPeriods", aliases: ["cpu_periods"], path: "cpuPeriods", description: "Per-seat periodic CPU summary (mean, p95, worst, model/wall breakdowns, minBucket, tickLimitExceededTicks) per sample.every period." },
+  { name: "samples", path: "samples", description: "Periodic tile hit, tile loss tick, room energy, room economy, and seat CPU time-series samples (when spec.sample is set)." },
 ];
 
 export const KNOWN_MEASURES: Record<string, string> = {};
@@ -190,7 +191,7 @@ const SEAT_CPU_FIELDS = new Set([
 ]);
 const ATTACKER_SUPPLY_FIELDS = new Set(["energy", "bodyEnergy", "boostEnergy", "wavesSpawned", "creepsSpawned"]);
 const DEFENDER_CPU_FIELDS = new Set(["mean", "p95", "worst", "avgModel", "p95Model", "maxModel", "avgWall", "p95Wall", "maxWall"]);
-const SAMPLE_SECTIONS = new Set(["firstTileLostTick", "tileHits", "energyOverTime", "economyPeriods", "economyByRoom"]);
+const SAMPLE_SECTIONS = new Set(["firstTileLostTick", "tileHits", "energyOverTime", "economyPeriods", "economyByRoom", "cpuPeriods", "cpuPeriodsBySeat"]);
 
 function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): void {
   if (!key) {
@@ -279,7 +280,7 @@ function validateSingleMeasure(key: string, knownSeats?: ReadonlySet<string>): v
     if (parts.length >= 3 && SAMPLE_SECTIONS.has(parts[1]) && parts.slice(2).join(".")) return;
     const nearest = findNearestName(parts[1] ?? "", SAMPLE_SECTIONS);
     throw new Error(
-      `Unknown measure '${key}'.${nearest ? ` Did you mean 'samples.${nearest}'?` : " Expected samples.<firstTileLostTick|tileHits|energyOverTime|economyPeriods|economyByRoom>[.<key>]."}`,
+      `Unknown measure '${key}'.${nearest ? ` Did you mean 'samples.${nearest}'?` : " Expected samples.<firstTileLostTick|tileHits|energyOverTime|economyPeriods|economyByRoom|cpuPeriods|cpuPeriodsBySeat>[.<key>]."}`,
     );
   }
 
